@@ -10,8 +10,8 @@ const payload = {
   actorUserId: "actor",
   sessionId: "thread",
   turnId: "turn",
-  source: "hook",
-  scopes: ["files:read"],
+  source: "turn",
+  scopes: ["space.view", "file.view", "session.view", "session.prompt.fullaccess"],
   iat: now,
   exp: now + 120,
 };
@@ -37,12 +37,60 @@ test("execution JWT signature, exact framing, required claims and expiry are val
     token + ".extra",
     sign(payload, "none"),
     sign({ ...payload, source: "" }),
+    sign({ ...payload, source: " turn" }),
+    sign({ ...payload, actorUserId: null }),
+    sign({ ...payload, actorUserId: "actor " }),
+    sign({ ...payload, sessionId: "" }),
+    sign({ ...payload, turnId: " " }),
     sign({ ...payload, spaceId: "" }),
+    sign({ ...payload, scopes: "file.view" }),
     sign({ ...payload, exp: now }),
+    sign({ ...payload, exp: payload.exp * 1000 }),
     sign({ ...payload, iat: undefined }),
   ]) {
+    expect(verifyExecutionGrant(invalid, key, now)).toBeNull();
     expect(cohubClientFromExecutionRequest(request(invalid), key)).toBeUndefined();
   }
+});
+
+test("the verifier and SDK factory reject unsupported sources, insufficient scopes and partial grants", () => {
+  const scopes = ["space.view", "file.view"];
+  const hook = { ...payload, source: "hook", sessionId: null, turnId: null, scopes };
+  expect(verifyExecutionGrant(sign(hook), key, now)).toEqual(hook);
+  for (const claims of [
+    { ...payload, source: "agent" },
+    { ...hook, source: "space_hook" },
+    { ...hook, source: "turn", scopes: payload.scopes },
+    { ...hook, scopes: undefined },
+    { ...hook, scopes: [] },
+    { ...hook, scopes: ["files:read"] },
+    { ...hook, scopes: ["space.view", "file.view.filtered"] },
+    { ...hook, scopes: ["file.view"] },
+    { ...payload, scopes },
+    { ...payload, source: "hook", scopes },
+    { ...payload, turnId: null },
+    { ...payload, source: "hook", sessionId: null },
+    ...payload.scopes.map((missing) => ({
+      ...payload,
+      scopes: payload.scopes.filter((scope) => scope !== missing),
+    })),
+  ]) {
+    const token = sign(claims);
+    expect(verifyExecutionGrant(token, key, now)).toBeNull();
+    expect(cohubClientFromExecutionRequest(request(token), key)).toBeUndefined();
+  }
+});
+
+test("timestamps are integer seconds, with 60s issue skew but no activation or expiry grace", () => {
+  const check = (claims: object) => verifyExecutionGrant(sign({ ...payload, ...claims }), key, now);
+  expect(check({ iat: now + 60 })).not.toBeNull();
+  expect(check({ exp: now + 365 * 86400 })).not.toBeNull();
+  expect(check({ iat: now + 61 })).toBeNull();
+  expect(check({ iat: now + 1, exp: now + 1 })).toBeNull();
+  expect(check({ nbf: now + 1 })).toBeNull();
+  expect(check({ nbf: now, exp: now + 1 })).not.toBeNull();
+  expect(check({ exp: now + 0.5 })).toBeNull();
+  expect(check({ iat: now - 60, exp: now })).toBeNull();
 });
 
 test("the SDK forwards exactly the verified execution credential, with no browser or fallback credentials", async () => {

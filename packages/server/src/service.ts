@@ -2,11 +2,11 @@ import type { Preferences } from "@cobo/protocol";
 import { eq } from "drizzle-orm";
 import { createAuth, readViewer, type Auth, type Principal } from "./auth";
 import { FakeCohubAdapter, SdkCohubAdapter, type AssistantSpace, type CohubAdapter } from "./cohub";
-import { assistants, messages, openDatabase, type CoboDatabase } from "./db";
-import { fail, unwrap } from "./errors";
-import { Feed, notify } from "./feed";
-import { provisionAssistant } from "./provision";
-import { readMemory, updateMemory } from "./space-fs";
+import { messages, openDatabase, type CoboDatabase } from "./db";
+import { unwrap } from "./errors";
+import { Feed } from "./feed";
+import { provisionAssistantSpace } from "./provision";
+import { readMemory } from "./space-fs";
 
 export type Environment = Record<string, string | undefined>;
 type Execution = NonNullable<ReturnType<Auth["readExecution"]>>;
@@ -18,6 +18,7 @@ export type Workspace = {
   origin: string;
   mainSessionId: string;
   memorySessionId: string;
+  memoryIdleMs: number;
   signal: AbortSignal;
   background: (run: Promise<void>) => void;
 };
@@ -55,8 +56,12 @@ export class Service {
   private readonly pending = new Map<string, Promise<unknown>>();
   private readonly jobs = new Set<Promise<void>>();
   private readonly shutdown = new AbortController();
+  private readonly memoryIdleMs: number;
 
   constructor(private readonly env: Environment) {
+    this.memoryIdleMs = Number(env.COBO_MEMORY_IDLE_MINUTES?.trim() || 45) * 60_000;
+    if (!Number.isFinite(this.memoryIdleMs) || this.memoryIdleMs < 0)
+      throw new Error("COBO_MEMORY_IDLE_MINUTES must be a non-negative number");
     this.db = openDatabase(
       env.COBO_DB_PATH ?? (env.COBO_AUTH_MODE === "dev" ? ":memory:" : "cobo.sqlite"),
     );
@@ -88,62 +93,12 @@ export class Service {
     return fake;
   }
 
-  private async prepare(userId: string, adapter: CohubAdapter, execution: boolean) {
-    const db = this.db;
-    const row = db.select().from(assistants).where(eq(assistants.userId, userId)).get();
-    if (row?.spaceState === "migrating") fail("conflict");
-    if (
-      row?.spaceState === "ready" &&
-      row.mainSessionId &&
-      row.memorySessionId &&
-      row.cohubSpaceId &&
-      (execution || this.feeds.has(userId))
-    ) {
-      return {
-        space: await adapter.getSpace(row.cohubSpaceId),
-        mainSessionId: row.mainSessionId,
-        memorySessionId: row.memorySessionId,
-      };
-    }
-    if (execution) fail("unavailable");
-    const result = await provisionAssistant(adapter, {
+  private prepare(userId: string, adapter: CohubAdapter, execution: boolean) {
+    return provisionAssistantSpace(this.db, userId, adapter, {
       origin: this.auth.origin,
       modSpaceId: this.env.COBO_PLATFORM_MOD_SPACE_ID,
-      binding: row?.cohubSpaceId
-        ? {
-            spaceId: row.cohubSpaceId,
-            mainSessionId: row.mainSessionId,
-            memorySessionId: row.memorySessionId,
-          }
-        : undefined,
-      saveBinding: ({ spaceId, mainSessionId, memorySessionId }) => {
-        const binding = {
-          cohubSpaceId: spaceId,
-          mainSessionId,
-          memorySessionId,
-          updatedAt: Date.now(),
-        };
-        db.insert(assistants)
-          .values({ userId, ...binding })
-          .onConflictDoUpdate({ target: assistants.userId, set: binding })
-          .run();
-      },
+      execution,
     });
-    if (adapter.kind === "fake" && !row?.setupVersion) {
-      unwrap(
-        await updateMemory(result.space.files, (current) =>
-          current.length
-            ? current
-            : [{ id: "brief", text: "晨报先看日程，再看待办。", updatedAt: Date.now() }],
-        ),
-      );
-      notify(db, { userId, eventId: "welcome", title: "晨报偏好已保存", delivery: "silent" });
-    }
-    db.update(assistants)
-      .set({ spaceState: "ready", setupVersion: 1, updatedAt: Date.now() })
-      .where(eq(assistants.userId, userId))
-      .run();
-    return result;
   }
 
   // Only serialize the short request phase, never the model generation or SSE lifetime.
@@ -184,6 +139,7 @@ export class Service {
           feed,
           db: this.db,
           origin: this.auth.origin,
+          memoryIdleMs: this.memoryIdleMs,
           signal: this.shutdown.signal,
           background: (run) => {
             deferred = true;

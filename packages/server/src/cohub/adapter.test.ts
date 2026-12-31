@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { createCohubClient } from "@neta-art/cohub";
 import { createVerifiedCron, provisionAssistant } from "../provision";
 import { updateGoal } from "../space-fs";
@@ -16,7 +17,7 @@ const spaceId = "space";
 const sessionId = "main";
 const turn = { id: "turn", sessionId };
 
-function offlineSdk() {
+function offlineSdk(foreign?: "mount" | "session" | "setup") {
   let receive: (event: MessageEvent) => void;
   class Socket {
     readyState = 0;
@@ -32,6 +33,7 @@ function offlineSdk() {
   }
   const files = new Map<string, SpaceText>();
   const jobs: CronJob[] = [];
+  const observed = { setups: 0, challenges: 0, cronChecks: 0 };
   let conflict = true;
   let version = 0;
   function set(path: string, content: string) {
@@ -56,10 +58,21 @@ function offlineSdk() {
           session: { id: body.title === "Cobo" ? sessionId : "memory", spaceId },
         });
       case "GET /api/sessions/main":
-        return Response.json({ session: { id: sessionId, spaceId } });
+        return Response.json({
+          session: { id: sessionId, spaceId: foreign === "session" ? "other" : spaceId },
+        });
       case "GET /api/spaces/space/mods":
         return Response.json({
-          items: [{ id: "mount", enabled: true, modSpaceId, mountSlug: "cobo" }],
+          items: [
+            {
+              id: "mount",
+              enabled: true,
+              spaceId,
+              modSpaceId,
+              mountSlug: "cobo",
+              mountPath: foreign === "mount" ? "/mods/other" : "/mods/cobo",
+            },
+          ],
         });
       case "GET /api/spaces/space/fs/file": {
         const path = searchParams.get("path")!;
@@ -76,9 +89,44 @@ function offlineSdk() {
         }
         const current = files.get(body.path);
         expect(body.expected).toEqual(current && { size: current.size, mtimeMs: current.mtimeMs });
-        return Response.json(set(body.path, body.content));
+        expect(body.path).not.toStartWith(".cohub/cobo/");
+        const file = set(body.path, body.content);
+        if (body.path === "goals/cobo-probe.json") {
+          expect(observed.setups).toBe(1);
+          expect(files.has(".cohub/cobo/probe.json")).toBeTrue();
+          const { nonce, version } = JSON.parse(body.content);
+          expect(version).toBe(1);
+          expect(nonce).toMatch(/^[a-f0-9-]{36}$/);
+          const digest = (name: string) =>
+            createHash("sha256")
+              .update(files.get(`.cohub/hooks/${name}.yml`)!.content)
+              .digest("hex");
+          set(
+            ".cohub/cobo/hook-probe.json",
+            JSON.stringify({
+              version,
+              nonce,
+              eventId: "event",
+              hookPath: ".cohub/hooks/10-fs-sync.yml",
+              origin,
+              checkedAt: Date.now(),
+              digests: {
+                "00-turn-settled.yml": digest("00-turn-settled"),
+                "10-fs-sync.yml": digest("10-fs-sync"),
+              },
+            }),
+          );
+          observed.challenges++;
+        }
+        return Response.json(file);
       }
       case "POST /api/spaces/space/commands":
+        if (body.command.includes("/mods/cobo/.cohub/setup.sh")) {
+          expect(body.command).toContain("mkdir -p goals deliverables");
+          expect(body.command).toContain("test -x .cohub/cobo/bin/cobo");
+          observed.setups++;
+          return Response.json({ taskRunId: "setup" });
+        }
         expect(body.command).toContain("/mods/cobo/bin/cobo probe");
         expect(body.command).toContain("00-turn-settled.yml");
         expect(body.command).not.toContain("offline");
@@ -87,8 +135,15 @@ function offlineSdk() {
           JSON.stringify({ ok: true, version: 1, origin, checkedAt: 1 }),
         );
         return Response.json({ taskRunId: "task" });
+      case "GET /api/tasks/setup":
       case "GET /api/tasks/task":
-        return Response.json({ run: { status: "completed", spaceId } });
+        return Response.json({
+          run: {
+            id: pathname.split("/").at(-1),
+            status: "completed",
+            spaceId: foreign === "setup" ? "other" : spaceId,
+          },
+        });
       case "POST /api/spaces/space/prompt": {
         expect(body.sessionId).toBe(sessionId);
         expect(body.content).toEqual([{ type: "text", text: "Hi" }]);
@@ -101,6 +156,7 @@ function offlineSdk() {
         return Response.json({ mode: "immediate", turn: { ...turn, status: "running" } });
       }
       case "GET /api/cron-jobs":
+        if (!jobs.length) observed.cronChecks++;
         expect(searchParams.get("spaceId")).toBe(spaceId);
         return Response.json({
           jobs: [...jobs.map((job) => ({ ...job, spaceId })), { spaceId: "other", id: "other" }],
@@ -144,8 +200,29 @@ function offlineSdk() {
     });
     receive(new MessageEvent("message", { data }));
   };
-  return { client, finish };
+  return { client, finish, observed };
 }
+
+test.each(["mount", "session", "setup"] as const)(
+  "SDK refuses a foreign %s before issuing the challenge",
+  async (foreign) => {
+    const { client, observed } = offlineSdk(foreign);
+    try {
+      const adapter = new SdkCohubAdapter("u", client);
+      await expect(
+        provisionAssistant(adapter, {
+          origin,
+          modSpaceId,
+          binding: { spaceId, mainSessionId: sessionId },
+        }),
+      ).rejects.toThrow(/Unexpected Cobo mount|Session not found in this space|Cobo probe failed/);
+      expect(observed.challenges).toBe(0);
+    } finally {
+      await client.disconnect();
+      client.dispose();
+    }
+  },
+);
 
 async function exercise(adapter: CohubAdapter, finish: () => void) {
   const { space, mainSessionId } = await provisionAssistant(adapter, { origin, modSpaceId });
@@ -175,7 +252,7 @@ async function exercise(adapter: CohubAdapter, finish: () => void) {
 }
 
 test("in-memory and SDK adapters agree on provisioning, scheduled prompts and streamed turn snapshots", async () => {
-  const { client, finish } = offlineSdk();
+  const { client, finish, observed } = offlineSdk();
   try {
     const fake = new FakeCohubAdapter("u", () => ["你", "好"]);
     const memory = await exercise(fake, () => {});
@@ -183,6 +260,7 @@ test("in-memory and SDK adapters agree on provisioning, scheduled prompts and st
       finish("foreign", "wrong");
       finish(turn.id, "你好");
     });
+    expect(observed).toEqual({ setups: 1, challenges: 1, cronChecks: 1 });
     const hook = ".cohub/hooks/10-fs-sync.yml";
     expect((await sdk.files.read(hook))?.content).toEqual((await memory.files.read(hook))?.content);
     expect(

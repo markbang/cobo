@@ -1,36 +1,53 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { createCohubClient } from "@neta-art/cohub";
+import { createCohubClient, type Permission } from "@neta-art/cohub";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { assistants, users, type CoboDatabase } from "../db";
+import { fail, MissingConfiguration } from "../errors";
 
-const optionalId = z
-  .string()
-  .trim()
-  .nullish()
-  .transform((value) => value || null);
+const identifier = z.string().regex(/^\S+$/);
+const optionalId = identifier.nullish().transform((value) => value ?? null);
+const epochSeconds = z.int().positive().max(9_999_999_999);
 const grantSchema = z.object({
-  actorUserId: optionalId,
-  spaceId: z
-    .string()
-    .trim()
-    .regex(/^[a-zA-Z0-9_-]+$/),
+  actorUserId: identifier,
+  spaceId: z.string().regex(/^[a-zA-Z0-9_-]+$/),
   sessionId: optionalId,
   turnId: optionalId,
-  source: z.string().trim().min(1),
+  source: identifier,
   scopes: z.array(z.string()).default([]),
-  iat: z.int(),
-  exp: z.int(),
+  iat: epochSeconds,
+  exp: epochSeconds,
+  nbf: epochSeconds.optional(),
 });
 
 export type ExecutionGrant = z.infer<typeof grantSchema>;
 
-export function verifyExecutionGrant(
+function hasScopes(grant: ExecutionGrant, ...required: Permission[]) {
+  return required.every((scope) => grant.scopes.includes(scope));
+}
+
+export function canPrompt(grant: ExecutionGrant) {
+  return hasScopes(grant, "session.view", "session.prompt.fullaccess");
+}
+
+function allowed(grant: ExecutionGrant) {
+  if (!hasScopes(grant, "space.view", "file.view")) return false;
+  if (grant.source !== "hook" && grant.source !== "turn") return false;
+  if (!grant.sessionId && !grant.turnId) return grant.source === "hook";
+  return !!grant.sessionId && !!grant.turnId && canPrompt(grant);
+}
+
+function checkExecutionGrant(
   token: string,
   signingKey: string,
   nowSeconds = Math.floor(Date.now() / 1000),
-): ExecutionGrant | null {
-  if (!signingKey.trim() || !/^[\w-]+\.[\w-]+\.[\w-]{43}$/.test(token)) return null;
+): ExecutionGrant | "forbidden" | null {
+  if (
+    !Number.isFinite(nowSeconds) ||
+    !signingKey.trim() ||
+    !/^[\w-]+\.[\w-]+\.[\w-]{43}$/.test(token)
+  )
+    return null;
   const [header, body, signature] = token.split(".");
   const expected = createHmac("sha256", signingKey).update(`${header}.${body}`).digest("base64url");
   if (!timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) return null;
@@ -38,19 +55,22 @@ export function verifyExecutionGrant(
     const { alg, typ } = JSON.parse(Buffer.from(header, "base64url").toString());
     if (alg !== "HS256" || typ !== "JWT") return null;
     const grant = grantSchema.parse(JSON.parse(Buffer.from(body, "base64url").toString()));
-    return grant.exp > nowSeconds && grant.iat <= nowSeconds + 60 && grant.exp > grant.iat
-      ? grant
-      : null;
+    if (grant.nbf !== undefined && grant.nbf > nowSeconds) return null;
+    if (grant.exp <= nowSeconds || grant.iat > nowSeconds + 60 || grant.exp <= grant.iat)
+      return null;
+    return allowed(grant) ? grant : "forbidden";
   } catch {
     return null;
   }
 }
 
-function credentials(req: Request, key: string) {
-  const token = req.headers.get("authorization")?.match(/^Bearer +([^\s]+)$/i)?.[1];
-  if (!token) return null;
-  const grant = verifyExecutionGrant(token, key);
-  return grant && { grant, token };
+export function verifyExecutionGrant(token: string, signingKey: string, nowSeconds?: number) {
+  const grant = checkExecutionGrant(token, signingKey, nowSeconds);
+  return grant === "forbidden" ? null : grant;
+}
+
+function bearer(req: Request) {
+  return req.headers.get("authorization")?.match(/^Bearer +([^\s]+)$/i)?.[1];
 }
 
 function clientForToken(token: string, baseUrl?: string) {
@@ -62,23 +82,28 @@ export function cohubClientFromExecutionRequest(
   key = process.env.COHUB_EXECUTION_SIGNING_KEY ?? "",
   baseUrl = process.env.COHUB_BASE_URL,
 ) {
-  const verified = credentials(req, key);
-  return verified ? clientForToken(verified.token, baseUrl) : undefined;
+  const token = bearer(req);
+  return token && verifyExecutionGrant(token, key) ? clientForToken(token, baseUrl) : undefined;
 }
 
 export function readExecution(db: CoboDatabase, req: Request, key: string, baseUrl?: string) {
-  const verified = credentials(req, key);
-  if (!verified?.grant.actorUserId) return null;
-  const { grant, token } = verified;
+  if (!key.trim()) throw new MissingConfiguration("COHUB_EXECUTION_SIGNING_KEY");
+  const token = bearer(req);
+  if (!token) return null;
+  const grant = checkExecutionGrant(token, key);
+  if (grant === "forbidden") fail("forbidden");
+  if (!grant) return null;
   const owner = db
-    .select({ userId: users.id, cohubUserId: users.cohubUserId })
+    .select({
+      userId: users.id,
+      cohubUserId: users.cohubUserId,
+      mainSessionId: assistants.mainSessionId,
+      memorySessionId: assistants.memorySessionId,
+    })
     .from(users)
     .innerJoin(assistants, eq(users.id, assistants.userId))
     .where(
-      and(
-        eq(users.cohubUserId, verified.grant.actorUserId),
-        eq(assistants.cohubSpaceId, grant.spaceId),
-      ),
+      and(eq(users.cohubUserId, grant.actorUserId), eq(assistants.cohubSpaceId, grant.spaceId)),
     )
     .get();
   return owner ? { ...owner, grant, client: clientForToken(token, baseUrl) } : null;

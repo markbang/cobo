@@ -1,5 +1,11 @@
 import { createHash } from "node:crypto";
-import { createCohubClient, type CohubClient } from "@neta-art/cohub";
+import {
+  createCohubClient,
+  isAgentTurn,
+  SETTLED_TURN_STATUSES,
+  type CohubClient,
+} from "@neta-art/cohub";
+import { readPromptCache } from "./prompt-cache";
 import { streamReply, textOf } from "./stream";
 import type { AssistantSpace, CohubAdapter, SpaceFiles } from "./types";
 
@@ -7,8 +13,8 @@ type Space = ReturnType<CohubClient["space"]>;
 
 function filesFor(space: Space): SpaceFiles {
   return {
-    async read(path) {
-      const file = await space.files.get(path);
+    async read(path, signal) {
+      const file = await space.files.get(path, { signal });
       if (!file) return null;
       return { content: await file.text(), mtimeMs: file.mtimeMs, size: file.size };
     },
@@ -16,6 +22,13 @@ function filesFor(space: Space): SpaceFiles {
       await space.files.write(input);
     },
   };
+}
+
+async function runChecks(client: CohubClient, space: Space, checks: string[]) {
+  const { taskRunId } = await space.runCommand({ command: checks.join(" && ") });
+  const run = await client.tasks.wait(taskRunId, { timeoutMs: 60_000 });
+  if (run.id !== taskRunId || run.status !== "completed" || run.spaceId !== space.id)
+    throw new Error("Cobo probe failed");
 }
 
 async function probe(client: CohubClient, space: Space, hooks: ReadonlyMap<string, string>) {
@@ -26,9 +39,7 @@ async function probe(client: CohubClient, space: Space, hooks: ReadonlyMap<strin
     checks.push(`echo '${hash}  ${path}' | sha256sum -c -`);
   }
   checks.push("/mods/cobo/bin/cobo probe");
-  const { taskRunId } = await space.runCommand({ command: checks.join(" && ") });
-  const run = await client.tasks.wait(taskRunId, { timeoutMs: 60_000 });
-  if (run.status !== "completed" || run.spaceId !== space.id) throw new Error("Cobo probe failed");
+  await runChecks(client, space, checks);
 }
 
 function bind(client: CohubClient, space: Space): AssistantSpace {
@@ -54,11 +65,13 @@ function bind(client: CohubClient, space: Space): AssistantSpace {
       const { session } = await space.sessions.create({
         title: role === "main" ? "Cobo" : "Cobo Memory",
       });
-      if (session.spaceId !== space.id) throw new Error("Unexpected session owner");
+      if (!session.id || session.spaceId !== space.id) throw new Error("Unexpected session owner");
       return session.id;
     },
     async checkSession(id) {
-      await space.session(id).get();
+      const { session } = await space.session(id).get();
+      if (session.id !== id || session.spaceId !== space.id)
+        throw new Error("Unexpected session owner");
     },
     stream: (input) => streamReply(space, input),
     async submit({ sessionId, clientMessageId, compactFirst, text }) {
@@ -68,14 +81,31 @@ function bind(client: CohubClient, space: Space): AssistantSpace {
         compactFirst,
         content: [{ type: "text", text }],
       });
-      if (result.mode !== "immediate" || result.turn.sessionId !== sessionId)
+      if (
+        result.mode !== "immediate" ||
+        result.session.spaceId !== space.id ||
+        result.session.id !== sessionId ||
+        result.turn.sessionId !== sessionId ||
+        !result.turn.id ||
+        ["failed", "cancelled", "interrupted"].includes(result.turn.status)
+      )
         throw new Error("Prompt rejected");
       return result.turn.id;
     },
+    promptCache: (sessionId) => readPromptCache(client, space.id, sessionId),
     async settled(sessionId, turnId) {
-      const { turn } = await space.session(sessionId).turns.get(turnId);
-      if (turn.id !== turnId || turn.sessionId !== sessionId) throw new Error("Unexpected turn");
-      if (turn.status !== "completed") return null;
+      const { session, turn } = await space.session(sessionId).turns.get(turnId);
+      if (
+        session.spaceId !== space.id ||
+        session.id !== sessionId ||
+        turn.id !== turnId ||
+        turn.sessionId !== sessionId
+      )
+        throw new Error("Unexpected turn");
+      if (!SETTLED_TURN_STATUSES.some((status) => status === turn.status))
+        throw new Error("Turn not settled yet");
+      if (turn.status !== "completed" || !isAgentTurn(turn) || turn.intent === "compact")
+        return null;
       return {
         prompt: turn.userText ?? textOf(turn.userContent),
         text: turn.assistantContent?.length
@@ -88,7 +118,15 @@ function bind(client: CohubClient, space: Space): AssistantSpace {
       return file ? file.bytes() : null;
     },
     async listMods() {
-      return (await space.mods.list()).items;
+      const { items } = await space.mods.list();
+      for (const mount of items) {
+        if (
+          mount.mountSlug === "cobo" &&
+          (mount.spaceId !== space.id || mount.mountPath !== "/mods/cobo")
+        )
+          throw new Error("Unexpected Cobo mount");
+      }
+      return items;
     },
     async mountMod(modSpaceId) {
       await space.mods.create({ mountSlug: "cobo", modSpaceId });
@@ -96,6 +134,15 @@ function bind(client: CohubClient, space: Space): AssistantSpace {
     async removeMod(id) {
       await space.mods.remove(id);
     },
+    setup: () =>
+      runChecks(client, space, [
+        "cd /workspace",
+        "test ! -L goals && test ! -L deliverables && mkdir -p goals deliverables",
+        "sh /mods/cobo/.cohub/setup.sh",
+        "test -x .cohub/cobo/bin/cobo",
+        "cmp /mods/cobo/bin/cobo .cohub/cobo/bin/cobo",
+        "cmp /mods/cobo/lib/cobo.mjs .cohub/cobo/lib/cobo.mjs",
+      ]),
     probe: (hooks) => probe(client, space, hooks),
     listCronJobs,
     async createCronJob({ sessionId, text, cronExpression, timezone }) {

@@ -89,7 +89,10 @@ export async function serverOptions(
     fetch(request: Request, server: Pick<Bun.Server<undefined>, "timeout">) {
       const path = new URL(request.url).pathname;
       if (path === "/api" || path.startsWith("/api/")) {
-        if (request.method === "GET" && path === "/api/events") server.timeout(request, 0);
+        if (request.method === "GET") {
+          if (path === "/api/events") server.timeout(request, 0);
+          else if (path === "/api/workbench") server.timeout(request, 180);
+        }
         return api.fetch(request);
       }
       return web ? web(request, path) : new Response(null, { status: 404 });

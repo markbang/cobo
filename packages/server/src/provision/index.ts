@@ -1,6 +1,11 @@
 import { HttpError } from "@neta-art/cohub";
-import type { AssistantSpace, CohubAdapter, CronSpec } from "../cohub";
-import { updateSpaceText } from "../space-fs";
+import { eq } from "drizzle-orm";
+import type { AssistantSpace, CohubAdapter, CronJob, CronSpec } from "../cohub";
+import { assistants, loops, type CoboDatabase } from "../db";
+import { fail, unwrap } from "../errors";
+import { notify } from "../feed";
+import { parseMemory, updateMemory, updateSpaceText } from "../space-fs";
+import { verifyHookDelivery } from "./delivery";
 import { installHooks, trustedOrigin } from "./hooks";
 
 export { generateHooks, installHooks, type HookTrigger } from "./hooks";
@@ -14,13 +19,17 @@ export type ProvisionOptions = {
   origin: string;
   modSpaceId?: string;
   binding?: AssistantBinding;
+  schedules?: Omit<CronJob, "sessionId">[];
   saveBinding?: (binding: AssistantBinding) => void | Promise<void>;
 };
 
 export async function ensureCoboModMounted(space: AssistantSpace, modSpaceId: string) {
   if (!modSpaceId.trim()) throw new Error("COBO_PLATFORM_MOD_SPACE_ID is required");
-  const readMount = async () =>
-    (await space.listMods()).find((mount) => mount.mountSlug === "cobo");
+  const readMount = async () => {
+    const mounts = (await space.listMods()).filter((mount) => mount.mountSlug === "cobo");
+    if (mounts.length > 1) throw new Error("Ambiguous Cobo mount");
+    return mounts[0];
+  };
   const current = await readMount();
   if (current?.enabled && current.modSpaceId === modSpaceId) return;
   if (current) await space.removeMod(current.id);
@@ -54,6 +63,7 @@ export async function provisionAssistant(adapter: CohubAdapter, options: Provisi
   const spaceId = space.id;
   if (!binding) await saveBinding?.({ spaceId });
   await ensureCoboModMounted(space, modSpaceId);
+  await space.setup();
   const mainSessionId = binding?.mainSessionId || (await space.createSession("main"));
   if (binding?.mainSessionId) await space.checkSession(mainSessionId);
   else await saveBinding?.({ ...binding, spaceId, mainSessionId });
@@ -69,18 +79,21 @@ export async function provisionAssistant(adapter: CohubAdapter, options: Provisi
       current ? null : content,
     );
     if (seeded.status === "conflict") throw new Error("Workspace initialization conflict");
+    const file = await space.files.read(path);
+    if (!file) throw new Error("Workspace initialization readback failed");
+    if (path === "memory/entries.json") parseMemory(file.content);
   }
   await installHooks(space, origin);
+  await verifyHookDelivery(space.files, origin);
+  const jobs = await space.listCronJobs();
+  for (const schedule of options.schedules ?? []) {
+    checkCron(jobs, schedule.id, { ...schedule, sessionId: mainSessionId }, schedule.enabled);
+  }
   return { space, spaceId, mainSessionId, memorySessionId };
 }
 
-export async function verifyCron(
-  space: AssistantSpace,
-  id: string,
-  spec: Omit<CronSpec, "text">,
-  enabled = true,
-) {
-  const job = (await space.listCronJobs()).find((job) => job.id === id);
+function checkCron(jobs: CronJob[], id: string, spec: Omit<CronSpec, "text">, enabled: boolean) {
+  const job = jobs.find((job) => job.id === id);
   if (
     !job ||
     job.enabled !== enabled ||
@@ -93,6 +106,15 @@ export async function verifyCron(
   return job;
 }
 
+export async function verifyCron(
+  space: AssistantSpace,
+  id: string,
+  spec: Omit<CronSpec, "text">,
+  enabled = true,
+) {
+  return checkCron(await space.listCronJobs(), id, spec, enabled);
+}
+
 export async function createVerifiedCron(
   space: AssistantSpace,
   spec: CronSpec,
@@ -101,4 +123,107 @@ export async function createVerifiedCron(
   const id = await space.createCronJob(spec);
   await saveId?.(id);
   return verifyCron(space, id, spec);
+}
+
+export const SETUP_VERSION = 2;
+
+function expectedSchedules(db: CoboDatabase, userId: string) {
+  const schedules: Omit<CronJob, "sessionId">[] = [];
+  for (const loop of db.select().from(loops).where(eq(loops.userId, userId)).all()) {
+    const { cohubCronJobId: id, triggerJson: trigger, scheduleCron, timezone, enabled } = loop;
+    if (trigger.kind !== "schedule") continue;
+    if (!id || scheduleCron !== trigger.cron || timezone !== trigger.timezone)
+      throw new Error("Invalid cron binding");
+    schedules.push({ id, cronExpression: scheduleCron, timezone, enabled });
+  }
+  return schedules;
+}
+
+type SetupOptions = Pick<ProvisionOptions, "origin" | "modSpaceId"> & { execution: boolean };
+const installing = new Map<string, Promise<unknown>>();
+
+export async function provisionAssistantSpace(
+  db: CoboDatabase,
+  userId: string,
+  adapter: CohubAdapter,
+  options: SetupOptions,
+) {
+  // Wait for the checkpoint, never reuse a space handle carrying another caller's credentials.
+  const pending = installing.get(userId);
+  if (pending && !options.execution) await pending;
+  const owner = eq(assistants.userId, userId);
+  const row = db.select().from(assistants).where(owner).get();
+  if (row && (row.spaceState === "migrating" || row.setupVersion > SETUP_VERSION)) fail("conflict");
+  if (
+    row?.spaceState === "ready" &&
+    row.setupVersion === SETUP_VERSION &&
+    row.cohubSpaceId &&
+    row.mainSessionId &&
+    row.memorySessionId &&
+    row.mainSessionId !== row.memorySessionId
+  ) {
+    return {
+      space: await adapter.getSpace(row.cohubSpaceId),
+      mainSessionId: row.mainSessionId,
+      memorySessionId: row.memorySessionId,
+    };
+  }
+  if (options.execution) fail("unavailable");
+  const setup = configure(db, userId, adapter, options, row);
+  installing.set(userId, setup);
+  try {
+    return await setup;
+  } finally {
+    installing.delete(userId);
+  }
+}
+
+async function configure(
+  db: CoboDatabase,
+  userId: string,
+  adapter: CohubAdapter,
+  options: SetupOptions,
+  row: typeof assistants.$inferSelect | undefined,
+) {
+  const owner = eq(assistants.userId, userId);
+  db.insert(assistants)
+    .values({ userId })
+    .onConflictDoUpdate({
+      target: assistants.userId,
+      set: { spaceState: "provisioning", updatedAt: Date.now() },
+    })
+    .run();
+  const result = await provisionAssistant(adapter, {
+    origin: options.origin,
+    modSpaceId: options.modSpaceId,
+    schedules: expectedSchedules(db, userId),
+    binding: row?.cohubSpaceId
+      ? {
+          spaceId: row.cohubSpaceId,
+          mainSessionId: row.mainSessionId,
+          memorySessionId: row.memorySessionId,
+        }
+      : undefined,
+    saveBinding: ({ spaceId, mainSessionId, memorySessionId }) => {
+      db.update(assistants)
+        .set({ cohubSpaceId: spaceId, mainSessionId, memorySessionId, updatedAt: Date.now() })
+        .where(owner)
+        .run();
+    },
+  });
+  if (adapter.kind === "fake" && !row?.setupVersion) {
+    unwrap(
+      await updateMemory(result.space.files, (current) =>
+        current.length
+          ? current
+          : [{ id: "brief", text: "晨报先看日程，再看待办。", updatedAt: Date.now() }],
+      ),
+    );
+    notify(db, { userId, eventId: "welcome", title: "晨报偏好已保存", delivery: "silent" });
+  }
+  db.update(assistants)
+    .set({ spaceState: "ready", setupVersion: SETUP_VERSION, updatedAt: Date.now() })
+    .where(owner)
+    .run();
+  return result;
 }

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { HttpError } from "@neta-art/cohub";
 import type {
   AssistantSpace,
@@ -11,9 +12,41 @@ import type {
 
 export type FakeResponder = (input: Prompt) => Iterable<string> | AsyncIterable<string>;
 
-function memoryFiles(): SpaceFiles {
+function memoryFiles(origin: string, mounted: () => boolean): SpaceFiles {
   const files = new Map<string, SpaceText>();
   let version = 0;
+  function set(path: string, content: string) {
+    files.set(path, { content, size: Buffer.byteLength(content), mtimeMs: ++version });
+  }
+  function deliverProbe(content: string) {
+    const hookPath = ".cohub/hooks/10-fs-sync.yml";
+    const sync = files.get(hookPath)?.content;
+    const settled = files.get(".cohub/hooks/00-turn-settled.yml")?.content;
+    if (!mounted() || !sync?.includes("hook fs-sync") || !settled) return;
+    let nonce: unknown;
+    try {
+      const challenge = JSON.parse(content);
+      if (challenge?.version !== 1 || typeof challenge.nonce !== "string") return;
+      nonce = challenge.nonce;
+    } catch {
+      return;
+    }
+    set(
+      ".cohub/cobo/hook-probe.json",
+      JSON.stringify({
+        version: 1,
+        eventId: crypto.randomUUID(),
+        nonce,
+        hookPath,
+        origin,
+        checkedAt: Date.now(),
+        digests: {
+          "00-turn-settled.yml": createHash("sha256").update(settled).digest("hex"),
+          "10-fs-sync.yml": createHash("sha256").update(sync).digest("hex"),
+        },
+      }),
+    );
+  }
   return {
     async read(path) {
       const file = files.get(path);
@@ -24,7 +57,8 @@ function memoryFiles(): SpaceFiles {
       if (expected && (file?.mtimeMs !== expected.mtimeMs || file.size !== expected.size)) {
         throw new HttpError("Version conflict", 409, null);
       }
-      files.set(path, { content, size: Buffer.byteLength(content), mtimeMs: ++version });
+      set(path, content);
+      if (path === "goals/cobo-probe.json") deliverProbe(content);
     },
   };
 }
@@ -35,8 +69,8 @@ function fakeSpace(
   origin: string,
   reply: FakeResponder,
 ): AssistantSpace {
-  const files = memoryFiles();
   const sessions = new Set<string>();
+  const lastCompleted = new Map<string, number>();
   const jobs = new Map<string, CronJob>();
   const turns = new Map<string, { sessionId: string; prompt: string; text: string }>();
   let sequence = 0;
@@ -48,6 +82,7 @@ function fakeSpace(
     enabled: true,
   });
   let mod: Mount | undefined = mount(modSpaceId);
+  const files = memoryFiles(origin, () => !!mod?.enabled);
   const checkSession = async (id: string) => {
     if (!sessions.has(id)) throw new HttpError("Unknown session", 404, null);
   };
@@ -73,13 +108,20 @@ function fakeSpace(
       }
       input.signal?.throwIfAborted();
       turns.set(turnId, { sessionId: input.sessionId, prompt: input.text, text });
+      lastCompleted.set(input.sessionId, Date.now());
       yield { turnId, text, done: true };
     },
     async submit({ sessionId, text }) {
       await checkSession(sessionId);
       const id = next("turn");
       turns.set(id, { sessionId, prompt: text, text: "" });
+      lastCompleted.set(sessionId, Date.now());
       return id;
+    },
+    async promptCache(sessionId) {
+      await checkSession(sessionId);
+      const completedAtMs = lastCompleted.get(sessionId);
+      return completedAtMs === undefined ? null : { completedAtMs };
     },
     async settled(sessionId, turnId) {
       const turn = turns.get(turnId);
@@ -100,6 +142,9 @@ function fakeSpace(
     async removeMod(id) {
       if (mod?.id !== id) throw new HttpError("Unknown mount", 404, null);
       mod = undefined;
+    },
+    async setup() {
+      if (!mod?.enabled) throw new Error("Cobo not mounted");
     },
     async probe(hooks) {
       if (!mod?.enabled) throw new Error("Cobo not mounted");

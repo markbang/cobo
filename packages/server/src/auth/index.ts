@@ -3,12 +3,14 @@ import { Hono } from "hono";
 import { deleteCookie, setCookie } from "hono/cookie";
 import { parse } from "hono/utils/cookie";
 import type { CoboDatabase } from "../db";
+import { MissingConfiguration } from "../errors";
 import { readExecution } from "./execution";
 import { authenticationFailure, createOidc } from "./oidc";
 import { createSessionStore, SESSION_TTL_MS } from "./session-store";
 import { findUser, registerUser, type Profile } from "./users";
 
 export {
+  canPrompt,
   verifyExecutionGrant,
   cohubClientFromExecutionRequest,
   type ExecutionGrant,
@@ -33,9 +35,9 @@ function configuration(env: Environment) {
   const local = env.NODE_ENV === "development" || env.NODE_ENV === "test";
   if (mode === "dev" && !local)
     throw new Error("COBO_AUTH_MODE=dev requires NODE_ENV=development or test");
-  const required = (key: string) => {
+  const required = (key: MissingConfiguration["setting"]) => {
     const value = env[key];
-    if (!value?.trim()) throw new Error(`Missing ${key}`);
+    if (!value?.trim()) throw new MissingConfiguration(key);
     return value;
   };
   const url = new URL(
