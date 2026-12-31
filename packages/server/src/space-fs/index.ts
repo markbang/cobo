@@ -41,10 +41,14 @@ const entries = z
 const memoryPath = "memory/entries.json";
 export type MemoryEntry = z.infer<typeof entries>[number];
 
+export function parseMemory(content: string): MemoryEntry[] {
+  return entries.parse(JSON.parse(content));
+}
+
 export function readMemory(files: SpaceFiles): Outcome<MemoryEntry[]> {
   return safely(async () => {
     const file = await files.read(memoryPath);
-    return file ? entries.parse(JSON.parse(file.content)) : [];
+    return file ? parseMemory(file.content) : [];
   });
 }
 
