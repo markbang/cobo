@@ -1,8 +1,85 @@
 import type { NotificationItem, Preferences } from "@cobo/protocol";
-import { Button, Toggle } from "@cobo/ui";
-import { Bell, BellOff, Check, LogOut } from "lucide-react";
+import { BotAvatar, Button, Toggle } from "@cobo/ui";
+import { Bell, Check, LogOut, Users } from "lucide-react";
+import { useEffect, useId, useLayoutEffect, useRef } from "react";
 import { useAction, useCobo } from "./connection";
 import { Decision } from "./interactions";
+import "./panels.css";
+
+export function Owner({ botId = "cos", only = false }: { botId?: string; only?: boolean }) {
+  const { snapshot, t } = useCobo();
+  const bot = snapshot!.bots?.find((member) => member.slug === botId);
+  const name = bot?.name ?? (botId === "cos" ? "CoS" : botId);
+  return (
+    <span className="panel-owner">
+      <BotAvatar preset={bot?.avatar ?? "cos"} size={24} />
+      <bdi title={name}>{name}</bdi>
+      {only && <span>{t("专属", "only")}</span>}
+    </span>
+  );
+}
+
+export function useEditorTrigger(editing: boolean) {
+  const button = useRef<HTMLButtonElement>(null);
+  const wasEditing = useRef(false);
+  useLayoutEffect(() => {
+    if (wasEditing.current && !editing && document.activeElement === document.body)
+      button.current?.focus();
+    wasEditing.current = editing;
+  }, [editing]);
+  return button;
+}
+
+export type Scope = "bot" | "team";
+
+export function PanelScope({
+  value,
+  onChange,
+  memory = false,
+}: {
+  value: Scope;
+  onChange: (value: Scope) => void;
+  memory?: boolean;
+}) {
+  const { t, botId } = useCobo();
+  const name = useId();
+  const scope = useRef<HTMLDivElement>(null);
+  const choices: Scope[] = memory ? ["team", "bot"] : ["bot", "team"];
+  useEffect(() => {
+    const drawer = scope.current?.closest("dialog");
+    const reset = () => onChange(memory ? "team" : "bot");
+    drawer?.addEventListener("close", reset);
+    return () => drawer?.removeEventListener("close", reset);
+  }, [memory, onChange]);
+  return (
+    <div
+      ref={scope}
+      className="panel-scope"
+      role="radiogroup"
+      aria-label={memory ? t("记忆范围", "Memory scope") : t("查看范围", "Show")}
+    >
+      {choices.map((choice) => (
+        <label key={choice}>
+          <input
+            type="radio"
+            name={name}
+            value={choice}
+            checked={value === choice}
+            onChange={() => onChange(choice)}
+          />
+          {choice === "team" ? (
+            <>
+              <Users size={17} aria-hidden="true" />
+              {memory ? t("共享", "Shared") : t("全部", "All bots")}
+            </>
+          ) : (
+            <Owner botId={botId} only={memory} />
+          )}
+        </label>
+      ))}
+    </div>
+  );
+}
 
 function Notice({ item }: { item: NotificationItem }) {
   const { t, locale } = useCobo();
@@ -10,26 +87,24 @@ function Notice({ item }: { item: NotificationItem }) {
   const quiet = item.delivery === "silent";
   const date = new Date(item.createdAt);
   return (
-    <article className="notice">
-      {quiet ? <BellOff size={17} /> : <Bell size={17} />}
-      <div>
-        <p>{item.title}</p>
-        <div className="row muted">
-          <span>
-            {quiet && t("静默 · ", "Quiet · ")}
-            {date.toLocaleString(locale, { dateStyle: "short", timeStyle: "short" })}
-          </span>
-          {item.readAt === null ? (
-            <Button disabled={busy} onClick={() => run(() => api.markRead(item.id))}>
-              <Check size={15} />
-              {t("标为已读", "Mark read")}
-            </Button>
-          ) : (
-            t("已读", "Read")
-          )}
-        </div>
-        {error}
+    <article className="panel-update">
+      <Owner botId={item.botId} />
+      <p>{item.title}</p>
+      <div className="row muted">
+        <time>
+          {quiet && t("静默 · ", "Quiet · ")}
+          {date.toLocaleString(locale, { dateStyle: "short", timeStyle: "short" })}
+        </time>
+        {item.readAt === null ? (
+          <Button disabled={busy} onClick={() => run(() => api.markRead(item.id))}>
+            <Check size={15} aria-hidden="true" />
+            {t("标为已读", "Mark read")}
+          </Button>
+        ) : (
+          t("已读", "Read")
+        )}
       </div>
+      {error}
     </article>
   );
 }
@@ -42,9 +117,12 @@ export function Feed() {
       {decisions
         .filter((card) => card.status === "pending")
         .map((card) => (
-          <Decision key={card.id} card={card} />
+          <article key={card.id} className="panel-decision">
+            <Owner botId={card.botId} />
+            <Decision card={card} />
+          </article>
         ))}
-      <section>
+      <section className="panel-updates">
         <h2>{t("提醒", "Updates")}</h2>
         {notifications.length ? (
           notifications.map((item) => <Notice key={item.id} item={item} />)
@@ -97,7 +175,7 @@ export function Settings() {
           <option value="dark">{t("深色", "Dark")}</option>
         </select>
       </label>
-      <div className="row">
+      <div className="row panel-settings">
         {t("显示提醒横幅", "Show banners")}
         <Toggle
           label={t("显示提醒横幅", "Show banners")}
