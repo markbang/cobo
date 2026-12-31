@@ -100,6 +100,7 @@ export class Feed {
   private cursor = Date.now() * 1000;
   memoryLoaded = false;
   private memory: MemoryEntry[] = [];
+  private memoryUnavailable: string[] = [];
   private history: Frame[] = [];
   private size = 0;
   private listeners = new Map<(frame: Frame) => void, () => void>();
@@ -136,20 +137,26 @@ export class Feed {
         .orderBy(handoffs.createdAt, sql`rowid`)
         .all(),
       memory: this.memory,
+      ...(this.memoryUnavailable.length && { memoryUnavailable: this.memoryUnavailable }),
       thread: db
         .select()
         .from(messages)
         .where(eq(messages.userId, userId))
         .orderBy(messages.createdAt, sql`rowid`)
         .all()
-        .map(({ itemJson, id, botId, cohubTurnId }) => ({
+        .map(({ itemJson, id, botId, cohubTurnId, agentPromptHash }) => ({
           ...itemJson,
           id,
           botId,
-          ...(this.integration === "agent" &&
+          canRecheck:
+            this.integration === "agent" &&
             cohubTurnId &&
             itemJson.role === "assistant" &&
-            itemJson.status === "failed" && { canRecheck: true }),
+            itemJson.status === "failed" &&
+            !itemJson.parts.length &&
+            (agentPromptHash === null || itemJson.canRecheck)
+              ? true
+              : undefined,
         })),
       decisions: db
         .select()
@@ -210,26 +217,38 @@ export class Feed {
     return workload(state);
   }
 
-  setMemoryScope(botId: string | undefined, entries: MemoryEntry[]) {
+  get memoryEntries(): readonly MemoryEntry[] {
+    return this.memory;
+  }
+
+  setMemoryScope(botId: string | undefined, entries: MemoryEntry[] | null) {
     const scopes = [undefined, ...botProfiles(this.db, this.userId).map((bot) => bot.slug)];
     this.setMemory(
       scopes.flatMap((scope) =>
         scope === botId
-          ? botId
-            ? entries.map((entry) => ({ ...entry, botId }))
-            : entries
+          ? (entries ?? []).map((entry) => (botId ? { ...entry, botId } : entry))
           : this.memory.filter((entry) => entry.botId === scope),
       ),
+      scopes
+        .filter((scope) =>
+          scope === botId ? entries === null : this.memoryUnavailable.includes(scope ?? "shared"),
+        )
+        .map((scope) => scope ?? "shared"),
     );
   }
 
-  setMemory(entries: MemoryEntry[]) {
+  setMemory(entries: MemoryEntry[], unavailable: string[] = []) {
     this.memoryLoaded = true;
     const clean = outputFilter(this.db, this.userId);
     const visible = entries
-      .filter((entry) => clean(entry.id) === entry.id)
+      .filter((entry) => clean(entry.id, "product-id") === entry.id)
       .map((entry) => ({ ...entry, text: clean(entry.text).slice(0, 8192) }));
-    if (JSON.stringify(visible) === JSON.stringify(this.memory)) return;
+    if (
+      JSON.stringify(visible) === JSON.stringify(this.memory) &&
+      JSON.stringify(unavailable) === JSON.stringify(this.memoryUnavailable)
+    )
+      return;
+    this.memoryUnavailable = unavailable;
     this.memory = visible;
     this.publish();
   }

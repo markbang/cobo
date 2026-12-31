@@ -83,9 +83,7 @@ function Desk() {
         icon: FolderOpen,
         content: <Deliverables />,
       },
-      ...(!snapshot!.agent && {
-        memory: { title: t("记忆", "Memory"), icon: BookOpen, content: <Memory /> },
-      }),
+      memory: { title: t("记忆", "Memory"), icon: BookOpen, content: <Memory /> },
     }),
     settings: { title: t("设置", "Settings"), icon: null, content: <Settings /> },
   };

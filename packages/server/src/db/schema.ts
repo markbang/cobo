@@ -153,6 +153,7 @@ export const messages = sqliteTable(
     botId: botId(),
     cohubSessionId: text("cohub_session_id"),
     cohubTurnId: text("cohub_turn_id"),
+    agentPromptHash: text("agent_prompt_hash"),
     itemJson: text("item_json", { mode: "json" }).$type<ThreadItem>().notNull(),
     createdAt: createdAt(),
     updatedAt: updatedAt(),

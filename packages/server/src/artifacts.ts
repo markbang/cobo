@@ -2,6 +2,8 @@ import { randomBytes } from "node:crypto";
 import { ArtifactOpen, type MessagePart } from "@cobo/protocol";
 import { and, eq, inArray, type SQL } from "drizzle-orm";
 import { artifactHash, verifiedArtifact } from "./artifact-stream";
+import { deliveryMime } from "./cohub/delivery";
+import { outputFilter } from "./cohub/output";
 import { artifacts, messages } from "./db";
 import { fail, parse } from "./errors";
 import type { Workspace } from "./service";
@@ -49,6 +51,17 @@ function imageMatches(mime: string, prefix: Buffer) {
     default:
       return false;
   }
+}
+
+export function registerAgentArtifact(
+  ctx: Workspace,
+  turnId: string,
+  path: string,
+  attach: (card: MessagePart) => void,
+) {
+  const name = path.split("/").at(-1)!;
+  if (outputFilter(ctx.db, ctx.userId, turnId)(name) !== name) fail("invalid_request");
+  return registerArtifact(ctx, turnId, path, deliveryMime(name), attach);
 }
 
 export async function registerArtifact(

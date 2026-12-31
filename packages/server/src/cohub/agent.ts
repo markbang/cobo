@@ -54,7 +54,7 @@ export async function prepareAgent(
     if (busy) fail("conflict");
     // Reject an old callback package before mounting anything in the user's workspace.
     const guide = await client.space(modSpaceId).checkpoints.latest().files.get("AGENTS.md");
-    if (!guide || !(await guide.text()).includes("cobo-delivery-v1")) fail("forbidden");
+    if (!guide || !(await guide.text()).includes("cobo-delivery-v2")) fail("forbidden");
     await idle(client, space);
     await space.mods.create({ mountSlug: "cobo", modSpaceId });
     if (!(await mounted(space, modSpaceId))) fail("unavailable");
@@ -62,9 +62,15 @@ export async function prepareAgent(
   const { taskRunId } = await space.runCommand({
     command: [
       "test ! -e /mods/cobo/bin/cobo",
-      "grep -Fq cobo-delivery-v1 /mods/cobo/AGENTS.md",
-      "grep -Fq cobo-delivery-v1 /mods/cobo/.cohub/APPEND_SYSTEM.md",
-      "grep -Fq cobo-delivery-v1 /mods/cobo/.agents/skills/cobo-delivery/SKILL.md",
+      "grep -Fq cobo-delivery-v2 /mods/cobo/AGENTS.md",
+      "grep -Fq cobo-delivery-v2 /mods/cobo/.cohub/APPEND_SYSTEM.md",
+      "grep -Fq cobo-delivery-v2 /mods/cobo/.agents/skills/cobo-delivery/SKILL.md",
+      "test -r /mods/cobo/tools/cobo.ts",
+      "grep -Fq cobo-memory-v1 /mods/cobo/tools/cobo.ts",
+      "test -r /mods/cobo/tools/memory-state.ts",
+      "command -v flock >/dev/null",
+      "command -v node >/dev/null",
+      "grep -Fq cobo-memory-v1 /mods/cobo/.agents/skills/cobo-memory/SKILL.md",
     ].join(" && "),
   });
   const run = await client.tasks.wait(taskRunId, { timeoutMs: 60_000 });

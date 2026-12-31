@@ -7,6 +7,7 @@ import {
   type UpdateBot,
 } from "@cobo/protocol";
 import { and, desc, eq, or } from "drizzle-orm";
+import { initializeAgentMemory } from "./agent-memory";
 import type { Auth } from "./auth";
 import { readViewer } from "./auth/users";
 import type { AssistantSpace } from "./cohub";
@@ -49,9 +50,10 @@ function profile(
       defaults?.starters ??
       (integration === "agent"
         ? [
+            locale === "en" ? "What can you help me with?" : "你可以帮我做什么？",
             locale === "en"
-              ? "Make a reusable Markdown checklist for your role."
-              : "根据你的职责，制作一份可复用的 Markdown 检查清单",
+              ? "Save a reusable checklist for your role as a Markdown file."
+              : "根据你的职责，把工作检查清单保存成 Markdown 文件",
           ]
         : []),
     status: "done",
@@ -85,9 +87,13 @@ export function forBot(ctx: Workspace, botId: string): Workspace {
   if (!row) fail("not_found");
   const { mainSessionId, memorySessionId } = row;
   if (!mainSessionId || mainSessionId === memorySessionId) fail("unavailable");
-  if (ctx.feed.integration !== "full" ? memorySessionId !== null : !memorySessionId)
-    fail("unavailable");
-  return { ...ctx, botId, mainSessionId, memorySessionId };
+  if (ctx.feed.integration === "full" && !memorySessionId) fail("unavailable");
+  return {
+    ...ctx,
+    botId,
+    mainSessionId,
+    memorySessionId: ctx.feed.integration === "direct" ? null : memorySessionId,
+  };
 }
 
 export function botForSession(ctx: Workspace, sessionId: string) {
@@ -105,19 +111,24 @@ export function botForSession(ctx: Workspace, sessionId: string) {
   return forBot(ctx, matches[0].slug);
 }
 
-export function agentDeliveryPath(slug: string, createdAt: number, nonce: string) {
-  const date = new Date(createdAt).toISOString().slice(0, 10);
-  return `bots/${slug}/deliverables/${nonce}/${slug}-${date}.md`;
-}
-
-export function agentTask({ db, userId, botId }: Workspace, task: string, createdAt: number) {
+export function agentTask(
+  { db, userId, botId }: Workspace,
+  task: string,
+  memory?: { shared: string[]; personal: string[] },
+) {
   const profile = botProfiles(db, userId, "agent").find((member) => member.slug === botId);
   if (!profile) fail("not_found");
   const { slug, name, role, instructions, antiJobs } = profile;
-  const deliveryPath = agentDeliveryPath(slug, createdAt, crypto.randomUUID());
+  const outputDir = `bots/${slug}/deliverables/${crypto.randomUUID()}`;
   return {
-    deliveryPath,
-    text: JSON.stringify({ bot: { slug, name, role, instructions, antiJobs }, task, deliveryPath }),
+    task,
+    outputDir,
+    text: JSON.stringify({
+      bot: { slug, name, role, instructions, antiJobs },
+      task,
+      outputDir,
+      memory: memory?.shared.length || memory?.personal.length ? memory : undefined,
+    }),
   };
 }
 
@@ -145,7 +156,7 @@ export function botPrompt(ctx: Workspace, text: string) {
   return `${rules.join(" ")}\n${text}`;
 }
 
-const digest = (value: string) => createHash("sha256").update(value).digest("hex");
+export const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 const managed = /^<!-- cobo:profile ([a-f0-9]{64}) -->\n([^\n]*)\n<!-- \/cobo:profile -->\n?/gm;
 
 function render(current: string, data: string) {
@@ -227,8 +238,11 @@ export async function createBot(ctx: Workspace, input: CreateBot) {
     .returning()
     .get();
   if (!row) fail("conflict");
-  if (ctx.feed.integration !== "full") await ensureDirectTeam(db, userId, space);
-  else {
+  if (ctx.feed.integration !== "full") {
+    const agent = ctx.feed.integration === "agent";
+    await ensureDirectTeam(db, userId, space, agent);
+    if (agent) await initializeAgentMemory(ctx);
+  } else {
     await ensureTeam(db, userId, space);
     await refreshTeamMemory(ctx);
   }

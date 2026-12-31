@@ -4,12 +4,29 @@ import {
   type ContentBlock,
   type SessionTurnRecord,
 } from "@neta-art/cohub";
+import { writtenFile } from "./delivery";
 import type { FileRecheck, Prompt, Reply } from "./types";
 
 type Space = ReturnType<CohubClient["space"]>;
 
 export function textOf(blocks: ContentBlock[]) {
   return blocks.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("");
+}
+
+// userText can be the platform's whitespace-collapsed display copy. Never use it
+// to reconstruct a request when the original blocks are available.
+export function sourceText({ userContent, userText }: SessionTurnRecord) {
+  if (userContent == null) return userText;
+  if (
+    !Array.isArray(userContent) ||
+    !userContent.length ||
+    userContent.some((block) => block.type !== "text" || typeof block.text !== "string")
+  )
+    throw new Error("Unexpected source blocks");
+  const source = textOf(userContent);
+  if (userText != null && userText !== source && userText !== source.replace(/\s+/g, " ").trim())
+    throw new Error("Conflicting source text");
+  return source;
 }
 
 function completed(turn: SessionTurnRecord): Reply | null {
@@ -40,7 +57,7 @@ export async function agentResult(
   input: Prompt | FileRecheck,
   user: string,
   turnId: string,
-): Promise<{ reply: Reply; deliveryPath?: string }> {
+): Promise<Reply> {
   const { sessionId, signal } = input;
   const target = space.session(sessionId);
   const { session, turn } = await target.turns.get(turnId, { signal });
@@ -55,34 +72,34 @@ export async function agentResult(
     turn.status !== "completed"
   )
     throw new Error("Unverified agent turn");
-  let deliveryPath: string | undefined;
-  if ("pathFor" in input) {
-    if (turn.executionKind !== "agent" || !turn.userText) throw new Error("Missing source task");
-    deliveryPath = input.pathFor(turn.userText);
-  } else if ((turn.userText ?? textOf(turn.userContent)) === input.text) {
-    deliveryPath = input.deliveryPath;
+  const source = sourceText(turn);
+  if (!source) throw new Error("Missing source task");
+  const recheck = "targetFor" in input;
+  let delivery;
+  if (recheck) {
+    if (turn.executionKind !== "agent") throw new Error("Missing source task");
+    delivery = input.targetFor(source);
+  } else {
+    if (!input.outputDir || source !== input.text) throw new Error("Unverified delivery target");
+    delivery = { outputDir: input.outputDir, legacyPath: undefined };
   }
-  if (!deliveryPath) throw new Error("Unverified delivery target");
   const reply = completed(turn)!;
-  if (/^\[answer\]\s+\S/.test(reply.text))
-    return {
-      reply: { ...reply, text: reply.text.replace(/^\[answer\]\s+/, ""), delivered: false },
-    };
+  const marked = /\[file\]/i.test(reply.text);
+  if (recheck && delivery.legacyPath && /^\s*\[answer\]/i.test(reply.text))
+    throw new Error("No file requested");
+  if (marked && !recheck) input.onFile?.();
+  let deliveryPath: string | undefined;
   const calls = turn.intermediateSummary?.toolCallCount;
-  if (!calls || !Number.isSafeInteger(calls) || calls < 1) throw new Error("Missing tool evidence");
-  // The SDK returns a bounded recent list, not a cursor. Never guess on a miss.
-  const changes = await target.files({ signal });
-  const files = changes.files.filter((file) => file.path === deliveryPath);
-  if (
-    changes.sessionId !== sessionId ||
-    files.length !== 1 ||
-    files[0].lastTurnId !== turnId ||
-    !Number.isSafeInteger(turn.sequence) ||
-    files[0].lastTurnSequence !== turn.sequence ||
-    !Array.isArray(files[0].kinds) ||
-    !files[0].kinds.includes("write")
-  )
-    throw new Error("Missing write evidence");
+  if (calls && Number.isSafeInteger(calls) && calls > 0) {
+    const changes = await target.files({ signal });
+    if (changes.sessionId !== sessionId) throw new Error("Unexpected file owner");
+    deliveryPath = writtenFile(delivery, turn, changes.files);
+  }
+  if (!deliveryPath) {
+    if (marked || recheck) throw new Error("Missing write evidence");
+    return reply;
+  }
+  if (!recheck && !marked) input.onFile?.();
   const entry = await space.files.stat(deliveryPath, { signal });
   if (
     entry?.type !== "file" ||
@@ -92,7 +109,7 @@ export async function agentResult(
     entry.size > 2 * 1024 * 1024
   )
     throw new Error("Missing or invalid file");
-  return { reply: { ...reply, delivered: true }, deliveryPath };
+  return { ...reply, text: "", deliveryPath };
 }
 
 export async function* streamReply(
@@ -100,19 +117,19 @@ export async function* streamReply(
   input: Prompt,
   user: string,
 ): AsyncGenerator<Reply> {
-  const { sessionId, clientMessageId, compactFirst, deliveryPath } = input;
+  const { sessionId, clientMessageId, compactFirst, outputDir } = input;
   input.signal?.throwIfAborted();
   if (
-    deliveryPath &&
+    outputDir &&
     (input.chatSystem !== undefined ||
-      (await space.files.stat(deliveryPath, { signal: input.signal })))
+      (await space.files.stat(outputDir, { signal: input.signal })))
   )
     throw new Error("Invalid delivery target");
   const result = await space.prompt({
     sessionId,
     clientMessageId,
     compactFirst,
-    ...(deliveryPath && { mode: "agent", accessMode: "full_access", harness: "cohub" }),
+    ...(outputDir && { mode: "agent", accessMode: "full_access", harness: "cohub" }),
     ...(input.chatSystem !== undefined && {
       mode: "chat",
       accessMode: "read_only",
@@ -126,9 +143,11 @@ export async function* streamReply(
     result.turn.sessionId !== sessionId ||
     result.session.id !== sessionId ||
     result.session.spaceId !== space.id ||
-    (deliveryPath &&
+    (outputDir &&
       (result.session.userUuid !== user ||
         result.turn.userUuid !== user ||
+        ((result.turn.userText != null || result.turn.userContent != null) &&
+          sourceText(result.turn) !== input.text) ||
         !nativeAgent(result.turn)))
   ) {
     throw new Error("Assistant prompt was not accepted in the requested session");
@@ -138,7 +157,7 @@ export async function* streamReply(
   const session = space.session(sessionId);
   let final = completed(result.turn);
   if (final) {
-    yield deliveryPath ? (await agentResult(space, input, user, turnId)).reply : final;
+    yield outputDir ? await agentResult(space, input, user, turnId) : final;
     return;
   }
 
@@ -151,7 +170,8 @@ export async function* streamReply(
   const unsubscribe = session.generation.subscribe(
     {
       state({ state }) {
-        if (input.deliveryPath || state.turnId !== turnId || state.sessionId !== sessionId) return;
+        if (state.turnId !== turnId || state.sessionId !== sessionId || state.spaceId !== space.id)
+          return;
         latest = textOf(state.contentBlocks);
         wake?.();
       },
@@ -199,7 +219,7 @@ export async function* streamReply(
         });
       }
     }
-    yield deliveryPath ? (await agentResult(space, input, user, turnId)).reply : final;
+    yield outputDir ? await agentResult(space, input, user, turnId) : final;
   } finally {
     unsubscribe();
   }

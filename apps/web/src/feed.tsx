@@ -181,8 +181,8 @@ export function Settings() {
         <>
           <p className="muted">
             {t(
-              "成员共用你的专属工作区。只处理你发起的任务，不会自动盯办、转派或维护长期记忆。",
-              "Teammates share your dedicated workspace. They only handle tasks you start, without automatic follow-ups, delegation or long-term memory.",
+              "成员共用你的工作区。对话后，成员会整理长期偏好。你可以在「记忆」里查看、修改或忘记。成员记忆按角色使用，并非独立存储空间。暂不支持自动盯办或转派。",
+              "Teammates share your workspace and review lasting preferences after each conversation. View, edit or forget them in Memory. Notes are scoped by role, not isolated in separate workspaces. Automatic follow-ups and delegation are unavailable.",
             )}
           </p>
           {agentAllowed && (
