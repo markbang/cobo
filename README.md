@@ -41,7 +41,7 @@ Playwright starts the built app on `127.0.0.1:4173` with zero retries. Keep that
 
 ```sh
 NODE_ENV=test COBO_AUTH_MODE=dev COBO_DB_PATH=:memory: \
-  COBO_ORIGIN=http://127.0.0.1:4173 PORT=4173 bun server.ts
+  COBO_ORIGIN=http://127.0.0.1:4173 PORT=4173 bun packages/server/src/server.ts
 ```
 
 To repeat just the M1 integration checks, run `bun test packages/server/src/provision/mod-integration.test.ts packages/server/src/memory-pass.test.ts`. The first test runs the packaged setup, command probe and generated file hook in a temporary workspace with a read-only Mod directory. The SDK transport and hook event are simulated locally. The second uses signed test callbacks and a loopback SDK endpoint, not live credentials.
@@ -116,5 +116,5 @@ For a completed main conversation turn, the server fetches the original exchange
 | --- | --- |
 | `apps/web` · `packages/ui` | TanStack Start / React workbench and shared StyleX components |
 | `packages/protocol` · `packages/sdk` | Zod contracts, typed API client and SSE consumption |
-| `packages/server` · `server.ts` | Hono routes, authentication, storage, Cohub adapters and Bun entry point |
+| `packages/server` | Hono routes, authentication, storage, Cohub adapters and Bun entry point |
 | `packages/cobo-cli` | Sandbox CLI, Mod packaging and hook callbacks |

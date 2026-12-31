@@ -22,7 +22,7 @@ test("the repository keeps platform code behind the server boundary", () => {
 
 test("allows product imports, server/CLI platform calls and SSR assets", async () => {
   const root = await fixture({
-    "server.ts": `import "@cobo/server";`,
+    "packages/server/src/server.ts": `if (import.meta.main) await import("./index");`,
     "packages/server/src/index.ts": `import "@neta-art/cohub";`,
     "packages/cobo-cli/src/index.ts": `require("@neta-art/cohub");`,
     "apps/web/src/component.tsx": `import {client} from "@cobo/sdk"; const item = <div>{client.messageId}</div>;`,
