@@ -40,15 +40,11 @@ export function createCoboClient(options: ClientOptions = {}) {
     snapshot(
       await request(path, {
         method,
-        ...(body === undefined
-          ? {}
-          : {
-              headers: {
-                "Content-Type": "application/json",
-                ...(allowAgentFor && { "X-Cobo-Allow-Agent": validate(ProductId, allowAgentFor) }),
-              },
-              body: JSON.stringify(body),
-            }),
+        headers: {
+          ...(body !== undefined && { "Content-Type": "application/json" }),
+          ...(allowAgentFor !== undefined && { "X-Cobo-Allow-Agent": id(allowAgentFor) }),
+        },
+        ...(body !== undefined && { body: JSON.stringify(body) }),
       }),
     );
 
@@ -103,14 +99,14 @@ export function createCoboClient(options: ClientOptions = {}) {
     async forgetMemory(entryId: string, botId?: BotId) {
       return mutate("DELETE", `${memoryPath(botId)}/${id(entryId)}`);
     },
-    async createLoop(input: CreateLoop) {
-      return mutate("POST", "/loops", validate(CreateLoop, input));
+    async createLoop(input: CreateLoop, allowAgentFor?: string) {
+      return mutate("POST", "/loops", validate(CreateLoop, input), allowAgentFor);
     },
-    async updateLoop(loopId: string, patch: UpdateLoop) {
-      return mutate("PATCH", `/loops/${id(loopId)}`, validate(UpdateLoop, patch));
+    async updateLoop(loopId: string, patch: UpdateLoop, allowAgentFor?: string) {
+      return mutate("PATCH", `/loops/${id(loopId)}`, validate(UpdateLoop, patch), allowAgentFor);
     },
-    async runLoop(loopId: string) {
-      return mutate("POST", `/loops/${id(loopId)}/run`);
+    async runLoop(loopId: string, allowAgentFor?: string) {
+      return mutate("POST", `/loops/${id(loopId)}/run`, undefined, allowAgentFor);
     },
     async webhookConfig(loopId: string): Promise<WebhookConfig> {
       const response = await request(`/loops/${id(loopId)}/webhook`, { method: "POST" });

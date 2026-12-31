@@ -7,7 +7,7 @@ import { assistants, hookDeliveries, loops, users } from "./db";
 import { delivered, deliveryId } from "./delivery";
 import { fail, parse } from "./errors";
 import type { Feed } from "./feed";
-import { finishOffline, recordRun, runTrigger } from "./loop-runs";
+import { expireLoopRuns, finishOffline, recordRun, relayTimeoutMs, runTrigger } from "./loop-runs";
 import { generateHooks, SETUP_VERSION } from "./provision";
 import type { Environment, Service, Workspace } from "./service";
 
@@ -97,7 +97,19 @@ export function createRelay(baseUrl?: string) {
   };
 }
 
+function monitorRelay(service: Service, userId: string, spaceId: string) {
+  setTimeout(() => {
+    void service
+      .exclusive(userId, async (feed) =>
+        expireLoopRuns({ db: service.db, userId, space: { id: spaceId }, feed }),
+      )
+      .catch(() => {});
+  }, relayTimeoutMs).unref();
+}
+
 export async function acceptWebhook(service: Service, request: Request, id: string) {
+  if (service.auth.integration === "direct") fail("forbidden");
+  const agent = service.auth.integration === "agent";
   const { db } = service;
   const lookup = () =>
     db
@@ -134,7 +146,7 @@ export async function acceptWebhook(service: Service, request: Request, id: stri
       current.spaceId !== spaceId ||
       current.loop.userId !== userId ||
       current.state !== "ready" ||
-      current.setupVersion !== SETUP_VERSION ||
+      current.setupVersion !== (agent ? -1 : SETUP_VERSION) ||
       current.loop.triggerJson.kind !== "webhook" ||
       current.loop.hookName !== name
     )
@@ -168,7 +180,7 @@ export async function acceptWebhook(service: Service, request: Request, id: stri
           fail("unavailable");
       } else await service.relayWebhook(spaceId, name, relay, eventId);
     } catch {
-      recordRun(db, id, "failed");
+      recordRun(db, id, "failed", null, agent ? key : undefined, agent ? spaceId : undefined);
       feed?.publish();
       fail("unavailable");
     }
@@ -183,8 +195,9 @@ export async function acceptWebhook(service: Service, request: Request, id: stri
           set: { receivedAt: sql`excluded.received_at` },
         })
         .run();
-      recordRun(db, id, "received");
+      recordRun(db, id, "received", null, agent ? key : undefined, agent ? spaceId : undefined);
     });
+    if (agent) monitorRelay(service, userId, spaceId);
     feed?.publish();
     if (offline)
       await runTrigger(

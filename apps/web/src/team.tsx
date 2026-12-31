@@ -18,7 +18,9 @@ function Roster({ open, close }: { open: (panel: Panel) => void; close: () => vo
   return (
     <div className="roster" role="group" aria-label={t("团队", "Team")}>
       {team.map((bot) => {
-        const status = statusLabel(bot, locale);
+        const idle = bot.status === "done";
+        const status = idle && snapshot!.agent ? t("空闲", "Idle") : statusLabel(bot, locale);
+        const subtitle = idle ? (snapshot!.agent ? `${status} · ${bot.role}` : bot.role) : status;
         const count = bot.pendingCount;
         const description = [
           bot.role,
@@ -46,7 +48,7 @@ function Roster({ open, close }: { open: (panel: Panel) => void; close: () => vo
             </span>
             <span className="member-label">
               <strong>{bot.name}</strong>
-              <span className="muted">{bot.status === "done" ? bot.role : status}</span>
+              <span className="muted">{subtitle}</span>
             </span>
             {!!count && <span className="badge">{count > 99 ? "99+" : count}</span>}
           </button>

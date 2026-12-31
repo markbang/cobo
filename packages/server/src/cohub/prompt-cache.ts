@@ -6,11 +6,14 @@ export async function readPromptCache(
   client: CohubClient,
   spaceId: string,
   sessionId: string,
+  nativeOwner?: string,
 ): Promise<PromptCache | null> {
   const { session, turns } = await client
     .space(spaceId)
     .session(sessionId)
     .turns.index({ limit: 10 });
+  if (nativeOwner && (session.userUuid !== nativeOwner || session.archivedAt))
+    throw new Error("Unexpected native session owner");
   if (turns.some((turn) => turn.sessionId !== sessionId))
     throw new Error("Unexpected cache history");
   if (session.activeTurn) return null;
@@ -35,6 +38,12 @@ export async function readPromptCache(
     .flat()
     .find((row) => row.provider === provider && row.id === last.model);
   const slot = last.cacheTtl === "1h" ? "long" : "short";
-  const ttl = z.object({ [slot]: z.number().positive() }).safeParse(entry?.model.promptCache);
-  return { completedAtMs, ttlMs: ttl.success ? ttl.data[slot] * 1000 : undefined };
+  const seconds = z.number().positive();
+  const ttl = z.object({ [slot]: seconds }).safeParse(entry?.model.promptCache);
+  if (ttl.success) return { completedAtMs, ttlMs: ttl.data[slot] * 1000 };
+  if (nativeOwner && slot === "long") {
+    const fallback = z.object({ short: seconds }).safeParse(entry?.model.promptCache);
+    if (fallback.success) return { completedAtMs, ttlMs: fallback.data.short * 1000 };
+  }
+  return { completedAtMs };
 }

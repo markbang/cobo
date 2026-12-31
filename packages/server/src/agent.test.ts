@@ -6,9 +6,12 @@ import { join } from "node:path";
 import type { WorkbenchSnapshot } from "@cobo/protocol";
 import { eq } from "drizzle-orm";
 import { createCoboClient, type CoboClient } from "../../sdk/src";
+import { coreMemory } from "./agent-memory";
 import { findUser, registerUser } from "./auth/users";
 import { assistants, bots, messages } from "./db";
 import { createApiRuntime } from "./index";
+import { agentTask, digest, forBot } from "./team";
+import { addMessage } from "./thread";
 
 const env = {
   NODE_ENV: "production",
@@ -53,9 +56,29 @@ function fixture() {
     memorySessions: new Set<string>(),
     reads: [] as string[],
     unexpected: [] as string[],
+    verifying: Promise.withResolvers<void>(),
+    release: Promise.withResolvers<void>(),
   };
   const mounted = new Set<string>();
   const files = new Map<string, string>();
+  function writeTarget(target: string) {
+    const { fault } = observed;
+    if (fault === "missing") return;
+    files.set(
+      target,
+      fault === "blank"
+        ? " "
+        : fault === "large"
+          ? "a".repeat(2 * 1024 * 1024 + 1)
+          : fault === "private"
+            ? target
+            : fault === "brand" || fault === "unreadable"
+              ? brandGuide
+              : target.endsWith(".json")
+                ? publicJson
+                : document,
+    );
+  }
   const notes = new Map<string, { content: string; mtimeMs: number; size: number }>();
   const upstream = Bun.serve({
     hostname: "127.0.0.1",
@@ -119,7 +142,10 @@ function fixture() {
         params.get("path") === "AGENTS.md"
       ) {
         if (fault === "denied") return new Response(null, { status: 403 });
-        const content = fault === "old" ? "cobo-delivery-v1" : "cobo-delivery-v1 cobo-delivery-v2";
+        const content =
+          fault === "old"
+            ? "cobo-delivery-v1"
+            : "cobo-delivery-v1 cobo-delivery-v2 cobo-delivery-v3";
         return json({
           path: "AGENTS.md",
           encoding: "utf-8",
@@ -203,8 +229,8 @@ function fixture() {
       const base = `/api/sessions/${sessionId}`;
       if (sessionId?.startsWith(`${spaceId}-`)) {
         if (path === base) return json({ session, space });
+        if (path === `${base}/turns/index`) return json({ session, turns: [] });
         if (observed.memorySessions.has(sessionId)) {
-          if (path === `${base}/turns/index`) return json({ session, turns: [] });
           if (isPrompt) observed.passes.push(body);
           const prompt = observed.passes.findLast((p) => p.sessionId === sessionId)!;
           const id = `pass-${observed.passes.indexOf(prompt) + 1}`;
@@ -234,7 +260,7 @@ function fixture() {
           ? ""
           : (task.deliveryPath ??
             `${task.outputDir}/${observed.filename || `${task.bot.slug}-inbox.md`}`);
-        const inline = ["answer", "chat", "readonly", "scratch", "stream"].includes(fault);
+        const inline = ["answer", "chat", "readonly", "scratch"].includes(fault);
         const turn = {
           id,
           sessionId,
@@ -246,54 +272,22 @@ function fixture() {
           userText: userText.replace(/\s+/g, " ").trim(),
           assistantText: question,
         };
-        if (path === `${base}/turns/stream-snapshot`)
-          return json({
-            snapshot: {
-              version: 2,
-              spaceId,
-              sessionId,
-              turnId: id,
-              seq: 1,
-              intermediateMessages: [
-                { role: "system", content: [{ type: "text", text: "RAW HISTORY" }] },
-              ],
-              current: {
-                messageId: "first",
-                messageOrdinal: 0,
-                content: [
-                  { type: "thinking", thinking: "RAW THINKING" },
-                  { type: "tool_result", text: "RAW OUTPUT" },
-                  { type: "text", text: "先核对。" },
-                ],
-              },
-            },
-          });
         if (isPrompt) {
-          if (!direct && !inline && fault !== "missing")
-            files.set(
-              target,
-              fault === "blank"
-                ? " "
-                : fault === "large"
-                  ? "a".repeat(2 * 1024 * 1024 + 1)
-                  : fault === "private"
-                    ? target
-                    : fault === "brand" || fault === "unreadable"
-                      ? brandGuide
-                      : target.endsWith(".json")
-                        ? publicJson
-                        : document,
-            );
+          if (!direct && !inline) writeTarget(target);
           return json({
             mode: "immediate",
             session,
             turn: {
               ...turn,
-              status: fault === "stream" ? "running" : "completed",
+              status: fault === "hold" ? "running" : "completed",
               meta: direct || fault === "start-chat" ? { mode: "chat" } : null,
               sessionId: fault === "misrouted" ? "other" : sessionId,
             },
           });
+        }
+        if (path === `${base}/turns/${id}` && fault === "hold") {
+          observed.verifying.resolve();
+          await observed.release.promise;
         }
         if (path === `${base}/turns/${id}`)
           return json({
@@ -367,6 +361,7 @@ function fixture() {
     },
   });
   cleanups.push(async () => {
+    observed.release.resolve();
     await upstream.stop(true);
     rmSync(dir, { recursive: true, force: true });
     expect(observed.unexpected).toBeEmpty();
@@ -412,7 +407,28 @@ function fixture() {
           return fetch(url, { ...init, headers });
         },
       });
+    // Seed both sides of a pre-CLI failed file delivery, including the exact v2 prompt hash.
+    const historical = (text: string, botId = "pm") =>
+      service.run(principals.get("alice")!, (workspace) => {
+        const ctx = forBot(workspace, botId);
+        const input = agentTask(ctx, text, coreMemory(ctx));
+        const source = JSON.stringify({ ...JSON.parse(input.text), delivery: undefined });
+        observed.prompts.push({ sessionId: ctx.mainSessionId, content: [{ text: source }] });
+        const id = `private-turn-${observed.prompts.length}`;
+        writeTarget(`${input.outputDir}/${observed.filename || `${botId}-inbox.md`}`);
+        addMessage(ctx, "user", [{ type: "markdown", text }], id);
+        const item = addMessage(ctx, "assistant", [], id);
+        db.update(messages)
+          .set({
+            agentPromptHash: digest(source),
+            itemJson: { ...item, status: "failed", canRecheck: true },
+          })
+          .where(eq(messages.id, item.id))
+          .run();
+        return ctx.feed.snapshot();
+      });
     return {
+      historical,
       alice: client("alice"),
       bob: client("bob"),
       client,
@@ -433,7 +449,7 @@ async function finish(client: CoboClient, initial: WorkbenchSnapshot) {
   throw new Error("No terminal event");
 }
 
-test("agent requires Logto and separate platform and deployment identities; no callback surface", async () => {
+test("agent requires Logto and separate identities; no legacy callbacks or unauthenticated changes", async () => {
   for (const patch of [
     { COBO_AUTH_MODE: "dev", NODE_ENV: "test" },
     { COBO_PLATFORM_MOD_SPACE_ID: "" },
@@ -447,14 +463,14 @@ test("agent requires Logto and separate platform and deployment identities; no c
   });
   cleanups.push(close);
   expect(service.auth.readExecution(new Request(env.COBO_ORIGIN))).toBeNull();
-  for (const path of [
-    "internal/agent/artifact",
-    "internal/agent/bot-tell",
-    "webhooks/triggers/x",
-    "loops",
-  ])
+  for (const path of ["internal/agent/artifact", "internal/agent/bot-tell"])
     expect((await app.request(`/api/${path}`, { method: "POST" })).status).toBe(404);
-  for (const path of ["memory", "bots/pm/memory"]) {
+  for (const path of ["internal/cli/say", "webhooks/triggers/x"]) {
+    const response = await app.request(`/api/${path}`, { method: "POST" });
+    expect(response.status).toBeGreaterThanOrEqual(400);
+    expect(response.status).toBeLessThan(500);
+  }
+  for (const path of ["memory", "bots/pm/memory", "loops"]) {
     expect((await app.request(`/api/${path}`, { method: "POST" })).status).toBe(403);
     expect(
       (await app.request(`/api/${path}`, { method: "POST", headers: { origin: env.COBO_ORIGIN } }))
@@ -493,7 +509,8 @@ test("upgrade and rollback retain bindings and history; consent also gates old d
   expect((await alice.workbench()).decisions[0].status).toBe("pending");
   const result = await finish(alice, await alice.interact(action, owner));
   expect(result.decisions[0].status).toBe("resolved");
-  expect(result.artifacts).toHaveLength(1);
+  expect(result.artifacts).toBeEmpty();
+  expect(result.thread.at(-1)).toMatchObject({ role: "user", status: "complete" });
   expect(observed.prompts[1].sessionId).toBe(observed.prompts[0].sessionId);
   await expect(alice.interact(action)).rejects.toMatchObject({ status: 403 });
   await stop();
@@ -530,10 +547,15 @@ test("installation is opt-in, non-destructive, idle-only, verified and retryable
   }
   observed.fault = "";
   const result = await finish(alice, await submit());
-  expect(result.artifacts).toHaveLength(1);
+  expect(result.artifacts).toBeEmpty();
+  expect(result.thread).toMatchObject([{ role: "user", status: "complete" }]);
   expect(observed.mounts).toHaveLength(2);
   expect(observed.commands).toHaveLength(2);
-  expect(observed.commands[0]).toContain("grep -Fq cobo-delivery-v2 /mods/cobo/AGENTS.md");
+  expect(observed.commands[0]).toContain("cobo-delivery-v3");
+  expect(observed.commands[0]).toContain("/mods/cobo/.cohub/setup.sh");
+  expect(observed.commands[0]).toContain("command -v cobo");
+  expect(observed.commands[0]).toContain("cobo --help");
+  expect(observed.commands[0]).toContain("/mods/cobo/AGENTS.md");
   expect(observed.commands[0]).toContain("/mods/cobo/.cohub/APPEND_SYSTEM.md");
   expect(observed.commands[0]).toContain("/mods/cobo/.agents/skills/cobo-delivery/SKILL.md");
   expect(observed.commands[0]).toContain("test -r /mods/cobo/tools/cobo.ts");
@@ -546,7 +568,7 @@ test("installation is opt-in, non-destructive, idle-only, verified and retryable
 
 test("one read-only mount serves PM, CoS and later teammates; only verified bytes reach their owner", async () => {
   const { start, observed, files } = fixture();
-  const { alice, bob, db } = start();
+  const { alice, bob, db, historical } = start();
   const initial = await alice.workbench();
   expect(initial.bots?.[1].starters[0]).not.toContain("Markdown");
   const { viewer } = await alice.updatePreferences({ locale: "en" });
@@ -567,20 +589,32 @@ test("one read-only mount serves PM, CoS and later teammates; only verified byte
     expect(text).toContain("Markdown");
     const state = await finish(alice, await alice.sendMessage({ text, botId }, viewer.id));
     const prompt = observed.prompts.at(-1)!;
-    expect(prompt).toMatchObject({ mode: "agent", accessMode: "full_access", harness: "cohub" });
+    expect(prompt).toMatchObject({
+      mode: "agent",
+      accessMode: "full_access",
+      harness: "cohub",
+      model: "gpt-6.3-astra",
+      thinkingLevel: "high",
+      contextWindow: 400000,
+    });
     expect(prompt).not.toHaveProperty("systemPrompt");
     expect(prompt).not.toHaveProperty("env");
     const task = JSON.parse(prompt.content[0].text);
     expect(task).toMatchObject({
       bot: { slug: botId, instructions: bot.instructions, antiJobs: bot.antiJobs },
       task: text,
+      delivery: "cli",
     });
     expect(task).not.toHaveProperty("deliveryPath");
     expect(task.outputDir).toMatch(new RegExp(`^bots/${botId}/deliverables/[a-f0-9-]{36}$`));
     expect(JSON.stringify(state)).not.toMatch(
       /RAW OUTPUT|personal-alice|private-turn|deliverables\/|untrusted/,
     );
-    const item = state.thread.at(-1)!;
+    expect(state.thread.at(-1)).toMatchObject({ role: "user", status: "complete" });
+    expect(state.artifacts.some((file) => file.botId === botId)).toBeFalse();
+    const old = await historical(text, botId);
+    const recovered = await alice.recheckFile(old.thread.at(-1)!.id);
+    const item = recovered.thread.at(-1)!;
     const part = item.parts[0];
     if (part?.type !== "interaction" || part.spec.component.kind !== "artifact")
       throw new Error(JSON.stringify(item));
@@ -600,7 +634,7 @@ test("one read-only mount serves PM, CoS and later teammates; only verified byte
     await expect(
       alice.previewArtifact({ ...input, messageId: state.thread[0].id }),
     ).rejects.toMatchObject({ status: 404 });
-    files.set(`${task.outputDir}/${botId}-inbox.md`, "Changed later");
+    files.set(observed.reads.at(-1)!, "Changed later");
     await expect(alice.downloadArtifact(input)).rejects.toMatchObject({ status: 409 });
   }
   expect(observed.creates).toEqual([
@@ -632,7 +666,7 @@ test("one read-only mount serves PM, CoS and later teammates; only verified byte
   }
 });
 
-test("a public brand survives the task, agent reply and verified Markdown", async () => {
+test("a public brand survives the task but neither agent notes nor automatic writes reach the user", async () => {
   const { start, observed } = fixture();
   const { alice } = start();
   const text = "介绍 Cohub。Write a Cohub guide.";
@@ -643,25 +677,24 @@ test("a public brand survives the task, agent reply and verified Markdown", asyn
     await alice.sendMessage({ text }, (await alice.workbench()).viewer.id),
   );
   expect(state.thread[0].parts).toEqual([{ type: "markdown", text }]);
-  expect(state.thread[1].parts).toEqual([{ type: "markdown", text: "Cohub 使用指南已完成。" }]);
+  expect(state.thread).toHaveLength(1);
+  expect(state.thread[0].status).toBe("complete");
   expect(state.artifacts).toBeEmpty();
   observed.fault = "brand";
   const saved = await finish(alice, await alice.sendMessage({ text }, state.viewer.id));
-  expect(saved.artifacts).toHaveLength(1);
-  expect(saved.thread).toHaveLength(4);
-  expect(saved.thread.at(-1)?.parts[0].type).toBe("interaction");
+  expect(saved.artifacts).toBeEmpty();
+  expect(saved.thread).toHaveLength(2);
+  expect(saved.thread.at(-1)).toMatchObject({ role: "user", status: "complete" });
+  expect(observed.reads).toBeEmpty();
 });
 
 test("recheck recovers a historical file in place once, without running tasks or importing actions", async () => {
   const { start, observed, files } = fixture();
   const old = start();
-  const owner = (await old.alice.workbench()).viewer.id;
   observed.fault = "unreadable";
-  const failed = await finish(
-    old.alice,
-    await old.alice.sendMessage({ text: "介绍   Cohub", botId: "pm" }, owner),
-  );
+  const failed = await old.historical("介绍   Cohub");
   const [user, reply] = failed.thread;
+  await expect(old.alice.recheckFile(reply.id)).rejects.toThrow();
   expect(reply).toMatchObject({ status: "failed", canRecheck: true });
   const original = { ...user, parts: [{ type: "markdown" as const, text: "介绍   [private]" }] };
   const submitted = observed.prompts[0].content[0];
@@ -794,7 +827,7 @@ test("recheck recovers a historical file in place once, without running tasks or
   expect(observed.writes).toEqual(writes);
 });
 
-test("unverified turns, false success, missing write evidence and unsafe bytes never create a card", async () => {
+test("unverified turns fail without importing a reply or offering a file retry", async () => {
   const { start, observed } = fixture();
   const { alice } = start();
   const owner = (await alice.workbench()).viewer.id;
@@ -808,6 +841,35 @@ test("unverified turns, false success, missing write evidence and unsafe bytes n
     "unfinished",
     "mismatch",
     "raw-mismatch",
+  ]) {
+    observed.fault = fault;
+    const state = await submit();
+    expect(state.artifacts, fault).toBeEmpty();
+    expect(state.thread.at(-1), fault).toMatchObject({
+      role: "user",
+      status: "failed",
+      parts: [{ text: "Write a spec" }],
+    });
+    expect(state.thread.at(-1)?.canRecheck).toBeUndefined();
+    expect(state.thread.some((item) => item.role === "assistant")).toBeFalse();
+  }
+  expect(observed.reads).toBeEmpty();
+  observed.fault = "answer";
+  const state = await finish(alice, await alice.sendMessage({ text: "What do we need?" }, owner));
+  expect(state.decisions).toBeEmpty();
+  expect(state.artifacts).toBeEmpty();
+  expect(state.thread.at(-1)?.status).toBe("complete");
+  expect(JSON.stringify(state)).not.toContain("[answer]");
+  observed.fault = "preexisting";
+  const count = observed.prompts.length;
+  expect((await submit()).thread.at(-1)?.status).toBe("failed");
+  expect(observed.prompts).toHaveLength(count);
+});
+
+test("legacy file retries still require write evidence and safe bytes", async () => {
+  const { start, observed } = fixture();
+  const { alice, historical } = start();
+  for (const fault of [
     "no-tools",
     "other-bot",
     "other-dir",
@@ -825,122 +887,35 @@ test("unverified turns, false success, missing write evidence and unsafe bytes n
     "private",
   ]) {
     observed.fault = fault;
-    const state = await submit();
-    expect(state.artifacts, fault).toBeEmpty();
-    expect(state.thread.at(-1), fault).toMatchObject({ status: "failed", parts: [] });
-    if (fault === "start-chat" || fault === "misrouted")
-      expect(state.thread.at(-1)?.canRecheck).toBeUndefined();
+    const state = await historical("Write a spec");
+    await expect(alice.recheckFile(state.thread.at(-1)!.id), fault).rejects.toThrow();
+    expect((await alice.workbench()).artifacts).toBeEmpty();
     if (fault === "stale") expect(observed.reads).toBeEmpty();
   }
-  observed.fault = "answer";
-  const state = await finish(alice, await alice.sendMessage({ text: "What do we need?" }, owner));
-  expect(state.decisions).toHaveLength(1);
-  expect(state.artifacts).toBeEmpty();
-  expect(state.thread.at(-1)?.status).toBe("complete");
-  expect(JSON.stringify(state)).not.toContain("[answer]");
-  observed.fault = "preexisting";
-  const count = observed.prompts.length;
-  expect((await submit()).thread.at(-1)?.status).toBe("failed");
-  expect(observed.prompts).toHaveLength(count);
 });
 
-test("SDK snapshots, deltas and post-tool rewrites reach SSE before verified completion", async () => {
-  let receive: (event: MessageEvent) => void;
-  class Socket {
-    readyState = 0;
-    onmessage: ((event: MessageEvent) => void) | null = null;
-    constructor() {
-      receive = (event) => this.onmessage?.(event);
-    }
-    close() {}
-    send() {}
-  }
-  const original = Object.getOwnPropertyDescriptor(globalThis, "WebSocket")!;
-  Object.defineProperty(globalThis, "WebSocket", { value: Socket, configurable: true });
-  cleanups.push(() => {
-    Object.defineProperty(globalThis, "WebSocket", original);
-  });
+test("a refresh keeps the user item busy until verification and blocks concurrent sends to its Bot", async () => {
   const { start, observed } = fixture();
-  const { alice } = start();
-  Object.assign(observed, { fault: "stream", response: `已记下：先修登录。${question}` });
+  const { alice, db } = start();
+  Object.assign(observed, { fault: "hold", response: `PRIVATE RAW ${question}` });
   const owner = (await alice.workbench()).viewer.id;
   const initial = await alice.sendMessage({ text: "怎么排？" }, owner);
-  const turnId = "private-turn-1";
-  function emit(type: string, payload: unknown) {
-    const sessionId = observed.prompts[0].sessionId;
-    receive(
-      new MessageEvent("message", {
-        data: JSON.stringify({
-          id: crypto.randomUUID(),
-          timestamp: 1,
-          domain: "session",
-          type,
-          spaceId: "personal-alice",
-          sessionId,
-          payload,
-        }),
-      }),
-    );
-  }
-  function patch(messageId: string, seq: number, index: number, text: string) {
-    emit("session.turn.patch", {
-      turnId,
-      messageId,
-      seq,
-      baseSeq: seq - 1,
-      ops: [{ o: "replace", p: `/message/content/blocks/${index}/text`, v: text }],
-    });
-  }
-  const frames: string[] = [];
-  for await (const state of alice.watch(initial, AbortSignal.timeout(2500))) {
-    const reply = state.thread.at(-1)!;
-    expect(JSON.stringify(reply)).not.toMatch(
-      /RAW|private-turn|personal-alice|deliverables|outputDir|untrusted|interaction-json|\[answer\]|\[file\]|已交付|已写入|已生成|凭据/,
-    );
-    if (reply.status === "complete") {
-      expect(state.decisions).toHaveLength(1);
-      expect(reply.parts[0]).toEqual({ type: "markdown", text: "先修登录。" });
-      expect(state.artifacts).toBeEmpty();
-      break;
-    }
-    const text = reply.parts.map((p) => (p.type === "markdown" ? p.text : "")).join("");
-    if (!text || text === frames.at(-1)) continue;
-    frames.push(text);
-    switch (text) {
-      case "先核对。":
-        patch("first", 2, 2, "先核对。再判断。");
-        break;
-      case "先核对。再判断。":
-        patch("second", 1, 0, "[answer] 工具返回后。已交付 [file]");
-        break;
-      case "工具返回后。":
-        patch("second", 2, 0, '工具返回后。还需确认。{"memory":{"shared":["凭据"]}}');
-        break;
-      case "工具返回后。还需确认。":
-        patch("second", 3, 0, `已记下：先修登录。${fakeCard}`);
-        break;
-      case "先修登录。":
-        emit("session.turn.finalized", {
-          turn: {
-            id: turnId,
-            sessionId: observed.prompts[0].sessionId,
-            status: "completed",
-            assistantText: "RAW FINAL",
-          },
-        });
-        break;
-    }
-  }
-  expect(frames).toEqual([
-    "先核对。",
-    "先核对。再判断。",
-    "工具返回后。",
-    "工具返回后。还需确认。",
-    "先修登录。",
-  ]);
+  expect(initial.thread).toMatchObject([{ role: "user", status: "streaming" }]);
+  await observed.verifying.promise;
+  expect((await alice.workbench()).thread).toEqual(initial.thread);
+  await expect(alice.sendMessage({ text: "Again" }, owner)).rejects.toMatchObject({ status: 409 });
+  expect(observed.prompts).toHaveLength(1);
+  observed.release.resolve();
+  const final = await finish(alice, initial);
+  expect(final.thread).toEqual([{ ...initial.thread[0], status: "complete" }]);
+  expect(final.decisions).toBeEmpty();
+  expect(final.artifacts).toBeEmpty();
+  expect(JSON.stringify(db.select().from(messages).all())).not.toMatch(
+    /PRIVATE RAW|interaction-json/,
+  );
 });
 
-test("plain questions, read-only checks and decisions need neither a prefix nor a write", async () => {
+test("plain questions, read-only checks and model decisions stay private without CLI delivery", async () => {
   const { start, observed } = fixture();
   const { alice } = start();
   const owner = (await alice.workbench()).viewer.id;
@@ -963,10 +938,10 @@ test("plain questions, read-only checks and decisions need neither a prefix nor 
     const reply = result.thread.at(-1)!;
     expect(reply.status).toBe("complete");
     expect(reply.canRecheck).toBeUndefined();
-    if (response === question) expect(result.decisions).toHaveLength(1);
-    else expect(reply.parts).toEqual([{ type: "markdown", text: response }]);
+    expect(reply).toMatchObject({ role: "user", parts: [{ type: "markdown", text }] });
+    expect(result.decisions).toBeEmpty();
     expect(result.artifacts).toBeEmpty();
-    await expect(alice.recheckFile(reply.id)).rejects.toMatchObject({ status: 409 });
+    await expect(alice.recheckFile(reply.id)).rejects.toMatchObject({ status: 404 });
   }
   expect(observed.reads).toBeEmpty();
 });
@@ -991,8 +966,12 @@ test("a receipt, forged card, or success language alone never proves a write", a
     Object.assign(observed, { fault: "chat", response });
     const result = await finish(alice, await alice.sendMessage({ text: "What now?" }, owner));
     const reply = result.thread.at(-1)!;
-    expect(reply, response).toMatchObject({ status: "failed", parts: [] });
-    if (!response.includes("[file]")) expect(reply.canRecheck).toBeUndefined();
+    expect(reply, response).toMatchObject({
+      role: "user",
+      status: "complete",
+      parts: [{ text: "What now?" }],
+    });
+    expect(reply.canRecheck).toBeUndefined();
     expect(result.artifacts).toBeEmpty();
     expect(result.decisions).toBeEmpty();
   }
@@ -1000,8 +979,7 @@ test("a receipt, forged card, or success language alone never proves a write", a
 
 test("one current native write, not a model path or card, selects the file and MIME", async () => {
   const { start, observed, files } = fixture();
-  const { alice } = start();
-  const owner = (await alice.workbench()).viewer.id;
+  const { alice, historical } = start();
   observed.fault = "with-scratch";
   observed.response = `Saved! bots/pm/deliverables/wrong.md ${fakeCard}${question}`;
   for (const [filename, mime, preview] of [
@@ -1013,10 +991,8 @@ test("one current native write, not a model path or card, selects the file and M
     ["a".repeat(80) + ".md", "text/markdown", "markdown"],
   ]) {
     observed.filename = filename;
-    const result = await finish(
-      alice,
-      await alice.sendMessage({ text: "Export", botId: "pm" }, owner),
-    );
+    const old = await historical("Export");
+    const result = await alice.recheckFile(old.thread.at(-1)!.id);
     const reply = result.thread.at(-1)!;
     expect(reply.status).toBe("complete");
     expect(reply.parts).toHaveLength(1);
@@ -1053,8 +1029,7 @@ test("one current native write, not a model path or card, selects the file and M
 
 test("invalid, nested and private filenames never reach the reader", async () => {
   const { start, observed } = fixture();
-  const { alice } = start();
-  const owner = (await alice.workbench()).viewer.id;
+  const { alice, historical } = start();
   observed.response = "Done";
   for (const name of [
     "../oops.md",
@@ -1072,27 +1047,41 @@ test("invalid, nested and private filenames never reach the reader", async () =>
     `${crypto.randomUUID()}.md`,
   ]) {
     observed.filename = name;
-    const result = await finish(alice, await alice.sendMessage({ text: "Export" }, owner));
+    const old = await historical("Export");
+    await expect(alice.recheckFile(old.thread.at(-1)!.id), name).rejects.toThrow();
+    const result = await alice.workbench();
     expect(result.thread.at(-1), name).toMatchObject({ status: "failed", parts: [] });
     expect(result.artifacts).toBeEmpty();
   }
   expect(observed.reads).toBeEmpty();
 });
 
+test("legacy recheck refuses CLI-only tasks even with a matching hash and a valid on-disk write", async () => {
+  const { start, observed } = fixture();
+  const { alice, db, historical } = start();
+  const before = await historical("Export");
+  const reply = before.thread.at(-1)!;
+  const submitted = observed.prompts[0].content[0];
+  const task = JSON.parse(submitted.text);
+  expect(task).not.toHaveProperty("delivery");
+  submitted.text = JSON.stringify({ ...task, delivery: "cli" });
+  db.update(messages)
+    .set({ agentPromptHash: digest(submitted.text) })
+    .where(eq(messages.id, reply.id))
+    .run();
+  await expect(alice.recheckFile(reply.id)).rejects.toMatchObject({ status: 400 });
+  expect(observed.reads).toBeEmpty();
+  expect(await alice.workbench()).toEqual(before);
+});
+
 test("v2 retries bind the original task, profile and random directory across restart", async () => {
   const { start, observed } = fixture();
   const old = start();
-  const owner = (await old.alice.workbench()).viewer.id;
   await old.alice.addMemory({ text: "Use headings" }, "pm");
   Object.assign(observed, { fault: "unreadable", filename: "计划.csv", response: "准备好了。" });
-  const state = await finish(
-    old.alice,
-    await old.alice.sendMessage(
-      { text: `Export   weekly\n${"weekly   notes ".repeat(200)}`.trim(), botId: "pm" },
-      owner,
-    ),
-  );
+  const state = await old.historical(`Export   weekly\n${"weekly   notes ".repeat(200)}`.trim());
   const reply = state.thread.at(-1)!;
+  await expect(old.alice.recheckFile(reply.id)).rejects.toThrow();
   expect(reply).toMatchObject({ status: "failed", parts: [], canRecheck: true });
   await old.stop();
   const { alice, bob } = start();

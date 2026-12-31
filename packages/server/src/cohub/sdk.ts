@@ -9,8 +9,16 @@ import {
   type SessionTurnResponse,
 } from "@neta-art/cohub";
 import { prepareAgent } from "./agent";
+import {
+  nativeDefaults,
+  privateStream,
+  steer,
+  submitNative,
+  verifyNative,
+  waitNative,
+} from "./native";
 import { readPromptCache } from "./prompt-cache";
-import { agentResult, sourceText, streamReply, textOf } from "./stream";
+import { recheckDelivery, sourceText, streamReply, textOf } from "./stream";
 import type { AssistantSpace, CohubAdapter, Prompt, SpaceFiles } from "./types";
 
 type Space = ReturnType<CohubClient["space"]>;
@@ -122,6 +130,36 @@ async function memoryPass(space: Space, user: string, input: Prompt) {
   }
 }
 
+async function waitWebhooks(space: Space, names: string[], signal: AbortSignal) {
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
+  deadline.throwIfAborted();
+  // The authenticated SDK list has no signal option. Bound the read as well as the retry delay.
+  const expired = new Promise<never>((_, reject) => {
+    deadline.addEventListener("abort", () => reject(deadline.reason), { once: true });
+  });
+  for (;;) {
+    const { items } = await Promise.race([space.webhooks.list(), expired]);
+    let ready = true;
+    for (const name of names) {
+      const matches = items.filter((item) => item.name === name);
+      if (!matches.length) {
+        ready = false;
+        continue;
+      }
+      const [item] = matches;
+      if (
+        matches.length !== 1 ||
+        item.path !== `.cohub/hooks/${name}.yml` ||
+        item.action !== "run" ||
+        item.hasSecret !== true
+      )
+        throw new Error("Unexpected webhook registration");
+    }
+    if (ready) return;
+    await delay(1_000, undefined, { signal: deadline });
+  }
+}
+
 function bind(client: CohubClient, space: Space, user: string): AssistantSpace {
   const listCronJobs = async () => {
     const { jobs } = await client.cronJobs.list(space.id);
@@ -155,13 +193,28 @@ function bind(client: CohubClient, space: Space, user: string): AssistantSpace {
     },
     prepareAgent: (sessionId, modSpaceId, busy) =>
       prepareAgent(client, space, user, sessionId, modSpaceId, busy),
-    async recheckFile(turnId, input) {
-      const { deliveryPath } = await agentResult(space, input, user, turnId);
-      if (!deliveryPath) throw new Error("No file delivered");
-      return deliveryPath;
+    recheckFile: (turnId, input) => recheckDelivery(space, input, user, turnId),
+    stream: (input) =>
+      input.privateNotes || input.native || input.outputDir !== undefined
+        ? privateStream(client, space, user, input)
+        : streamReply(space, input),
+    async createWorker() {
+      const { session } = await space.sessions.create({ title: "Cobo Worker" });
+      if (
+        !session.id ||
+        session.spaceId !== space.id ||
+        session.userUuid !== user ||
+        session.archivedAt ||
+        session.activeTurn
+      )
+        throw new Error("Unexpected worker session");
+      return session.id;
     },
-    stream: (input) => streamReply(space, input, user),
-    async submit({ sessionId, clientMessageId, compactFirst, text }) {
+    steer: (input) => steer(space, user, input),
+    waitNative: (sessionId, turnId, signal) => waitNative(space, user, sessionId, turnId, signal),
+    async submit(input) {
+      if (input.native) return (await submitNative(client, space, user, input)).turnId;
+      const { sessionId, clientMessageId, compactFirst, text } = input;
       const result = await space.prompt({
         sessionId,
         clientMessageId,
@@ -181,7 +234,7 @@ function bind(client: CohubClient, space: Space, user: string): AssistantSpace {
     },
     memoryPass: (input) => memoryPass(space, user, input),
     promptCache: (sessionId) => readPromptCache(client, space.id, sessionId),
-    async settled(sessionId, turnId) {
+    async settled(sessionId, turnId, options) {
       const { session, turn } = await space.session(sessionId).turns.get(turnId);
       if (
         session.spaceId !== space.id ||
@@ -193,6 +246,14 @@ function bind(client: CohubClient, space: Space, user: string): AssistantSpace {
       if (!SETTLED_TURN_STATUSES.some((status) => status === turn.status))
         throw new Error("Turn not settled yet");
       if (!isAgentTurn(turn) || turn.intent === "compact") return null;
+      if (options?.native) {
+        verifyNative({ session, turn }, space, user, sessionId, turnId);
+        const prompt = turn.userContent && sourceText(turn);
+        if (!prompt) throw new Error("Missing native task");
+        return turn.status === "completed"
+          ? { prompt, text: "" }
+          : { prompt, text: "", failed: true };
+      }
       const prompt = conversationText(turn.userText ?? textOf(turn.userContent));
       if (turn.status !== "completed") return { prompt, text: "", failed: true };
       return {
@@ -240,9 +301,16 @@ function bind(client: CohubClient, space: Space, user: string): AssistantSpace {
         "cmp /mods/cobo/lib/cobo.mjs .cohub/cobo/lib/cobo.mjs",
       ]),
     probe: (hooks) => probe(client, space, hooks),
+    waitWebhooks: (names, signal) => waitWebhooks(space, names, signal),
     listCronJobs,
-    async createCronJob({ sessionId, text, cronExpression, timezone }) {
+    async createCronJob({ sessionId, text, cronExpression, timezone, native }) {
+      if (native) {
+        const { session } = await space.session(sessionId).get();
+        if (session.userUuid !== user || session.archivedAt)
+          throw new Error("Unexpected schedule owner");
+      }
       const result = await space.prompt({
+        ...(native && nativeDefaults),
         sessionId,
         content: [{ type: "text", text }],
         schedule: { mode: "repeat", cronExpression, timezone },

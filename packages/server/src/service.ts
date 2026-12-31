@@ -1,8 +1,10 @@
-import { eq } from "drizzle-orm";
+import { ProductId } from "@cobo/protocol";
+import { and, eq } from "drizzle-orm";
 import { initializeAgentMemory } from "./agent-memory";
 import { createAuth, type Auth, type Principal } from "./auth";
+import { resumeCollaboration } from "./cli/collaboration";
 import { FakeCohubAdapter, SdkCohubAdapter, type AssistantSpace } from "./cohub";
-import { messages, openDatabase, type CoboDatabase } from "./db";
+import { assistants, messages, openDatabase, type CoboDatabase } from "./db";
 import { tickOffline } from "./demo-loops";
 import { demoCheck } from "./demo-review";
 import { demoReply } from "./demo-team";
@@ -10,7 +12,7 @@ import { fail } from "./errors";
 import { Feed } from "./feed";
 import { provisionAssistantSpace, reopenOffline } from "./provision";
 import { checkIntegration, provisionDirect } from "./provision/direct";
-import { refreshTeamMemory } from "./team";
+import { botForSession, refreshTeamMemory } from "./team";
 import { createRelay, webhookKeys } from "./webhooks";
 
 export type RunOptions = { refreshMemory?: boolean; existingOnly?: boolean };
@@ -40,6 +42,7 @@ export class Service {
   readonly relayWebhook: ReturnType<typeof createRelay>;
   private readonly fakes = new Map<string, FakeCohubAdapter>();
   private readonly feeds = new Map<string, Feed>();
+  private readonly initialized = new WeakSet<Feed>();
   private readonly pending = new Map<string, Promise<unknown>>();
   private readonly jobs = new Set<Promise<void>>();
   private readonly shutdown = new AbortController();
@@ -61,12 +64,14 @@ export class Service {
     try {
       this.auth = createAuth(this.db, env);
       checkIntegration(this.db, this.auth.direct);
-      this.webhookKeys = this.auth.direct
-        ? () => fail("forbidden")
-        : webhookKeys(env, this.auth.origin);
-      this.relayWebhook = this.auth.direct
-        ? () => fail("forbidden")
-        : createRelay(env.COHUB_BASE_URL);
+      this.webhookKeys =
+        this.auth.integration === "direct"
+          ? () => fail("forbidden")
+          : webhookKeys(env, this.auth.origin);
+      this.relayWebhook =
+        this.auth.integration === "direct"
+          ? () => fail("forbidden")
+          : createRelay(env.COHUB_BASE_URL);
       if (!this.auth.direct && this.auth.mode !== "dev" && !env.COBO_PLATFORM_MOD_SPACE_ID?.trim())
         throw new Error("Missing COBO_PLATFORM_MOD_SPACE_ID");
       if (this.auth.mode === "dev" && env.NODE_ENV === "development") {
@@ -101,12 +106,30 @@ export class Service {
   private prepare(
     userId: string,
     adapter: SdkCohubAdapter | FakeCohubAdapter,
-    execution: boolean,
+    execution: Execution | undefined,
     existingOnly: boolean,
   ) {
     if (existingOnly && this.auth.integration !== "agent") fail("forbidden");
     if (this.auth.direct) {
-      if (execution || adapter.kind !== "sdk") fail("forbidden");
+      if (adapter.kind !== "sdk") fail("forbidden");
+      if (execution) {
+        const { grant } = execution;
+        if (!existingOnly || grant.actorUserId !== execution.cohubUserId) fail("forbidden");
+        if (grant.exp <= Math.floor(Date.now() / 1000)) fail("unauthorized");
+        const ready = this.db
+          .select({ id: assistants.mainSessionId })
+          .from(assistants)
+          .where(
+            and(
+              eq(assistants.userId, userId),
+              eq(assistants.cohubSpaceId, grant.spaceId),
+              eq(assistants.spaceState, "ready"),
+              eq(assistants.setupVersion, -1),
+            ),
+          )
+          .get();
+        if (!ready?.id) fail("forbidden");
+      }
       return provisionDirect(
         this.db,
         userId,
@@ -119,8 +142,87 @@ export class Service {
     return provisionAssistantSpace(this.db, userId, adapter, {
       origin: this.auth.origin,
       modSpaceId: this.env.COBO_PLATFORM_MOD_SPACE_ID,
-      execution,
+      execution: !!execution,
     });
+  }
+
+  private async resumeTurn(
+    ctx: Workspace,
+    row: typeof messages.$inferSelect,
+    sessionId: string,
+    turnId: string,
+  ) {
+    const { db, userId, space, signal, feed } = ctx;
+    function bound() {
+      try {
+        const bot = botForSession(ctx, sessionId);
+        return bot.botId === row.botId && bot.mainSessionId === sessionId;
+      } catch {
+        return false;
+      }
+    }
+    const scope = and(
+      eq(messages.userId, userId),
+      eq(messages.botId, row.botId),
+      eq(messages.cohubSessionId, sessionId),
+      eq(messages.cohubTurnId, turnId),
+    );
+    const verified = bound();
+    let completed = false;
+    if (verified && space.waitNative) {
+      try {
+        const timeout = AbortSignal.timeout(10 * 60_000);
+        completed =
+          (await space.waitNative(sessionId, turnId, AbortSignal.any([signal, timeout]))) ===
+          "completed";
+      } catch {
+        if (signal.aborted) return;
+        // An unavailable status cannot invalidate an already committed delivery.
+        completed = db
+          .select({ item: messages.itemJson })
+          .from(messages)
+          .where(scope)
+          .all()
+          .some(
+            ({ item }) =>
+              item.role === "assistant" && item.status === "complete" && item.parts.length > 0,
+          );
+      }
+    }
+    if (signal.aborted) return;
+    const status = completed && bound() ? "complete" : "failed";
+    const changed = db
+      .update(messages)
+      .set({ itemJson: { ...row.itemJson, status }, updatedAt: Date.now() })
+      .where(and(scope, eq(messages.id, row.id), eq(messages.itemJson, row.itemJson)))
+      .returning({ id: messages.id })
+      .get();
+    if (changed && verified) feed.publish();
+  }
+
+  private settleInterrupted(ctx: Workspace) {
+    const { feed } = ctx;
+    const rows = this.db.select().from(messages).where(eq(messages.userId, feed.userId)).all();
+    for (const row of rows) {
+      if (row.itemJson.status !== "streaming") continue;
+      const item = { ...row.itemJson };
+      item.status = "failed";
+      if (feed.integration === "agent" && item.role === "assistant") {
+        item.parts = [];
+        item.canRecheck = row.cohubTurnId && row.agentPromptHash ? true : undefined;
+      } else if (
+        feed.integration === "agent" &&
+        item.role === "user" &&
+        row.cohubSessionId &&
+        row.cohubTurnId &&
+        ProductId.safeParse(row.cohubSessionId).success &&
+        ProductId.safeParse(row.cohubTurnId).success
+      ) {
+        ctx.background(this.resumeTurn(ctx, row, row.cohubSessionId, row.cohubTurnId));
+        continue;
+      }
+      this.db.update(messages).set({ itemJson: item }).where(eq(messages.id, row.id)).run();
+    }
   }
 
   // Only serialize the short request phase, never the model generation or SSE lifetime.
@@ -145,28 +247,15 @@ export class Service {
     { refreshMemory = false, existingOnly = false }: RunOptions = {},
   ): Promise<T> {
     const { userId } = caller;
+    const execution = "grant" in caller ? caller : undefined;
+    let deferred = false;
     const run = async () => {
       const adapter = this.adapter(caller);
-      let deferred = false;
+      const background: Promise<void>[] = [];
       try {
-        const binding = await this.prepare(userId, adapter, "grant" in caller, existingOnly);
+        const binding = await this.prepare(userId, adapter, execution, existingOnly);
         const feed = this.feeds.get(userId) ?? new Feed(this.db, userId, this.auth.integration);
-        if (!existingOnly && !this.feeds.has(userId)) {
-          for (const { id, itemJson, cohubTurnId, agentPromptHash } of this.db
-            .select()
-            .from(messages)
-            .where(eq(messages.userId, userId))
-            .all()) {
-            if (itemJson.status !== "streaming") continue;
-            const failed = { ...itemJson, status: "failed" as const };
-            if (feed.integration === "agent" && itemJson.role === "assistant") {
-              failed.parts = [];
-              failed.canRecheck = cohubTurnId && agentPromptHash ? true : undefined;
-            }
-            this.db.update(messages).set({ itemJson: failed }).where(eq(messages.id, id)).run();
-          }
-          this.feeds.set(userId, feed);
-        }
+        this.feeds.set(userId, feed);
         const ctx: Workspace = {
           ...binding,
           botId: "cos",
@@ -179,26 +268,42 @@ export class Service {
           simulate: adapter.kind === "fake" ? demoReply : undefined,
           webhookKeys: (id) => this.webhookKeys(userId, binding.space.id, id),
           signal: this.shutdown.signal,
-          background: (run) => {
-            deferred = true;
-            const job = run.finally(() => adapter.close());
-            this.jobs.add(job);
-            void job.catch(() => {}).finally(() => this.jobs.delete(job));
+          background: (job) => {
+            background.push(job.catch(() => {}));
           },
         };
-        if (!existingOnly && !("grant" in caller) && (!feed.memoryLoaded || refreshMemory)) {
+        if (!existingOnly && !this.initialized.has(feed)) {
+          this.settleInterrupted(ctx);
+          if (!execution && feed.integration === "agent") resumeCollaboration(ctx);
+          this.initialized.add(feed);
+        }
+        if (!existingOnly && !execution && (!feed.memoryLoaded || refreshMemory)) {
           if (feed.integration === "agent") await initializeAgentMemory(ctx);
           else if (feed.integration === "full") await refreshTeamMemory(ctx);
         }
         return await work(ctx);
       } finally {
-        if (!deferred) await adapter.close();
+        if (!background.length) await adapter.close();
+        else {
+          deferred = true;
+          const job = (async () => {
+            try {
+              // A running job may enqueue more work on this same adapter.
+              while (background.length) await Promise.all(background.splice(0));
+              await adapter.close();
+            } finally {
+              execution?.client.dispose();
+            }
+          })();
+          this.jobs.add(job);
+          void job.catch(() => {}).finally(() => this.jobs.delete(job));
+        }
       }
     };
     try {
       return await this.exclusive(userId, run);
     } finally {
-      if ("grant" in caller) caller.client.dispose();
+      if (!deferred) execution?.client.dispose();
     }
   }
 

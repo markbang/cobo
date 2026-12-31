@@ -1,15 +1,16 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
+import type { InteractionSpec } from "@cobo/protocol";
 import { eq } from "drizzle-orm";
 import { parseState } from "../../cobo-cli/platform-mod/tools/memory-state";
 import { changeAgentMemory, initializeAgentMemory, memorySnapshot } from "./agent-memory";
 import { afterAgentTurn } from "./agent-pass";
 import { SdkCohubAdapter, type Prompt } from "./cohub";
 import { MemoryFiles } from "./cohub/fake";
-import { artifacts, assistants, bots, openDatabase, userPreferences, users } from "./db";
+import { artifacts, assistants, bots, messages, openDatabase, userPreferences, users } from "./db";
 import { Feed } from "./feed";
 import type { Workspace } from "./service";
 import { forBot } from "./team";
-import { addMessage } from "./thread";
+import { addAgentCard, addMessage, cardFor, importReply, send } from "./thread";
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -166,11 +167,215 @@ async function fixture() {
     const before = memorySnapshot(owner);
     return {
       id,
-      run: (delivered = false) => afterAgentTurn(owner, id, task, assistant, delivered, before),
+      run: () => afterAgentTurn(owner, id, task, before),
     };
   }
   return { ctx, space, submitted, fault, state, turn };
 }
+
+test("silent user turns settle in place and run memory once; private content and native files are ignored", async () => {
+  const { ctx, space, state, submitted } = await fixture();
+  const jobs: Promise<void>[] = [];
+  ctx.background = (job) => jobs.push(job);
+  let request: Prompt | undefined;
+  const id = "private-turn";
+  const note = "PRIVATE NOTE: draft, tool log and automatic attachment";
+  space.stream = async function* (input) {
+    request = input;
+    input.onAccepted!(id);
+    yield { turnId: id, text: note, done: false };
+    yield { turnId: id, text: note, deliveryPath: "bots/cos/deliverables/hidden.md", done: true };
+  };
+  const initial = send(ctx, personal);
+  expect(initial.thread).toMatchObject([{ role: "user", status: "streaming" }]);
+  expect(initial.bots![0].status).toBe("thinking");
+  await Promise.all(jobs);
+  expect(request).toMatchObject({ privateNotes: true, sessionId: ctx.mainSessionId });
+  const final = ctx.feed.snapshot();
+  expect(final.thread).toEqual([{ ...initial.thread[0], status: "complete" }]);
+  expect(final.bots![0].status).toBe("done");
+  expect(final.artifacts).toBeEmpty();
+  expect((await state()).log).toBeEmpty();
+  await afterAgentTurn(ctx, id, personal);
+  expect(submitted).toHaveLength(1);
+  expect((await state()).entries).toMatchObject([{ text: personal }]);
+  expect(JSON.stringify([submitted, ctx.db.select().from(messages).all(), final])).not.toContain(
+    note,
+  );
+  expect(() => importReply(ctx, id, note)).toThrow("forbidden");
+});
+
+test("multiple explicit deliveries precede settlement and replay intact, without draft frames", async () => {
+  const { ctx, space, submitted } = await fixture();
+  const pending: Promise<void>[] = [];
+  ctx.background = (job) => pending.push(job);
+  const ready = Promise.withResolvers<void>();
+  const stop = Promise.withResolvers<void>();
+  const id = "opaque-origin";
+  const note = "NEVER PUBLIC";
+  const spec: InteractionSpec = {
+    version: 1,
+    fallback: "**Release now?**",
+    component: { kind: "decision", title: "Release?", options: [{ id: "go", label: "Ship" }] },
+  };
+  space.stream = async function* (input) {
+    addMessage(ctx, "assistant", [{ type: "markdown", text: "Checking" }], id);
+    ctx.feed.publish();
+    input.onAccepted!(id);
+    yield { turnId: id, text: note, done: false };
+    addAgentCard(ctx, id, "first", spec);
+    ctx.feed.publish();
+    ready.resolve();
+    await stop.promise;
+    yield { turnId: id, text: note, done: true };
+  };
+  const initial = send(ctx, personal);
+  await Promise.race([ready.promise, pending[0]]);
+  const active = ctx.feed.snapshot();
+  expect(active.thread).toMatchObject([
+    { role: "user", status: "streaming" },
+    { role: "assistant", status: "complete", parts: [{ text: "Checking" }] },
+    { role: "assistant", status: "complete", parts: [{ blockId: "first", spec }] },
+  ]);
+  expect(active.bots![0].status).toBe("working");
+  const messageId = active.thread[2].id;
+  expect(active.decisions).toMatchObject([{ messageId, blockId: "first", status: "pending" }]);
+  expect(cardFor(ctx, messageId, "first")).toEqual({ turnId: id, component: spec.component });
+  expect(() => cardFor(forBot(ctx, "pm"), messageId, "first")).toThrow();
+  expect(() => cardFor(ctx, active.thread[1].id, "first")).toThrow();
+  await afterAgentTurn(ctx, id, personal);
+  expect(submitted).toBeEmpty();
+  stop.resolve();
+  await Promise.all(pending);
+  const final = ctx.feed.snapshot();
+  expect(final.thread).toEqual([
+    { ...initial.thread[0], status: "complete" },
+    ...active.thread.slice(1),
+  ]);
+  expect(final.bots![0].status).toBe("waiting");
+  expect(submitted).toHaveLength(1);
+  const response = ctx.feed.subscribe(
+    new Request(ctx.origin, { headers: { "last-event-id": String(initial.cursor) } }),
+    () => true,
+  );
+  ctx.feed.close();
+  const events = await response.text();
+  expect(events).toContain("Checking");
+  expect(events).toContain(spec.fallback);
+  expect(events).not.toMatch(/NEVER PUBLIC|message\.delta|opaque-origin/);
+  expect(JSON.stringify([submitted, ctx.db.select().from(messages).all()])).not.toContain(note);
+});
+
+test("CLI cards reject foreign sessions, private content, unverified files and duplicate decisions atomically", async () => {
+  const { ctx } = await fixture();
+  const id = "original-turn";
+  const spec = {
+    version: 1,
+    fallback: "Choose one",
+    component: { kind: "decision", title: "Ship?", options: [{ id: "approve", label: "Yes" }] },
+  } satisfies InteractionSpec;
+  const foreign = { ...ctx, mainSessionId: forBot(ctx, "pm").mainSessionId };
+  expect(() => addAgentCard(foreign, id, "block", spec)).toThrow();
+  expect(() =>
+    addAgentCard(ctx, id, "block", { ...spec, fallback: "See /workspace/out" }),
+  ).toThrow();
+  expect(() =>
+    addAgentCard(ctx, id, "block", {
+      ...spec,
+      component: { kind: "artifact", title: "Fake", artifactId: "fake" },
+    }),
+  ).toThrow();
+  expect(ctx.feed.snapshot().thread).toBeEmpty();
+  addAgentCard(ctx, id, "block", spec);
+  expect(() => addAgentCard(ctx, id, "block", spec)).toThrow("conflict");
+  addAgentCard(ctx, id, "next", { ...spec, component: { ...spec.component, kind: "options" } });
+  const state = ctx.feed.snapshot();
+  expect(state.thread).toHaveLength(2);
+  expect(state.decisions).toHaveLength(1);
+  expect(state.decisions[0].messageId).toBe(state.thread[0].id);
+  expect(cardFor(ctx, state.thread[1].id, "next").component.kind).toBe("options");
+});
+
+test("an accepted turn cannot adopt another Bot's delivery or a previously bound user turn", async () => {
+  const { ctx, space, submitted } = await fixture();
+  const jobs: Promise<void>[] = [];
+  ctx.background = (job) => jobs.push(job);
+  addMessage(forBot(ctx, "pm"), "assistant", [{ type: "markdown", text: "PM update" }], "foreign");
+  addMessage(ctx, "user", [{ type: "markdown", text: "Earlier task" }], "previous");
+  for (const id of ["foreign", "previous"]) {
+    space.stream = async function* (input) {
+      input.onAccepted!(id);
+      yield { turnId: id, text: "", done: true };
+    };
+    const sent = send(ctx, personal);
+    await Promise.all(jobs);
+    const item = sent.thread.at(-1)!;
+    expect(ctx.feed.snapshot().thread.at(-1)).toEqual({ ...item, status: "failed" });
+    const row = ctx.db.select().from(messages).where(eq(messages.id, item.id)).get();
+    expect(row?.cohubTurnId).toBeNull();
+  }
+  expect(submitted).toBeEmpty();
+});
+
+test.each([
+  ["unaccepted", "failed"],
+  ["accepted", "streaming"],
+  ["acknowledged", "streaming"],
+  ["completed", "complete"],
+] as const)("shutdown while %s leaves the user item %s", async (phase, status) => {
+  const { ctx, space, submitted } = await fixture();
+  const shutdown = new AbortController();
+  ctx.signal = shutdown.signal;
+  const jobs: Promise<void>[] = [];
+  ctx.background = (job) => jobs.push(job);
+  const id = "shutdown-turn";
+  space.stream = async function* (input) {
+    if (phase !== "unaccepted") input.onAccepted!(id);
+    if (phase === "acknowledged") {
+      addMessage(ctx, "assistant", [{ type: "markdown", text: "Checking" }], id);
+      ctx.feed.publish();
+    }
+    shutdown.abort();
+    if (phase === "completed") yield { turnId: id, text: "", done: true };
+    else input.signal!.throwIfAborted();
+  };
+  const [user] = send(ctx, personal).thread;
+  await Promise.all(jobs);
+  const row = ctx.db.select().from(messages).where(eq(messages.id, user.id)).get();
+  expect(row?.cohubTurnId).toBe(phase === "unaccepted" ? null : id);
+  expect(row?.itemJson).toEqual({ ...user, status });
+  const { thread } = ctx.feed.snapshot();
+  expect(thread[0]).toEqual(row!.itemJson);
+  if (phase === "acknowledged")
+    expect(thread[1]).toMatchObject({ status: "complete", parts: [{ text: "Checking" }] });
+  else expect(thread).toHaveLength(1);
+  expect(submitted).toBeEmpty();
+});
+
+test("unaccepted, interrupted and mismatched turns fail on the user item, without a receipt, retry or memory", async () => {
+  const { ctx, space, submitted } = await fixture();
+  const jobs: Promise<void>[] = [];
+  ctx.background = (job) => jobs.push(job);
+  for (const fault of ["refused", "unaccepted", "crash", "ended", "changed"]) {
+    space.stream = async function* (input) {
+      if (fault === "refused") throw new Error("PRIVATE rejection");
+      if (fault !== "unaccepted") input.onAccepted!(fault);
+      yield { turnId: fault, text: "PRIVATE draft", done: false };
+      if (fault === "crash") throw new Error("PRIVATE tool log");
+      if (fault === "ended") return;
+      yield { turnId: fault === "changed" ? "other" : fault, text: "PRIVATE final", done: true };
+    };
+    const initial = send(ctx, personal);
+    await Promise.all(jobs);
+    const final = ctx.feed.snapshot();
+    expect(final.thread).toHaveLength(jobs.length);
+    expect(final.thread.at(-1)).toEqual({ ...initial.thread.at(-1)!, status: "failed" });
+    expect(final.bots![0].status).toBe("error");
+    await afterAgentTurn(ctx, fault, personal);
+  }
+  expect(submitted).toBeEmpty();
+  expect(JSON.stringify(ctx.db.select().from(messages).all())).not.toContain("PRIVATE");
+});
 
 test("agent passes are native read-only, scoped, compact when idle, and never echo the result", async () => {
   const { ctx, submitted, turn, state, fault } = await fixture();
@@ -417,7 +622,7 @@ test("wrong identities, non-agent turns, mismatched prompts and tool calls canno
 test("no recursion, secrets, injected directives, invented facts, role changes or unauthorized sharing", async () => {
   const { ctx, state, turn, fault, submitted } = await fixture();
   await turn("Memory pass: loop").run();
-  await afterAgentTurn(ctx, "uncommitted", personal, assistant, false);
+  await afterAgentTurn(ctx, "uncommitted", personal);
   expect(submitted).toHaveLength(0);
   for (const task of [
     `password: unsafe. ${personal}`,
@@ -531,8 +736,8 @@ test("a late or repeated pass cannot overwrite edits or resurrect forgotten fact
   }
 });
 
-function attachVerifiedFile(ctx: Workspace, turnId: string) {
-  const fileId = "verified-file";
+function attachVerifiedFile(ctx: Workspace, turnId: string, fileId = "verified-file") {
+  const title = `${fileId}.md`;
   ctx.db
     .insert(artifacts)
     .values({
@@ -541,7 +746,7 @@ function attachVerifiedFile(ctx: Workspace, turnId: string) {
       botId: "cos",
       cohubSpaceId: ctx.space.id,
       mime: "text/markdown",
-      path: "bots/cos/deliverables/report.md",
+      path: `bots/cos/deliverables/${title}`,
       hash: "verified",
     })
     .run();
@@ -554,8 +759,8 @@ function attachVerifiedFile(ctx: Workspace, turnId: string) {
         blockId: `file-${fileId}`,
         spec: {
           version: 1,
-          fallback: "report.md",
-          component: { kind: "artifact", artifactId: fileId, title: "report.md" },
+          fallback: title,
+          component: { kind: "artifact", artifactId: fileId, title },
         },
       },
     ],
@@ -574,7 +779,7 @@ test("filtered evidence skips the model and cache, not foreground refresh or ver
     throw new Error("Unexpected cache lookup");
   };
   expect(ctx.feed.memoryEntries).toEqual([]);
-  await current.run(true);
+  await current.run();
   expect(submitted).toEqual([]);
   expect(ctx.feed.memoryEntries).toEqual(updated.entries);
   expect((await state()).log).toMatchObject([{ text: `Delivered file: ${fileId}` }]);
@@ -585,6 +790,7 @@ test("only one pass per bot at a time, and only verified file deliveries reach t
   const { ctx, space, state, turn } = await fixture();
   const first = turn(personal);
   const fileId = attachVerifiedFile(ctx, first.id);
+  const secondFileId = attachVerifiedFile(ctx, first.id, "second-file");
   const start = Promise.withResolvers<void>();
   const finish = Promise.withResolvers<string>();
   const seen: string[] = [];
@@ -596,14 +802,17 @@ test("only one pass per bot at a time, and only verified file deliveries reach t
     }
     return '{"ops":[]}';
   };
-  const one = first.run(true);
+  const one = first.run();
   await start.promise;
-  const two = turn("other").run(true);
-  await turn("different bot", forBot(ctx, "pm")).run(true);
+  const two = turn("other").run();
+  await turn("different bot", forBot(ctx, "pm")).run();
   expect(seen).toEqual(["cos-memory", "pm-memory"]);
   finish.resolve('{"ops":[]}');
   await Promise.all([one, two]);
   expect(seen).toEqual(["cos-memory", "pm-memory", "cos-memory"]);
-  expect((await state()).log).toMatchObject([{ text: `Delivered file: ${fileId}` }]);
+  expect((await state()).log).toMatchObject([
+    { text: `Delivered file: ${fileId}` },
+    { text: `Delivered file: ${secondFileId}` },
+  ]);
   expect((await state("pm")).log).toEqual([]);
 });

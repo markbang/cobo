@@ -12,7 +12,7 @@ import type { Auth } from "./auth";
 import { readViewer } from "./auth/users";
 import type { AssistantSpace } from "./cohub";
 import { assistants, bots, type CoboDatabase } from "./db";
-import { fail, unwrap } from "./errors";
+import { fail, parse, unwrap } from "./errors";
 import { defaultPersona } from "./personas";
 import { ensureDirectTeam } from "./provision/direct";
 import type { Workspace } from "./service";
@@ -38,7 +38,7 @@ function profile(
   const { slug, isPrimary } = row;
   const defaults =
     slug === "cos" || slug === "pm" ? defaultPersona(slug, locale, integration) : undefined;
-  return BotProfile.parse({
+  return parse(BotProfile, {
     slug,
     isPrimary,
     name: row.name ?? defaults?.name,
@@ -124,6 +124,7 @@ export function agentTask(
     task,
     outputDir,
     text: JSON.stringify({
+      delivery: "cli",
       bot: { slug, name, role, instructions, antiJobs },
       task,
       outputDir,
@@ -229,15 +230,30 @@ export async function ensureTeam(
   }
 }
 
+function saveProfile(ctx: Workspace, write: () => Bot | undefined) {
+  ctx.db.transaction(() => {
+    const row = write();
+    if (!row) fail("conflict");
+    if (ctx.feed.integration !== "agent" || row.isPrimary) return;
+    // Validate the merged row, including localized defaults, before committing the patch.
+    const { locale } = readViewer(ctx.db, ctx.userId).preferences;
+    const { role, instructions, antiJobs } = profile(row, locale, "agent");
+    for (const field of [role, instructions, antiJobs]) {
+      if (!/[^\s\p{Cc}\p{Default_Ignorable_Code_Point}]/u.test(field)) fail("invalid_request");
+    }
+  });
+}
+
 export async function createBot(ctx: Workspace, input: CreateBot) {
   const { db, userId, space } = ctx;
-  const row = db
-    .insert(bots)
-    .values({ ...input, userId })
-    .onConflictDoNothing()
-    .returning()
-    .get();
-  if (!row) fail("conflict");
+  saveProfile(ctx, () =>
+    db
+      .insert(bots)
+      .values({ ...input, userId })
+      .onConflictDoNothing()
+      .returning()
+      .get(),
+  );
   if (ctx.feed.integration !== "full") {
     const agent = ctx.feed.integration === "agent";
     await ensureDirectTeam(db, userId, space, agent);
@@ -252,10 +268,14 @@ export async function createBot(ctx: Workspace, input: CreateBot) {
 export async function updateBot(ctx: Workspace, slug: string, patch: UpdateBot) {
   const { db, userId, space } = ctx;
   forBot(ctx, slug);
-  db.update(bots)
-    .set({ ...patch, updatedAt: Date.now() })
-    .where(owned(userId, slug))
-    .run();
+  saveProfile(ctx, () =>
+    db
+      .update(bots)
+      .set({ ...patch, updatedAt: Date.now() })
+      .where(owned(userId, slug))
+      .returning()
+      .get(),
+  );
   if (ctx.feed.integration === "full") await ensureTeam(db, userId, space);
   return ctx.feed.publish();
 }

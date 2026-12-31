@@ -1,0 +1,177 @@
+import { Preferences, ProductId } from "@cobo/protocol";
+import { and, eq, sql } from "drizzle-orm";
+import { z } from "zod";
+import { readAgentExecution } from "../auth/agent-execution";
+import { hookDeliveries } from "../db";
+import { bindReceipt, deliveryId } from "../delivery";
+import { body, fail } from "../errors";
+import type { Environment, Service, Workspace } from "../service";
+import { botForSession, forBot } from "../team";
+import { automationCommand, authorizeLoopTurn } from "./automation";
+import { collaborationCommand, workerOwner } from "./collaboration";
+import type { CliCall } from "./types";
+import { workbenchCommand } from "./workbench";
+
+const commands = {
+  say: workbenchCommand,
+  card: workbenchCommand,
+  inbox: workbenchCommand,
+  "preferences-get": workbenchCommand,
+  "preferences-set": workbenchCommand,
+  "bot-list": workbenchCommand,
+  "bot-create": workbenchCommand,
+  "bot-update": workbenchCommand,
+  artifact: workbenchCommand,
+  "artifact-list": workbenchCommand,
+  memory: workbenchCommand,
+  notify: workbenchCommand,
+  "notification-list": workbenchCommand,
+  "notification-read": workbenchCommand,
+  tell: collaborationCommand,
+  report: collaborationCommand,
+  steer: collaborationCommand,
+  spawn: collaborationCommand,
+  "worker-list": collaborationCommand,
+  "worker-get": collaborationCommand,
+  "worker-steer": collaborationCommand,
+  wake: collaborationCommand,
+  "loop-list": automationCommand,
+  "loop-create": automationCommand,
+  "loop-update": automationCommand,
+  "loop-run": automationCommand,
+  "loop-webhook": automationCommand,
+  "hook-fs": automationCommand,
+  "hook-webhook": automationCommand,
+  "hook-settled": automationCommand,
+};
+
+const envelope = z.strictObject({
+  deliveryKey: z.string().max(256).regex(/^\S+$/),
+  payload: z.record(z.string(), z.unknown()),
+});
+
+function authorized(ctx: Workspace, call: CliCall) {
+  const { source, action, sessionId, turnId, deliveryKey, payload } = call;
+  if (source === "hook") {
+    if (
+      !action.startsWith("hook-") ||
+      payload.spaceId !== ctx.space.id ||
+      payload.eventId !== deliveryKey
+    )
+      fail("forbidden");
+    if (action === "hook-settled") {
+      if ((sessionId && sessionId !== payload.sessionId) || (turnId && turnId !== payload.turnId))
+        fail("forbidden");
+    } else if (sessionId || turnId) fail("forbidden");
+    return ctx;
+  }
+  if (!sessionId || !turnId || action.startsWith("hook-")) fail("forbidden");
+  if (action === "wake") return forBot(ctx, workerOwner(ctx, sessionId, turnId));
+  const bot = botForSession(ctx, sessionId);
+  if (bot.mainSessionId !== sessionId || !bot.memorySessionId) fail("forbidden");
+  authorizeLoopTurn(bot, call);
+  return bot;
+}
+
+// Preserve public handles across lost responses, never prompts, memory or webhook secrets.
+const receipt = z.object({
+  ok: z.boolean().optional(),
+  enabled: z.boolean().optional(),
+  changed: z.boolean().optional(),
+  preferences: Preferences.optional(),
+  id: ProductId.optional(),
+  botId: ProductId.optional(),
+  messageId: ProductId.optional(),
+  blockId: ProductId.optional(),
+  artifactId: ProductId.optional(),
+  handoffId: ProductId.optional(),
+  workerId: ProductId.optional(),
+});
+
+async function deliver(workspace: Workspace, call: CliCall) {
+  const { db, userId, space } = workspace;
+  const { source, action, sessionId, turnId, deliveryKey, payload } = call;
+  const command = commands[action as keyof typeof commands];
+  // One file event can match several independently configured automation hooks.
+  const identity =
+    source === "hook"
+      ? [source, payload.hookPath, deliveryKey]
+      : [source, sessionId, turnId, deliveryKey];
+  const prefix = `cli:${deliveryId("cli", identity)}:`;
+  const pending = `${prefix}pending`;
+  const scope = and(eq(hookDeliveries.userId, userId), eq(hookDeliveries.cohubSpaceId, space.id));
+  const existing = db
+    .select({ key: hookDeliveries.deliveryKey })
+    .from(hookDeliveries)
+    .where(and(scope, sql`${hookDeliveries.deliveryKey} GLOB ${`${prefix}*`}`))
+    .get();
+  // A successful wake consumes the worker's grant to report. Only its exact ACK can be replayed.
+  const ctx =
+    existing && action === "wake" && source === "turn" ? workspace : authorized(workspace, call);
+  db.transaction(() => bindReceipt(ctx, "cli", identity, [action, payload]));
+  if (existing?.key === pending) fail("conflict");
+  if (existing) return receipt.parse(JSON.parse(existing.key.slice(prefix.length)));
+  const read =
+    action.endsWith("-list") ||
+    action.endsWith("-get") ||
+    action === "inbox" ||
+    action === "loop-webhook" ||
+    (action === "memory" && payload.action === "list");
+  if (read) return command(ctx, call);
+
+  // Native submissions have upstream idempotency keys. Chat inserts need a durable
+  // fence if the process stops between the domain commit and its acknowledgement.
+  const chat = action === "say" || action === "card";
+  const reservation = and(scope, eq(hookDeliveries.deliveryKey, pending));
+  const save = (key: string) =>
+    db.insert(hookDeliveries).values({ userId, cohubSpaceId: space.id, deliveryKey: key }).run();
+  if (chat) save(pending);
+  const result = await command(ctx, call).catch((error) => {
+    if (chat) db.delete(hookDeliveries).where(reservation).run();
+    throw error;
+  });
+  try {
+    const key = prefix + JSON.stringify(receipt.parse(result));
+    if (chat) db.update(hookDeliveries).set({ deliveryKey: key }).where(reservation).run();
+    else save(key);
+    return result;
+  } finally {
+    ctx.feed.publish();
+  }
+}
+
+export async function cliCallback(
+  service: Service,
+  req: Request,
+  action: string,
+  env: Environment,
+) {
+  if (service.auth.integration !== "agent" || !Object.hasOwn(commands, action)) fail("not_found");
+  if (req.headers.has("origin") || req.headers.has("cookie") || req.headers.has("sec-fetch-site"))
+    fail("forbidden");
+  if (new URL(req.url).search) fail("invalid_request");
+  if (!req.headers.has("authorization")) fail("unauthorized");
+  const input = await body(req, envelope);
+  const execution = await readAgentExecution(service.db, req, env, { action, ...input });
+  if (!execution) fail("unauthorized");
+  const { grant, prompt } = execution;
+  return service.run(
+    execution,
+    async (ctx) => {
+      const { source, sessionId, turnId } = grant;
+      if (grant.exp <= Math.floor(Date.now() / 1000)) fail("unauthorized");
+      if (grant.spaceId !== ctx.space.id || (source !== "turn" && source !== "hook"))
+        fail("forbidden");
+      const call: CliCall = {
+        ...input,
+        action,
+        source,
+        sessionId: sessionId ?? "",
+        turnId: turnId ?? "",
+        prompt,
+      };
+      return deliver(ctx, call);
+    },
+    { existingOnly: true },
+  );
+}

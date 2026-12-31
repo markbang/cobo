@@ -1,9 +1,4 @@
-import {
-  isAgentTurn,
-  type CohubClient,
-  type ContentBlock,
-  type SessionTurnRecord,
-} from "@neta-art/cohub";
+import type { CohubClient, ContentBlock, SessionTurnRecord } from "@neta-art/cohub";
 import { writtenFile } from "./delivery";
 import type { FileRecheck, Prompt, Reply } from "./types";
 
@@ -48,16 +43,12 @@ function completed(turn: SessionTurnRecord): Reply | null {
   }
 }
 
-function nativeAgent(turn: SessionTurnRecord) {
-  return isAgentTurn(turn) && turn.meta?.mode !== "chat" && turn.intent !== "compact";
-}
-
-export async function agentResult(
+export async function recheckDelivery(
   space: Space,
-  input: Prompt | FileRecheck,
+  input: FileRecheck,
   user: string,
   turnId: string,
-): Promise<Reply> {
+): Promise<string> {
   const { sessionId, signal } = input;
   const target = space.session(sessionId);
   const { session, turn } = await target.turns.get(turnId, { signal });
@@ -68,38 +59,24 @@ export async function agentResult(
     turn.userUuid !== user ||
     turn.sessionId !== sessionId ||
     turn.id !== turnId ||
-    !nativeAgent(turn) ||
+    turn.executionKind !== "agent" ||
+    turn.meta?.mode === "chat" ||
+    turn.intent === "compact" ||
     turn.status !== "completed"
   )
     throw new Error("Unverified agent turn");
   const source = sourceText(turn);
   if (!source) throw new Error("Missing source task");
-  const recheck = "targetFor" in input;
-  let delivery;
-  if (recheck) {
-    if (turn.executionKind !== "agent") throw new Error("Missing source task");
-    delivery = input.targetFor(source);
-  } else {
-    if (!input.outputDir || source !== input.text) throw new Error("Unverified delivery target");
-    delivery = { outputDir: input.outputDir, legacyPath: undefined };
-  }
-  const reply = completed(turn)!;
-  const marked = /\[file\]/i.test(reply.text);
-  if (recheck && delivery.legacyPath && /^\s*\[answer\]/i.test(reply.text))
+  const delivery = input.targetFor(source);
+  if (delivery.legacyPath && /^\s*\[answer\]/i.test(completed(turn)!.text))
     throw new Error("No file requested");
-  if (marked && !recheck) input.onFile?.();
-  let deliveryPath: string | undefined;
   const calls = turn.intermediateSummary?.toolCallCount;
-  if (calls && Number.isSafeInteger(calls) && calls > 0) {
-    const changes = await target.files({ signal });
-    if (changes.sessionId !== sessionId) throw new Error("Unexpected file owner");
-    deliveryPath = writtenFile(delivery, turn, changes.files);
-  }
-  if (!deliveryPath) {
-    if (marked || recheck) throw new Error("Missing write evidence");
-    return reply;
-  }
-  if (!recheck && !marked) input.onFile?.();
+  if (!calls || !Number.isSafeInteger(calls) || calls < 1)
+    throw new Error("Missing write evidence");
+  const changes = await target.files({ signal });
+  if (changes.sessionId !== sessionId) throw new Error("Unexpected file owner");
+  const deliveryPath = writtenFile(delivery, turn, changes.files);
+  if (!deliveryPath) throw new Error("Missing write evidence");
   const entry = await space.files.stat(deliveryPath, { signal });
   if (
     entry?.type !== "file" ||
@@ -109,27 +86,18 @@ export async function agentResult(
     entry.size > 2 * 1024 * 1024
   )
     throw new Error("Missing or invalid file");
-  return { ...reply, text: "", deliveryPath };
+  return deliveryPath;
 }
 
-export async function* streamReply(
-  space: Space,
-  input: Prompt,
-  user: string,
-): AsyncGenerator<Reply> {
-  const { sessionId, clientMessageId, compactFirst, outputDir } = input;
+export async function* streamReply(space: Space, input: Prompt): AsyncGenerator<Reply> {
+  const { sessionId, clientMessageId, compactFirst } = input;
   input.signal?.throwIfAborted();
-  if (
-    outputDir &&
-    (input.chatSystem !== undefined ||
-      (await space.files.stat(outputDir, { signal: input.signal })))
-  )
-    throw new Error("Invalid delivery target");
+  if (input.privateNotes || input.native || input.outputDir !== undefined)
+    throw new Error("Native agent replies are private");
   const result = await space.prompt({
     sessionId,
     clientMessageId,
     compactFirst,
-    ...(outputDir && { mode: "agent", accessMode: "full_access", harness: "cohub" }),
     ...(input.chatSystem !== undefined && {
       mode: "chat",
       accessMode: "read_only",
@@ -142,13 +110,7 @@ export async function* streamReply(
     !result.turn.id ||
     result.turn.sessionId !== sessionId ||
     result.session.id !== sessionId ||
-    result.session.spaceId !== space.id ||
-    (outputDir &&
-      (result.session.userUuid !== user ||
-        result.turn.userUuid !== user ||
-        ((result.turn.userText != null || result.turn.userContent != null) &&
-          sourceText(result.turn) !== input.text) ||
-        !nativeAgent(result.turn)))
+    result.session.spaceId !== space.id
   ) {
     throw new Error("Assistant prompt was not accepted in the requested session");
   }
@@ -157,7 +119,7 @@ export async function* streamReply(
   const session = space.session(sessionId);
   let final = completed(result.turn);
   if (final) {
-    yield outputDir ? await agentResult(space, input, user, turnId) : final;
+    yield final;
     return;
   }
 
@@ -219,7 +181,7 @@ export async function* streamReply(
         });
       }
     }
-    yield outputDir ? await agentResult(space, input, user, turnId) : final;
+    yield final;
   } finally {
     unsubscribe();
   }

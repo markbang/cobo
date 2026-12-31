@@ -100,7 +100,7 @@ function proposals(raw: string, evidence: ReturnType<typeof facts>) {
   });
 }
 
-function claim(ctx: Workspace, turnId: string, task: string, delivered: boolean) {
+function claim(ctx: Workspace, turnId: string, task: string) {
   const { db, userId, botId, space, mainSessionId, memorySessionId } = ctx;
   const binding = botForSession(ctx, mainSessionId);
   if (
@@ -123,17 +123,14 @@ function claim(ctx: Workspace, turnId: string, task: string, delivered: boolean)
       ),
     )
     .all()
-    .map(({ item }) => item)
-    .filter((item) => item.status === "complete");
+    .map(({ item }) => item);
+  const users = items.filter((item) => item.role === "user");
   if (
-    !items.some(({ role }) => role === "assistant") ||
-    !items.some(
-      ({ role, parts }) =>
-        role === "user" &&
-        parts.length === 1 &&
-        parts[0].type === "markdown" &&
-        parts[0].text === task,
-    )
+    users.length !== 1 ||
+    users[0].status !== "complete" ||
+    users[0].parts.length !== 1 ||
+    users[0].parts[0].type !== "markdown" ||
+    users[0].parts[0].text !== task
   )
     return;
   const clientMessageId = createHash("sha256")
@@ -146,25 +143,22 @@ function claim(ctx: Workspace, turnId: string, task: string, delivered: boolean)
     .returning()
     .get();
   if (!claimed) return;
-  if (delivered) {
-    for (const item of items) {
-      if (item.role !== "assistant") continue;
-      for (const part of item.parts) {
-        if (part.type !== "interaction" || part.spec.component.kind !== "artifact") continue;
-        const { artifactId } = part.spec.component;
-        if (isTurnArtifact(ctx, turnId, artifactId)) return { clientMessageId, artifactId };
-      }
+  const artifactIds = new Set<string>();
+  for (const item of items) {
+    if (item.role !== "assistant" || item.status !== "complete") continue;
+    for (const part of item.parts) {
+      if (part.type !== "interaction" || part.spec.component.kind !== "artifact") continue;
+      const { artifactId } = part.spec.component;
+      if (isTurnArtifact(ctx, turnId, artifactId)) artifactIds.add(artifactId);
     }
   }
-  return { clientMessageId };
+  return { clientMessageId, artifactIds };
 }
 
 export async function afterAgentTurn(
   ctx: Workspace,
   turnId: string,
   task: string,
-  _reply: string,
-  delivered: boolean,
   before = memorySnapshot(ctx),
 ): Promise<void> {
   const { space, feed, memorySessionId: sessionId, signal } = ctx;
@@ -178,7 +172,7 @@ export async function afterAgentTurn(
   )
     return;
   const clean = outputFilter(ctx.db, ctx.userId, turnId)(task);
-  const source = claim(ctx, turnId, clean, delivered);
+  const source = claim(ctx, turnId, clean);
   if (!source) return;
   const user = task === clean ? evidence(task) : "";
   await refreshAgentMemory(ctx);
@@ -188,13 +182,15 @@ export async function afterAgentTurn(
   const previous = queue.get(sessionId) ?? Promise.resolve();
   const run = async () => {
     signal.throwIfAborted();
-    if (source.artifactId && before.has(ctx.botId) && foreground.has(ctx.botId))
-      await changeAgentMemory(
-        ctx,
-        ctx.botId,
-        { action: "log", text: `Delivered file: ${source.artifactId}` },
-        false,
-      );
+    if (before.has(ctx.botId) && foreground.has(ctx.botId)) {
+      for (const artifactId of source.artifactIds)
+        await changeAgentMemory(
+          ctx,
+          ctx.botId,
+          { action: "log", text: `Delivered file: ${artifactId}` },
+          false,
+        );
+    }
     const candidates = facts(user);
     if (!candidates.length) return;
     const cache = await space.promptCache(sessionId);

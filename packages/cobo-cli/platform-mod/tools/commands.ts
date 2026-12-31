@@ -1,0 +1,294 @@
+import { parseArgs } from "node:util";
+import { learnedClause } from "./learn.ts";
+import { safeMemoryText } from "./memory-state.ts";
+
+export class CliError extends Error {}
+
+const scope = "[--scope personal|shared]";
+const responsibilities =
+  "State what the Bot owns in role and instructions. In antiJobs, say what it must not do and which Bot takes over (see cobo bot list).";
+const usage = {
+  say: "[TEXT]  Send Markdown to the user.",
+  card: `[JSON]  {"version":1,"fallback":"Markdown","component":{"kind":"decision","title":"Ship?","options":[{"id":"yes","label":"Yes"}]}}
+    decision/options: title, options[{id,label}]; multi: 2–12 choices.
+    comparison: 2–6 choices, each with benefit and tradeoff too.
+    brief: title, time (HH:mm), parameters[{id,label,options,optionId}].`,
+  inbox: " List pending decisions.",
+  "preferences get": " Read current preferences.",
+  "preferences set":
+    "[JSON]  Patch locale (zh-CN|en), theme (system|light|dark), notifications (boolean).",
+  "bot list": " Show own botId and team profiles.",
+  "bot create": `[JSON]  {slug,name,role,instructions,antiJobs,avatar}; avatar: cos|pm|mint|plum|coral|indigo.
+    ${responsibilities}
+    cobo bot create '{"slug":"pm","name":"PM","role":"Project planning","instructions":"Plan milestones and track risks.","antiJobs":"Do not approve budgets. Refer budget requests to cos.","avatar":"pm"}'`,
+  "bot update": `<slug> [JSON]  Patch name, role, instructions, antiJobs or avatar.
+    ${responsibilities}
+    cobo bot update pm '{"role":"Release planning","instructions":"Track launch dates and blockers.","antiJobs":"Do not deploy. Refer deployment requests to cos."}'`,
+  tell: "<slug> [TEXT] [--context TEXT]  Delegate a goal; returns handoffId.",
+  report: "<handoffId> [TEXT] [--artifact ID]...  Report back to the delegating Bot.",
+  steer: "<handoffId> [TEXT]  Correct a running delegation.",
+  artifact:
+    "<path>  Publish a verified file under this turn's outputDir (workspace-relative path).",
+  "artifact list": " List existing files.",
+  "memory list": `${scope}  List memories (default scope: personal).`,
+  "memory learn":
+    "[TEXT]  One verbatim durable preference, personal only. Never restores forgotten facts.",
+  "memory remember": `[TEXT] ${scope}  Explicit save.`,
+  "memory edit": `<id> [TEXT] ${scope}  Explicit replacement.`,
+  "memory forget": `<id> ${scope}  Forget and prevent automatic restoration.`,
+  "memory log": "[TEXT]  Append a personal work log line.",
+  notify: "[TEXT] [--delivery banner|silent] [--collapse-key KEY]  Send a notification title.",
+  "notification list": " List notifications.",
+  "notification read": "<id>  Mark as read.",
+  "loop list": " List automations.",
+  "loop create": `[JSON]  {title,trigger,botId?}; trigger examples:
+    {"kind":"schedule","cron":"0 9 * * *","timezone":"Asia/Shanghai"}
+    {"kind":"change","source":"memory"} (or deliverables) | {"kind":"webhook"}`,
+  "loop enable": "<id>  Enable automation.",
+  "loop disable": "<id>  Disable automation.",
+  "loop run": "<id>  Run once.",
+  "loop webhook": "<id>  Show webhook configuration without the secret.",
+  spawn:
+    "[TEXT] [--model MODEL] [--provider PROVIDER] [--thinking-level low|medium|high] [--context-window N]  Start a task; returns workerId.",
+  "worker list": " List own workers.",
+  "worker get": "<workerId>  Check a worker.",
+  "worker steer": "<workerId> [TEXT]  Correct a running worker.",
+  wake: "[TEXT]  Worker only: report to your own Bot's main chat.",
+  "hook fs": " Platform only: read file change event from COHUB_HOOK_*.",
+  "hook webhook": " Platform only: read webhook event from COHUB_HOOK_*.",
+  "hook settled": " Platform only: read finalized turn from COHUB_HOOK_*.",
+};
+
+type Name = keyof typeof usage;
+const names = Object.keys(usage) as Name[];
+const flags: Partial<Record<Name, string[]>> = {
+  tell: ["context"],
+  report: ["artifact"],
+  notify: ["delivery", "collapse-key"],
+  spawn: ["model", "provider", "thinking-level", "context-window"],
+  "memory list": ["scope"],
+  "memory remember": ["scope"],
+  "memory edit": ["scope"],
+  "memory forget": ["scope"],
+};
+
+function commandName(args: string[]) {
+  return (
+    names.find((key) => key === `${args[0]} ${args[1]}`) ??
+    names.find((key) => !key.includes(" ") && key === args[0])
+  );
+}
+
+export function help(args: string[]) {
+  const end = args.indexOf("--");
+  const words = end < 0 ? args : args.slice(0, end);
+  const index = words.findIndex((word) => word === "--help" || word === "-h");
+  if (args.length && index < 0) return;
+  const key = words.slice(0, index).join(" ");
+  const selected = names.filter((name) => !key || name === key || name.startsWith(`${key} `));
+  if (!selected.length) throw new CliError("unknown_command");
+  return `Usage: cobo <command> [--help]
+Main chat only, except worker wake and platform hooks. Success: JSON; failure: stderr and nonzero exit.
+Quote TEXT or JSON as a single argument, omit it or use - to read UTF-8 stdin. Use -- before literal leading dashes.
+${selected.map((name) => `  cobo ${name} ${usage[name]}`).join("\n")}`;
+}
+
+function parse(name: Name, args: string[]) {
+  try {
+    const options = Object.fromEntries(
+      (flags[name] ?? []).map((key) => [key, { type: "string", multiple: true } as const]),
+    );
+    const { values, positionals } = parseArgs({ args, allowPositionals: true, options });
+    for (const [key, list] of Object.entries(values)) {
+      if (!list || (key !== "artifact" && list.length !== 1) || list.some((item) => !item.trim()))
+        throw new CliError("invalid_option");
+    }
+    return { values, positionals };
+  } catch {
+    throw new CliError("invalid_option");
+  }
+}
+
+async function input(value?: string) {
+  const maxBytes = 128 * 1024;
+  if (value === undefined || value === "-") {
+    if (process.stdin.isTTY) throw new CliError("missing_input");
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const chunk of process.stdin) {
+      size += chunk.length;
+      if (size > maxBytes) throw new CliError("input_too_large");
+      chunks.push(chunk);
+    }
+    try {
+      value = new TextDecoder("utf-8", { fatal: true })
+        .decode(Buffer.concat(chunks))
+        .replace(/\r?\n$/, "");
+    } catch {
+      throw new CliError("invalid_utf8");
+    }
+  }
+  if (!value.trim()) throw new CliError("missing_input");
+  if (Buffer.byteLength(value) > maxBytes) throw new CliError("input_too_large");
+  return value;
+}
+
+function json(value: string): unknown {
+  try {
+    return JSON.parse(value);
+  } catch {
+    throw new CliError("invalid_json");
+  }
+}
+
+function hook(name: "hook fs" | "hook webhook" | "hook settled") {
+  const field = (key: string) => {
+    const value = process.env[`COHUB_HOOK_${key}`];
+    if (!value) throw new CliError(`missing_hook_${key.toLowerCase()}`);
+    return value;
+  };
+  const list = (key: string) => {
+    const value = field(key);
+    const items = value.startsWith("[") ? json(value) : value.split("\n").filter(Boolean);
+    if (!Array.isArray(items) || !items.every((item) => typeof item === "string"))
+      throw new CliError("invalid_hook_list");
+    return items;
+  };
+  const eventType = field("EVENT_TYPE");
+  const expected = {
+    "hook fs": "space.fs.changed",
+    "hook webhook": "webhook",
+    "hook settled": "session.turn.finalized",
+  };
+  if (expected[name] !== eventType) throw new CliError("wrong_hook_event");
+  const event = {
+    eventId: field("EVENT_ID"),
+    eventType,
+    hookPath: process.env.COHUB_HOOK_PATH,
+    spaceId: process.env.COHUB_HOOK_SPACE_ID,
+    occurredAt: process.env.COHUB_HOOK_OCCURRED_AT,
+  };
+  if (name === "hook settled")
+    return { ...event, sessionId: field("SESSION_ID"), turnId: field("TURN_ID") };
+  if (name === "hook webhook")
+    return { ...event, webhookName: field("WEBHOOK_NAME"), body: json(field("WEBHOOK_BODY")) };
+  const changeCount = Number(field("FS_CHANGE_COUNT"));
+  if (!Number.isSafeInteger(changeCount) || changeCount < 0)
+    throw new CliError("invalid_change_count");
+  return { ...event, paths: list("FS_PATHS"), kinds: list("FS_KINDS"), changeCount };
+}
+
+type Call = { action: string; payload: object; deliveryKey?: string };
+
+export async function command(args: string[]): Promise<Call> {
+  const name = commandName(args);
+  if (!name) throw new CliError("unknown_command");
+  const { values, positionals } = parse(name, args.slice(name.split(" ").length));
+  const option = (key: string) => values[key]?.[0];
+  const choice = (key: string, allowed: string[]) => {
+    const value = option(key);
+    if (value && !allowed.includes(value)) throw new CliError(`invalid_${key}`);
+    return value;
+  };
+  const id = () => {
+    const value = positionals.shift();
+    if (!value?.trim()) throw new CliError("missing_argument");
+    return value;
+  };
+  const text = () => input(positionals.shift());
+  const object = async () => {
+    const data = json(await text());
+    if (!data || typeof data !== "object" || Array.isArray(data))
+      throw new CliError("expected_json_object");
+    return data;
+  };
+  const send = (payload: object, action = name.replace(" ", "-"), deliveryKey?: string) => {
+    if (positionals.length) throw new CliError("unexpected_argument");
+    return { action, payload, deliveryKey };
+  };
+  switch (name) {
+    case "say":
+      return send({ text: await text() });
+    case "card":
+      return send({ spec: await object() });
+    case "inbox":
+    case "bot list":
+    case "preferences get":
+    case "artifact list":
+    case "notification list":
+    case "loop list":
+    case "worker list":
+      return send({});
+    case "preferences set":
+    case "bot create":
+    case "loop create":
+      return send(await object());
+    case "bot update":
+      return send({ slug: id(), patch: await object() });
+    case "tell":
+      return send({ toBotId: id(), goal: await text(), context: option("context") });
+    case "report":
+      return send({ handoffId: id(), report: await text(), artifactIds: values.artifact });
+    case "steer":
+      return send({ handoffId: id(), text: await text() });
+    case "artifact":
+      return send({ path: id() });
+    case "memory list":
+    case "memory learn":
+    case "memory remember":
+    case "memory edit":
+    case "memory forget":
+    case "memory log": {
+      const action = name.split(" ")[1];
+      const scope = choice("scope", ["personal", "shared"]) ?? "personal";
+      const entry = action === "edit" || action === "forget" ? id() : undefined;
+      let value = action === "forget" || action === "list" ? undefined : await text();
+      if (action === "learn") {
+        try {
+          value = learnedClause(value);
+        } catch {
+          throw new CliError("invalid_clause");
+        }
+      }
+      if (value && !safeMemoryText(value)) throw new CliError("unsafe_memory_text");
+      return send({ action, scope, id: entry, text: value }, "memory");
+    }
+    case "notify":
+      return send({
+        title: await text(),
+        delivery: choice("delivery", ["banner", "silent"]),
+        collapseKey: option("collapse-key"),
+      });
+    case "notification read":
+    case "loop run":
+    case "loop webhook":
+      return send({ id: id() });
+    case "loop enable":
+    case "loop disable":
+      return send({ id: id(), enabled: name === "loop enable" }, "loop-update");
+    case "spawn": {
+      const size = option("context-window");
+      if (size && (!/^[1-9]\d*$/.test(size) || !Number.isSafeInteger(Number(size))))
+        throw new CliError("invalid_context_window");
+      return send({
+        task: await text(),
+        model: option("model"),
+        provider: option("provider"),
+        thinkingLevel: choice("thinking-level", ["low", "medium", "high"]),
+        contextWindow: size ? Number(size) : undefined,
+      });
+    }
+    case "worker get":
+      return send({ workerId: id() });
+    case "worker steer":
+      return send({ workerId: id(), text: await text() });
+    case "wake":
+      return send({ report: await text() });
+    case "hook fs":
+    case "hook webhook":
+    case "hook settled": {
+      const payload = hook(name);
+      return send(payload, name.replace(" ", "-"), payload.eventId);
+    }
+  }
+}

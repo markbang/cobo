@@ -10,15 +10,13 @@ import {
 import { and, eq } from "drizzle-orm";
 import { coreMemory, memorySnapshot } from "./agent-memory";
 import { afterAgentTurn } from "./agent-pass";
-import { registerAgentArtifact } from "./artifacts";
 import { readViewer } from "./auth";
 import type { Prompt } from "./cohub";
-import { agentText, assertInlineReply } from "./cohub/inline";
 import { outputFilter } from "./cohub/output";
 import { decisions, messages } from "./db";
 import { fail } from "./errors";
 import type { Workspace } from "./service";
-import { agentTask, botPrompt, chatSystem, digest, forBot } from "./team";
+import { agentTask, botPrompt, chatSystem, forBot } from "./team";
 
 type Card = Extract<MessagePart, { type: "interaction" }>;
 type Choice = Exclude<InteractionSpec["component"], { kind: "options" | "artifact" }>;
@@ -55,7 +53,10 @@ export function addMessage(
     role,
     parts,
     createdAt: Date.now(),
-    status: role === "assistant" && !turnId ? "streaming" : "complete",
+    status:
+      !turnId && (role === "assistant" || ctx.feed.integration === "agent")
+        ? "streaming"
+        : "complete",
   });
   ctx.db
     .insert(messages)
@@ -134,6 +135,23 @@ export function registerDecision(ctx: Workspace, turnId: string, blockId: string
     turnId,
   );
   saveDecision(ctx, item.id, turnId, blockId, choice);
+}
+
+export function addAgentCard(
+  ctx: Workspace,
+  turnId: string,
+  blockId: string,
+  spec: InteractionSpec,
+): void {
+  if (ctx.feed.integration !== "agent" || !turnId) fail("forbidden");
+  const { component } = spec;
+  const raw = JSON.stringify(spec);
+  if (component.kind === "artifact" || protect(ctx, turnId, raw) !== raw) fail("invalid_request");
+  ctx.db.transaction(() => {
+    if (decisionFor(ctx, turnId, blockId)) fail("conflict");
+    const item = addMessage(ctx, "assistant", [{ type: "interaction", blockId, spec }], turnId);
+    if (component.kind !== "options") saveDecision(ctx, item.id, turnId, blockId, component);
+  });
 }
 
 export function cardFor(
@@ -234,13 +252,13 @@ export function send(ctx: Workspace, input: string | InteractionAction) {
   const { prompt, reply } = ctx.db.transaction(() => {
     const text = typeof input === "string" ? input : select(ctx, input);
     const user = addMessage(ctx, "user", [{ type: "markdown", text: protect(ctx, "", text) }]);
-    const reply = addMessage(ctx, "assistant", []);
-    const task =
-      ctx.feed.integration === "agent"
-        ? agentTask(ctx, text, coreMemory(ctx))
-        : ctx.feed.integration === "direct"
-          ? { text, chatSystem: chatSystem(ctx) }
-          : { text: ctx.offline ? text : botPrompt(ctx, `[cobo-user] ${JSON.stringify(text)}`) };
+    const agent = ctx.feed.integration === "agent";
+    const reply = agent ? user : addMessage(ctx, "assistant", []);
+    const task = agent
+      ? { ...agentTask(ctx, text, coreMemory(ctx)), privateNotes: true }
+      : ctx.feed.integration === "direct"
+        ? { text, chatSystem: chatSystem(ctx) }
+        : { text: ctx.offline ? text : botPrompt(ctx, `[cobo-user] ${JSON.stringify(text)}`) };
     return {
       prompt: {
         ...task,
@@ -257,14 +275,13 @@ export function send(ctx: Workspace, input: string | InteractionAction) {
   return snapshot;
 }
 
-function write(ctx: Workspace, item: ThreadItem, turnId?: string, agentPromptHash?: string) {
+function write(ctx: Workspace, item: ThreadItem, turnId?: string) {
   ctx.db
     .update(messages)
     .set({
       itemJson: ThreadItem.parse(item),
       updatedAt: Date.now(),
       cohubTurnId: turnId,
-      agentPromptHash,
     })
     .where(
       and(eq(messages.userId, ctx.userId), eq(messages.botId, ctx.botId), eq(messages.id, item.id)),
@@ -311,20 +328,72 @@ function parser(ctx: Workspace) {
 }
 
 export function importReply(ctx: Workspace, turnId: string, text: string) {
+  if (ctx.feed.integration === "agent") fail("forbidden");
   const parse = parser(ctx);
   const parts = appendParts(parse.push(protect(ctx, turnId, text)), parse.finish());
   const item = addMessage(ctx, "assistant", parts, turnId);
   finish(ctx, item, turnId);
 }
 
+// The user item owns the turn lifecycle. Only explicit deliveries create assistant items.
+async function runAgent(ctx: Workspace, user: ThreadItem, prompt: Prompt) {
+  const before = memorySnapshot(ctx);
+  let turnId: string | undefined;
+  let complete = false;
+  try {
+    const source = ctx.space.stream({
+      ...prompt,
+      onAccepted(id) {
+        if (!id || turnId) fail("conflict");
+        // A CLI callback may commit before the prompt response reaches us.
+        const existing = ctx.db
+          .select()
+          .from(messages)
+          .where(and(eq(messages.userId, ctx.userId), eq(messages.cohubTurnId, id)))
+          .all();
+        if (
+          existing.some(
+            (row) =>
+              row.botId !== ctx.botId ||
+              row.cohubSessionId !== ctx.mainSessionId ||
+              row.itemJson.role !== "assistant" ||
+              row.itemJson.status !== "complete",
+          )
+        )
+          fail("conflict");
+        write(ctx, user, id);
+        turnId = id;
+      },
+    });
+    for await (const reply of source) {
+      if (!turnId || reply.turnId !== turnId) fail("unavailable");
+      if (reply.done) {
+        complete = true;
+        break;
+      }
+    }
+  } catch {
+    complete = false;
+  }
+  // Shutdown stops the observer, not the accepted native turn. Startup resumes its binding.
+  if (ctx.signal.aborted && turnId && !complete) return;
+  write(ctx, { ...user, status: complete ? "complete" : "failed" }, turnId);
+  ctx.feed.publish();
+  if (!complete || !turnId) return;
+  try {
+    await afterAgentTurn(ctx, turnId, prompt.task!, before);
+  } catch {
+    if (!ctx.signal.aborted) console.error("cobo.agent_memory_pass_failed");
+  }
+}
+
 async function stream(ctx: Workspace, item: ThreadItem, prompt: Prompt) {
-  const before = prompt.outputDir ? memorySnapshot(ctx) : undefined;
+  if (ctx.feed.integration === "agent") return runAgent(ctx, item, prompt);
   let parse = parser(ctx);
   let previous = "";
   let turnId: string | undefined;
   let filter: ReturnType<typeof outputFilter> | undefined;
   let draft: MessagePart[] = [];
-  let fileAttempt = false;
   function append(parts: MessagePart[]) {
     const id = turnId;
     if (!parts.length || !id) return;
@@ -343,20 +412,8 @@ async function stream(ctx: Workspace, item: ThreadItem, prompt: Prompt) {
   try {
     const source = ctx.space.stream({
       ...prompt,
-      onFile: () => {
-        fileAttempt = true;
-      },
       onAccepted: (id) => {
         // Record the correlation before waiting for a first text chunk: hooks can arrive first.
-        if (
-          prompt.outputDir &&
-          ctx.db
-            .select({ id: messages.id })
-            .from(messages)
-            .where(and(eq(messages.userId, ctx.userId), eq(messages.cohubTurnId, id)))
-            .get()
-        )
-          fail("conflict");
         turnId = id;
         ctx.db
           .update(messages)
@@ -369,49 +426,14 @@ async function stream(ctx: Workspace, item: ThreadItem, prompt: Prompt) {
             ),
           )
           .run();
-        write(ctx, item, id, prompt.outputDir ? digest(prompt.text) : undefined);
+        write(ctx, item, id);
       },
     });
     for await (const reply of source) {
       if (!reply.turnId || (turnId && turnId !== reply.turnId)) fail("unavailable");
       turnId = reply.turnId;
       filter ??= outputFilter(ctx.db, ctx.userId, turnId);
-      const filtered = filter(reply.text, !reply.done);
-      const text = prompt.outputDir ? agentText(filtered, !reply.done, prompt.task) : filtered;
-      if (prompt.outputDir && reply.done) {
-        // Rebuild from the verified final turn: a tool round can replace all earlier text.
-        draft = [];
-        if (reply.deliveryPath) {
-          const register = await registerAgentArtifact(
-            ctx,
-            reply.turnId,
-            reply.deliveryPath,
-            (card) => {
-              write(ctx, { ...item, status: "complete", parts: [card] }, reply.turnId);
-            },
-          );
-          ctx.db.transaction(register);
-        } else {
-          const final = parser(ctx);
-          const parts = appendParts(final.push(text), final.finish());
-          assertInlineReply(parts, prompt.task);
-          draft = ctx.db.transaction(() => finish(ctx, { ...item, parts }, reply.turnId));
-        }
-        ctx.feed.publish();
-        try {
-          await afterAgentTurn(
-            ctx,
-            reply.turnId,
-            prompt.task!,
-            draft.map((p) => (p.type === "markdown" ? p.text : p.spec.fallback)).join(""),
-            !!reply.deliveryPath,
-            before,
-          );
-        } catch {
-          if (!ctx.signal.aborted) console.error("cobo.agent_memory_pass_failed");
-        }
-        return;
-      }
+      const text = filter(reply.text, !reply.done);
       if (!text.startsWith(previous)) {
         parse = parser(ctx);
         previous = "";
@@ -430,10 +452,9 @@ async function stream(ctx: Workspace, item: ThreadItem, prompt: Prompt) {
       }
     }
   } catch {
-    // Never present an unverified agent draft as the result of a failed turn.
+    // Preserve the partial reply in direct and full modes.
   }
-  if (prompt.outputDir) item = { ...item, parts: [], canRecheck: fileAttempt ? true : undefined };
-  else append(parse.finish());
+  append(parse.finish());
   write(ctx, { ...item, status: "failed" }, turnId);
   ctx.feed.publish();
 }

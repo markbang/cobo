@@ -2,7 +2,8 @@ import { BotId } from "@cobo/protocol";
 import { stringify } from "yaml";
 import { z } from "zod";
 import type { AssistantSpace } from "../cohub";
-import { updateHook } from "../space-fs";
+import { fail } from "../errors";
+import { updateHook, updateSpaceText } from "../space-fs";
 
 const rootPaths = ["memory/**", "goals/**", "deliverables/**"] as const;
 const paths = [...rootPaths, ...rootPaths.map((path) => `bots/*/${path}`)];
@@ -33,23 +34,32 @@ export function trustedOrigin(value: string) {
   return url.origin;
 }
 
-export function generateHooks(origin: string, triggers: HookTrigger[] = []) {
+export const loopSettlementPath = ".cohub/hooks/cobo-loop-settled.yml";
+
+export function generateHooks(origin: string, triggers: HookTrigger[] = [], agent = false) {
   const base = trustedOrigin(origin);
   const hooks = new Map<string, string>();
   function add(name: string, on: object, command: "turn-settled" | "fs-sync" | "webhook") {
     const path = `.cohub/hooks/${name}.yml`;
     if (hooks.has(path)) throw new Error("Duplicate hook name");
+    const operation = { "turn-settled": "settled", "fs-sync": "fs", webhook: "webhook" }[command];
     hooks.set(
       path,
       stringify({
         schema: "cohub.space-hook.v1",
         on,
-        run: `COBO_ORIGIN='${base}' /mods/cobo/bin/cobo hook ${command}`,
+        run: agent
+          ? `bash /mods/cobo/.cohub/setup.sh && cobo hook ${operation}`
+          : `COBO_ORIGIN='${base}' /mods/cobo/bin/cobo hook ${command}`,
       }),
     );
   }
-  add("00-turn-settled", { event: "session.turn.finalized" }, "turn-settled");
-  add("10-fs-sync", { event: "space.fs.changed", paths }, "fs-sync");
+  add(
+    agent ? "cobo-loop-settled" : "00-turn-settled",
+    { event: "session.turn.finalized" },
+    "turn-settled",
+  );
+  if (!agent) add("10-fs-sync", { event: "space.fs.changed", paths }, "fs-sync");
   for (const trigger of triggers) {
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(trigger.id)) throw new Error("Invalid trigger ID");
     const name = `trigger-${trigger.id}`;
@@ -64,6 +74,37 @@ export function generateHooks(origin: string, triggers: HookTrigger[] = []) {
     }
   }
   return hooks;
+}
+
+export async function installAgentHooks(
+  space: AssistantSpace,
+  origin: string,
+  triggers: HookTrigger[],
+  signal: AbortSignal,
+  activate = false,
+) {
+  const written = new Set<string>();
+  for (const [path, content] of generateHooks(origin, triggers, true)) {
+    const result = await updateSpaceText(space.files, path, (current) => {
+      if (!current || current.content === content) return content;
+      // Allow relay key rotation, but never take over an unrelated hook at the same path.
+      const redact = (yaml: string) => yaml.replace(/^  secret: [a-f0-9]{64}$/m, "  secret:");
+      if (redact(content) === content || redact(current.content) !== redact(content))
+        fail("conflict");
+      return content;
+    });
+    if (result.status === "conflict") fail("conflict");
+    if (result.status === "unchanged") continue;
+    if ((await space.files.read(path))?.content !== content) fail("unavailable");
+    written.add(path);
+  }
+  const names = triggers
+    .filter((trigger) => trigger.event === "webhook")
+    .map(({ id }) => `trigger-${id}`)
+    .filter((name) => activate || written.has(`.cohub/hooks/${name}.yml`));
+  if (!names.length) return;
+  if (!space.waitWebhooks) fail("unavailable");
+  await space.waitWebhooks(names, signal).catch(() => fail("unavailable"));
 }
 
 const probeRecord = z.object({

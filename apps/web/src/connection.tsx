@@ -1,4 +1,10 @@
-import type { InteractionAction, SendMessage, WorkbenchSnapshot } from "@cobo/protocol";
+import type {
+  CreateLoop,
+  InteractionAction,
+  SendMessage,
+  UpdateLoop,
+  WorkbenchSnapshot,
+} from "@cobo/protocol";
 import { CoboError, createCoboClient } from "@cobo/sdk";
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { newer, translator, type Locale } from "./model";
@@ -31,7 +37,7 @@ export function useConnection() {
   const locale = preferences?.locale ?? language;
   const theme = preferences?.theme;
   const t = translator(locale);
-  const consentKey = snapshot?.agent ? `cobo-agent-v1:${snapshot.viewer.id}` : undefined;
+  const consentKey = snapshot?.agent ? `cobo-agent-v2:${snapshot.viewer.id}` : undefined;
   const [allowed, setAllowed] = useState<string>();
   useLayoutEffect(() => {
     function sync() {
@@ -69,8 +75,8 @@ export function useConnection() {
       if (
         !window.confirm(
           t(
-            "允许所有成员在你的专属工作区执行命令、读写文件吗？首次安装共享只读扩展会短暂重启工作区。此后发消息和确认卡片都可执行任务。此浏览器将记住你的选择，可在设置中撤销。",
-            "Allow all teammates to run commands and read and write files in your dedicated workspace? Installing the shared read-only extension briefly restarts it. Messages and card choices can then run tasks. This browser remembers your choice until you revoke it in Settings.",
+            "允许所有成员在你的专属工作区执行命令、读写文件吗？首次安装共享只读扩展会短暂重启工作区。发消息、确认卡片和盯办都可触发任务，成员可以互相派活。此浏览器会记住授权，可在设置中撤销。已启用的盯办需另行暂停。",
+            "Allow all teammates to run commands and read and write files in your dedicated workspace? Installing the shared read-only extension briefly restarts it. Messages, card choices and loops can trigger tasks. Teammates can delegate to each other. This browser remembers your choice until you revoke it in Settings. Pause active loops separately.",
           ),
         )
       )
@@ -145,6 +151,9 @@ export function useConnection() {
     revokeAgent: () => rememberConsent(false),
     sendMessage: (input: SendMessage) => api.sendMessage(input, consent()),
     interact: (input: InteractionAction) => api.interact(input, consent()),
+    createLoop: (input: CreateLoop) => api.createLoop(input, consent()),
+    updateLoop: (id: string, patch: UpdateLoop) => api.updateLoop(id, patch, consent()),
+    runLoop: (id: string) => api.runLoop(id, consent()),
     locale,
     setLanguage,
     snapshot,

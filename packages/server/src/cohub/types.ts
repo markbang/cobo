@@ -21,9 +21,16 @@ export type Prompt = {
   onFile?: () => void;
   onAccepted?: (turnId: string) => void;
   compactFirst?: boolean;
+  native?: boolean;
+  privateNotes?: boolean;
+  model?: string;
+  provider?: string;
+  thinkingLevel?: "low" | "medium" | "high";
+  contextWindow?: number;
   signal?: AbortSignal;
 };
 
+export type Steering = Pick<Prompt, "sessionId" | "text" | "clientMessageId"> & { turnId: string };
 export type DeliveryTarget = { outputDir: string; legacyPath?: string };
 export type FileRecheck = {
   sessionId: string;
@@ -35,12 +42,13 @@ export type SettledTurn = { prompt: string; text: string; failed?: boolean };
 export type Reply = { turnId: string; text: string; done: boolean; deliveryPath?: string };
 export type Mount = { id: string; modSpaceId: string; mountSlug: string; enabled: boolean };
 export type CronSpec = {
+  native?: boolean;
   sessionId: string;
   text: string;
   cronExpression: string;
   timezone: string;
 };
-export type CronJob = Omit<CronSpec, "text" | "sessionId"> & {
+export type CronJob = Omit<CronSpec, "text" | "sessionId" | "native"> & {
   id: string;
   sessionId: string | null;
   enabled: boolean;
@@ -55,15 +63,27 @@ export interface AssistantSpace {
   recheckFile?(turnId: string, input: FileRecheck): Promise<string>;
   stream(input: Prompt): AsyncIterable<Reply>;
   submit(input: Prompt): Promise<string>;
+  createWorker?(): Promise<string>;
+  steer?(input: Steering): Promise<void>;
+  waitNative?(
+    sessionId: string,
+    turnId: string,
+    signal: AbortSignal,
+  ): Promise<"completed" | "failed">;
   memoryPass?(input: Prompt): Promise<string>;
   promptCache(sessionId: string): Promise<PromptCache | null>;
-  settled(sessionId: string, turnId: string): Promise<SettledTurn | null>;
+  settled(
+    sessionId: string,
+    turnId: string,
+    options?: { native: true },
+  ): Promise<SettledTurn | null>;
   openFile(path: string, signal: AbortSignal): Promise<ReadableStream<Uint8Array> | null>;
   listMods(): Promise<Mount[]>;
   mountMod(modSpaceId: string): Promise<void>;
   removeMod(id: string): Promise<void>;
   setup(): Promise<void>;
   probe(hooks: ReadonlyMap<string, string>): Promise<void>;
+  waitWebhooks?(names: string[], signal: AbortSignal): Promise<void>;
   createCronJob(spec: CronSpec): Promise<string>;
   listCronJobs(): Promise<CronJob[]>;
   toggleCronJob(id: string, enabled: boolean): Promise<void>;

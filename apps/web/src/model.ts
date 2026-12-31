@@ -16,12 +16,23 @@ export function newer(current: WorkbenchSnapshot | null, next: WorkbenchSnapshot
   return current;
 }
 
+export function streamStates(thread: ThreadItem[]) {
+  const states = new Map<string, "thinking" | "working">();
+  for (const { botId = "cos", role, status, parts } of thread) {
+    if (status === "streaming") {
+      states.set(botId, role === "assistant" && parts.length ? "working" : "thinking");
+    } else if (role === "assistant" && status === "complete" && parts.length && states.has(botId)) {
+      // Agent replies are delivered whole while the original request is still active.
+      states.set(botId, "working");
+    }
+  }
+  return states;
+}
+
 export function agentState(thread: ThreadItem[], pending: boolean) {
-  const latest = thread.at(-1);
-  if (latest?.status === "failed") return "failed";
-  if (latest?.role === "user" || (latest?.status === "streaming" && !latest.parts.length))
-    return "thinking";
-  if (latest?.status === "streaming") return "working";
+  const active = streamStates(thread).get("cos");
+  if (active) return active;
+  if (thread.at(-1)?.status === "failed") return "failed";
   if (pending) return "waiting";
   return "complete";
 }

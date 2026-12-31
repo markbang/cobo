@@ -1,0 +1,349 @@
+import { afterEach, expect, spyOn, test } from "bun:test";
+import { randomBytes } from "node:crypto";
+import { findUser, registerUser } from "../auth/users";
+import { assistants, decisions, hookDeliveries, loops, messages, workers } from "../db";
+import { createApiRuntime } from "../index";
+import { loopPrompt } from "../loops";
+import { agentTask } from "../team";
+
+const cleanups: Array<() => Promise<void>> = [];
+afterEach(async () => {
+  while (cleanups.length) await cleanups.pop()!();
+});
+
+const env = {
+  NODE_ENV: "test",
+  COBO_INTEGRATION: "agent",
+  COBO_DB_PATH: ":memory:",
+  COBO_ORIGIN: "https://cobo.invalid",
+  COHUB_SPACE_ID: "deployment",
+  COBO_PLATFORM_MOD_SPACE_ID: "extension",
+  LOGTO_APP_ID: "fixture",
+  LOGTO_APP_SECRET: randomBytes(32).toString("hex"),
+  LOGTO_COOKIE_SECRET: randomBytes(32).toString("hex"),
+};
+
+test("only agent exposes CLI, and browser identity cannot authorize CLI or unconsented automation", async () => {
+  for (const integration of ["direct", "full", "agent"]) {
+    const { app, close, service } = createApiRuntime({
+      ...env,
+      COBO_INTEGRATION: integration,
+      COHUB_EXECUTION_SIGNING_KEY: randomBytes(32).toString("hex"),
+    });
+    cleanups.push(close);
+    const post = { method: "POST" };
+    const response = await app.request("/api/internal/cli/say", post);
+    if (integration !== "agent") {
+      expect(response.status).toBe(404);
+      continue;
+    }
+    expect(response.status).toBe(401);
+    expect((await app.request("/api/internal/cli/constructor", post)).status).toBe(404);
+    expect((await app.request("/api/internal/agent/notification", post)).status).toBe(404);
+    const origin = env.COBO_ORIGIN;
+    const browserHeaders: HeadersInit[] = [
+      { origin },
+      { cookie: "session_id=browser" },
+      { "sec-fetch-site": "cross-site" },
+    ];
+    for (const headers of browserHeaders) {
+      expect((await app.request("/api/internal/cli/say", { ...post, headers })).status).toBe(403);
+    }
+    spyOn(service.auth, "readPrincipal").mockResolvedValue({
+      userId: "owner",
+      cohubUserId: "alice",
+      accessToken: "fixture",
+    });
+    const unconsented: HeadersInit[] = [
+      { origin },
+      { origin, "x-cobo-allow-agent": "other" },
+      { "x-cobo-allow-agent": "owner" },
+    ];
+    for (const [method, path] of [
+      ["POST", ""],
+      ["POST", "/id/run"],
+      ["PATCH", "/id"],
+    ]) {
+      for (const headers of unconsented) {
+        expect((await app.request(`/api/loops${path}`, { method, headers })).status).toBe(403);
+      }
+    }
+    expect(service.db.select().from(assistants).all()).toBeEmpty();
+  }
+});
+
+async function fixture(automationPrompt?: string) {
+  const userUuid = "alice";
+  const spaceId = "personal-alice";
+  const issued = new Set(["Bearer browser"]);
+  let prompt = "";
+  const wakeups: string[] = [];
+  const upstream = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      if (!issued.has(req.headers.get("authorization") ?? ""))
+        return new Response(null, { status: 401 });
+      const path = new URL(req.url).pathname;
+      if (path === "/api/me") return Response.json({ uuid: userUuid });
+      if (path === `/api/spaces/${spaceId}`) return Response.json({ id: spaceId, userUuid });
+      const session = { id: "main-alice", spaceId, userUuid };
+      if (path === "/api/sessions/main-alice/turns/index")
+        return Response.json({ session, turns: [] });
+      if (path === `/api/spaces/${spaceId}/prompt`) {
+        const input = await req.json();
+        wakeups.push(input.sessionId);
+        return Response.json({
+          mode: "immediate",
+          session,
+          turn: {
+            id: "report-turn",
+            sessionId: session.id,
+            userUuid,
+            executionKind: "agent",
+            status: "queued",
+          },
+        });
+      }
+      const match = /^\/api\/sessions\/([\w-]+)\/turns\/([\w-]+)$/.exec(path);
+      if (!match) return new Response(null, { status: 404 });
+      const [, sessionId, id] = match;
+      return Response.json({
+        session: { id: sessionId, spaceId, userUuid },
+        turn: {
+          id,
+          sessionId,
+          userUuid,
+          status: id === "report-turn" ? "completed" : "running",
+          executionKind: "agent",
+          userContent: [{ type: "text", text: prompt }],
+          assistantText: "never import these private notes",
+        },
+      });
+    },
+  });
+  const { app, service, close } = createApiRuntime({ ...env, COHUB_BASE_URL: upstream.url.origin });
+  cleanups.push(async () => {
+    await close();
+    await upstream.stop(true);
+  });
+  const { db } = service;
+  const profile = {
+    logtoSub: userUuid,
+    cohubUserId: userUuid,
+    displayName: "Alice",
+    email: null,
+    avatarUrl: null,
+  };
+  registerUser(db, profile);
+  const owner = findUser(db, profile)!;
+  db.insert(assistants)
+    .values({
+      userId: owner.userId,
+      cohubSpaceId: spaceId,
+      spaceState: "ready",
+      setupVersion: -1,
+      mainSessionId: "main-alice",
+      memorySessionId: "memory-alice",
+    })
+    .run();
+  const feed = await service.run(
+    { ...owner, accessToken: "browser" },
+    (ctx) => {
+      prompt = automationPrompt ?? agentTask(ctx, "Ask me about the date").text;
+      return ctx.feed;
+    },
+    { existingOnly: true },
+  );
+  function post(action: string, payload: object, deliveryKey: string, patch: object = {}) {
+    const iat = Math.floor(Date.now() / 1000);
+    const claims = {
+      actorUserId: userUuid,
+      spaceId,
+      sessionId: "main-alice",
+      turnId: "current-turn",
+      source: "turn",
+      scopes: ["space.view", "file.view", "session.view", "session.prompt.fullaccess"],
+      iat,
+      exp: iat + 300,
+      ...patch,
+    };
+    const data = [{ typ: "JWT", alg: "HS256" }, claims]
+      .map((part) => Buffer.from(JSON.stringify(part)).toString("base64url"))
+      .join(".");
+    const authorization = `Bearer ${data}.${randomBytes(32).toString("base64url")}`;
+    issued.add(authorization);
+    return app.request(`/api/internal/cli/${action}`, {
+      method: "POST",
+      headers: { authorization, "content-type": "application/json" },
+      body: JSON.stringify({ deliveryKey, payload }),
+    });
+  }
+  return { app, service, db, post, feed, wakeups, owner };
+}
+
+test("automation turns are restricted before dispatch to every CLI domain, including replay", async () => {
+  const loop = { id: "daily", title: "Check arrivals", botId: "cos" };
+  const { db, post, owner, feed } = await fixture(loopPrompt(loop, true));
+  db.insert(loops)
+    .values({
+      ...loop,
+      userId: owner.userId,
+      cohubCronJobId: "daily-schedule",
+      triggerJson: { kind: "schedule", cron: "0 8 * * *", timezone: "UTC" },
+    })
+    .run();
+  const forbidden: [string, object][] = [
+    ["preferences-set", { theme: "dark" }],
+    ["spawn", { task: "Delegate" }],
+    ["loop-update", { id: loop.id, enabled: false }],
+  ];
+  for (const [action, payload] of forbidden) {
+    expect((await post(action, payload, crypto.randomUUID())).status).toBe(403);
+  }
+  expect(db.select().from(hookDeliveries).all()).toBeEmpty();
+  const key = crypto.randomUUID();
+  const say = () => post("say", { text: "New arrivals." }, key);
+  expect((await say()).status).toBe(200);
+  db.update(loops).set({ enabled: false }).run();
+  expect((await say()).status).toBe(403);
+  expect(feed.snapshot().thread).toHaveLength(1);
+});
+
+test("webhook keys are only shown to a same-origin browser owner and never to CLI or feed", async () => {
+  const { app, service, db, post, owner, feed } = await fixture();
+  const id = "incoming";
+  db.insert(loops)
+    .values({
+      id,
+      title: "Monitor orders",
+      triggerJson: { kind: "webhook" },
+      userId: owner.userId,
+      hookName: `trigger-${id}`,
+    })
+    .run();
+  const path = `/api/loops/${id}/webhook`;
+  const request = { method: "POST", headers: { origin: env.COBO_ORIGIN } };
+  expect((await app.request(path, request)).status).toBe(401);
+  spyOn(service.auth, "readPrincipal").mockResolvedValue({ ...owner, accessToken: "browser" });
+  expect((await app.request(path, { method: "POST" })).status).toBe(403);
+  const response = await app.request(path, request);
+  const { external, relay } = service.webhookKeys(owner.userId, "personal-alice", id);
+  expect(response.headers.get("cache-control")).toBe("no-store");
+  expect(await response.json()).toEqual({
+    endpoint: `${env.COBO_ORIGIN}/api/webhooks/triggers/${id}`,
+    secret: external,
+  });
+  expect((await app.request("/api/loops/unknown/webhook", request)).status).toBe(404);
+  const cli = await post("loop-webhook", { id }, crypto.randomUUID());
+  expect(cli.status).toBe(200);
+  const visible = JSON.stringify([await cli.json(), feed.snapshot()]);
+  expect(visible).not.toContain(external);
+  expect(visible).not.toContain(relay);
+});
+
+test("one worker report wakes its owner exactly once, even if the acknowledgement is lost", async () => {
+  const { db, post, feed, wakeups, owner } = await fixture();
+  const worker = { sessionId: "worker-alice", turnId: "worker-turn" };
+  db.insert(workers)
+    .values({
+      ...worker,
+      userId: owner.userId,
+      botId: "cos",
+      cohubSpaceId: "personal-alice",
+      id: "job",
+      ownerSessionId: "main-alice",
+      spawnKey: "job-key",
+      status: "running",
+    })
+    .run();
+  const key = crypto.randomUUID();
+  const report = { report: "Review complete" };
+  expect((await post("bot-list", {}, key, worker)).status).toBe(403);
+  expect((await post("say", { text: "Private report" }, key, worker)).status).toBe(403);
+  expect((await post("wake", report, key, worker)).status).toBe(200);
+  expect((await post("wake", report, key, worker)).status).toBe(200);
+  expect((await post("wake", { report: "Changed" }, key, worker)).status).toBe(409);
+  expect((await post("wake", report, crypto.randomUUID(), worker)).status).toBe(403);
+  expect(wakeups).toEqual(["main-alice"]);
+  expect(feed.snapshot().thread).toBeEmpty();
+});
+
+test("delivery is serialized, action and payload bound, and shared immediately with the browser", async () => {
+  const { db, post, feed } = await fixture();
+  const spec = {
+    version: 1,
+    fallback: "Ship today?",
+    component: { kind: "decision", title: "Ship today?", options: [{ id: "yes", label: "Go" }] },
+  };
+  const key = crypto.randomUUID();
+  const card = () => post("card", { spec }, key);
+  const [a, b] = await Promise.all([card(), card()]);
+  expect([a.status, b.status]).toEqual([200, 200]);
+  expect(await a.json()).toEqual(await b.json());
+  expect(db.select().from(messages).all()).toHaveLength(1);
+  expect(db.select().from(decisions).all()).toHaveLength(1);
+  const state = feed.snapshot();
+  expect(state.decisions).toMatchObject([{ title: "Ship today?", status: "pending" }]);
+  expect((await post("card", { spec: { ...spec, fallback: "Later?" } }, key)).status).toBe(409);
+  expect((await post("say", { text: "Changed action" }, key)).status).toBe(409);
+  expect(feed.snapshot()).toEqual(state);
+  const preferenceKey = crypto.randomUUID();
+  const update = () =>
+    post("preferences-set", { theme: "dark", notifications: false }, preferenceKey);
+  const response = await update();
+  expect(response.status).toBe(200);
+  expect(await (await update()).json()).toEqual(await response.json());
+  const current = feed.snapshot();
+  expect(current.cursor).toBeGreaterThan(state.cursor);
+  expect(current.viewer.preferences).toMatchObject({ theme: "dark", notifications: false });
+  expect(JSON.stringify(current)).not.toMatch(
+    /personal-alice|current-turn|main-alice|private notes/,
+  );
+  const receipts = JSON.stringify(db.select().from(hookDeliveries).all());
+  expect(receipts).not.toContain(key);
+  expect(receipts).not.toMatch(/Ship today|Changed action|current-turn|Ask me about|private notes/);
+});
+
+test("a lost receipt after a committed card cannot create a second card on retry", async () => {
+  const { db, post, feed } = await fixture();
+  const key = crypto.randomUUID();
+  const spec = {
+    version: 1,
+    fallback: "When?",
+    component: { kind: "options", title: "When?", options: [{ id: "now", label: "Now" }] },
+  };
+  db.$client.exec(`CREATE TEMP TRIGGER reject_ack BEFORE UPDATE OF delivery_key ON hook_deliveries
+    BEGIN SELECT RAISE(ABORT, 'receipt write failed'); END`);
+  const before = feed.snapshot().cursor;
+  const response = await post("card", { spec }, key);
+  expect(response.status).toBe(503);
+  expect(feed.snapshot().cursor).toBeGreaterThan(before);
+  expect(await response.json()).toEqual({ error: "unavailable" });
+  db.$client.exec("DROP TRIGGER reject_ack");
+  expect((await post("card", { spec }, key)).status).toBe(409);
+  expect(feed.snapshot().thread).toHaveLength(1);
+});
+
+test("only a main turn can deliver; a failed or unauthorized call never produces a card", async () => {
+  const { db, post, feed } = await fixture();
+  const key = crypto.randomUUID();
+  const payload = { text: "First update." };
+  for (const patch of [
+    { sessionId: "memory-alice" },
+    { sessionId: "unknown-worker" },
+    { source: "hook", sessionId: null, turnId: null },
+  ])
+    expect((await post("say", payload, key, patch)).status).toBe(403);
+  expect((await post("hook-fs", {}, key)).status).toBe(403);
+  expect(db.select().from(hookDeliveries).all()).toBeEmpty();
+  expect((await post("card", { spec: null }, crypto.randomUUID())).status).toBe(400);
+  expect(feed.snapshot().thread).toBeEmpty();
+  expect((await post("say", payload, key)).status).toBe(200);
+  expect((await post("say", payload, key)).status).toBe(200);
+  expect((await post("say", { text: "Next update." }, crypto.randomUUID())).status).toBe(200);
+  expect(feed.snapshot().thread.map((item) => item.parts)).toEqual([
+    [{ type: "markdown", text: "First update." }],
+    [{ type: "markdown", text: "Next update." }],
+  ]);
+});
