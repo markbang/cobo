@@ -14,6 +14,7 @@ export type Prompt = {
   sessionId: string;
   text: string;
   clientMessageId?: string;
+  onAccepted?: (turnId: string) => void;
   compactFirst?: boolean;
   signal?: AbortSignal;
 };
@@ -39,6 +40,9 @@ export interface AssistantSpace {
   createSession(role: "main" | "memory"): Promise<string>;
   checkSession(sessionId: string): Promise<void>;
   stream(input: Prompt): AsyncIterable<Reply>;
+  submit(input: Prompt): Promise<string>;
+  settled(sessionId: string, turnId: string): Promise<{ prompt: string; text: string } | null>;
+  readBytes(path: string): Promise<Uint8Array | null>;
   listMods(): Promise<Mount[]>;
   mountMod(modSpaceId: string): Promise<void>;
   removeMod(id: string): Promise<void>;
