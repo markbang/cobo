@@ -1,11 +1,14 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -15,7 +18,9 @@ import { join } from "node:path";
 const temp = mkdtempSync(join(tmpdir(), "cobo-cli-"));
 const mount = join(temp, "mods/cobo");
 const root = join(temp, "workspace");
-const bin = join(mount, "bin/cobo");
+const upgrade = join(temp, "next/mods/cobo");
+const nextOrigin = "https://cobo.example";
+const memorySkill = ".agents/skills/cobo-memory/SKILL.md";
 const calls: { path: string; method: string; authorization: string | null; body: unknown }[] = [];
 const token = "fixture-grant";
 let respond = () => Response.json({ ok: true });
@@ -37,17 +42,35 @@ const env = { PATH: process.env.PATH, WORKSPACE_DIR: root, COBO_ORIGIN: origin }
 
 beforeAll(() => {
   mkdirSync(root);
-  const build = Bun.spawnSync([process.execPath, join(import.meta.dir, "../build-mod.ts"), mount], {
-    env,
-  });
-  expect(build.stderr.toString()).toBe("");
-  expect(build.exitCode).toBe(0);
-  for (const dir of ["bin", "lib", ".cohub", "."]) chmodSync(join(mount, dir), 0o555);
+  for (const source of [mount, upgrade]) {
+    const build = Bun.spawnSync(
+      [process.execPath, join(import.meta.dir, "../build-mod.ts"), source],
+      {
+        env: { ...env, COBO_ORIGIN: source === mount ? origin : nextOrigin },
+      },
+    );
+    expect(build.stderr.toString()).toBe("");
+    expect(build.exitCode).toBe(0);
+    if (source === upgrade) {
+      for (const file of ["AGENTS.md", memorySkill]) {
+        writeFileSync(join(source, file), "\nNew release.\n", { flag: "a" });
+      }
+    }
+    for (const file of [".", ...readdirSync(source, { recursive: true, encoding: "utf8" })]) {
+      const path = join(source, file);
+      chmodSync(path, statSync(path).mode & 0o555);
+    }
+  }
 });
 
 afterAll(() => {
   server.stop(true);
-  for (const dir of [".", "bin", "lib", ".cohub"]) chmodSync(join(mount, dir), 0o755);
+  for (const source of [mount, upgrade]) {
+    for (const file of [".", ...readdirSync(source, { recursive: true, encoding: "utf8" })]) {
+      const path = join(source, file);
+      if (statSync(path).isDirectory()) chmodSync(path, 0o755);
+    }
+  }
   rmSync(temp, { recursive: true, force: true });
 });
 
@@ -56,9 +79,12 @@ async function invoke(
   input: unknown = "",
   extra: Record<string, string> = {},
   success = true,
+  source = mount,
 ) {
   const cmd =
-    command === "setup" ? ["bash", join(mount, ".cohub/setup.sh")] : [bin, ...command.split(" ")];
+    command === "setup"
+      ? [join(source, ".cohub/setup.sh")]
+      : [join(source, "bin/cobo"), ...command.split(" ")];
   const proc = Bun.spawn(cmd, {
     cwd: temp,
     env: { ...env, ...extra },
@@ -91,6 +117,76 @@ test("read-only Mod setup runs the packaged executable and writes a fresh, crede
   mkdirSync(nodeOnly);
   symlinkSync(Bun.which("node")!, join(nodeOnly, "node"));
   expect((await invoke("probe", "", { PATH: nodeOnly }, false)).error).toBe("flock_failed");
+});
+
+test("setup installs and upgrades an offline workspace CLI and Mod docs without owning user files", async () => {
+  const dir = mkdtempSync(join(temp, "install-"));
+  const local = { WORKSPACE_DIR: dir };
+  const managed = join(dir, ".cohub/cobo");
+  mkdirSync(join(dir, ".agents/skills/cobo-memory"), { recursive: true });
+  for (const name of ["AGENTS.md", memorySkill]) writeFileSync(join(dir, name), "personal");
+  await Promise.all([invoke("setup", "", local), invoke("setup", "", local)]);
+  const files = [
+    "bin/cobo",
+    "lib/cobo.mjs",
+    "package.json",
+    "AGENTS.md",
+    memorySkill,
+    ".agents/skills/cobo-delivery/SKILL.md",
+  ];
+  const times = () => files.map((file) => statSync(join(managed, file)).mtimeMs);
+  const initial = times();
+  await invoke("setup", "", local);
+  expect(times()).toEqual(initial);
+  expect(JSON.parse(readFileSync(join(managed, "package.json"), "utf8")).name).toBe("@cobo/cli");
+  await invoke("memory upsert", { id: "test", text: "Offline" }, local, true, managed);
+  expect(readFileSync(join(dir, "memory/entries.json"), "utf8")).toContain("Offline");
+
+  const next = { ...local, COBO_ORIGIN: nextOrigin };
+  await invoke("setup", "", next, true, upgrade);
+  for (const file of files) {
+    expect(readFileSync(join(managed, file), "utf8")).toBe(
+      readFileSync(join(upgrade, file), "utf8"),
+    );
+  }
+  for (const name of ["AGENTS.md", memorySkill])
+    expect(readFileSync(join(dir, name), "utf8")).toBe("personal");
+  expect((await invoke("probe", "", local, false, managed)).error).toBe("cobo_origin_mismatch");
+  await invoke("probe", "", next, true, managed);
+  expect(JSON.parse(readFileSync(join(managed, "probe.json"), "utf8")).origin).toBe(nextOrigin);
+  expect(existsSync(join(managed, "hook-probe.json"))).toBeFalse();
+});
+
+test("setup rejects unowned targets, hand-edits and symlinks before replacing any release files", async () => {
+  const dir = mkdtempSync(join(temp, "conflict-"));
+  const local = { WORKSPACE_DIR: dir };
+  const managed = join(dir, ".cohub/cobo");
+  mkdirSync(managed, { recursive: true });
+  const doc = join(managed, "AGENTS.md");
+  writeFileSync(doc, "mine");
+  expect((await invoke("setup", "", local, false)).error).toBe("managed_file_conflict:AGENTS.md");
+  expect(readFileSync(doc, "utf8")).toBe("mine");
+  expect(existsSync(join(managed, "bin/cobo"))).toBeFalse();
+  rmSync(doc);
+  mkdirSync(join(managed, "bin"), { recursive: true });
+  symlinkSync(doc, join(managed, "bin/cobo"));
+  expect((await invoke("setup", "", local, false)).error).toBe("unsafe_path");
+  rmSync(join(managed, "bin/cobo"));
+  await invoke("setup", "", local);
+  writeFileSync(join(managed, memorySkill), "edited");
+  const selfInstall = Bun.spawnSync([join(managed, "bin/cobo"), "setup"], {
+    env: { ...env, ...local },
+  });
+  expect(JSON.parse(selfInstall.stdout.toString())).toEqual({
+    ok: false,
+    error: "setup_requires_mod",
+  });
+  const next = { ...local, COBO_ORIGIN: nextOrigin };
+  expect((await invoke("setup", "", next, false, upgrade)).error).toBe(
+    `managed_file_conflict:${memorySkill}`,
+  );
+  expect(readFileSync(join(managed, memorySkill), "utf8")).toBe("edited");
+  await invoke("probe", "", local, true, managed);
 });
 
 test("concurrent processes retain all JSON entries and Markdown lines under flock", async () => {
@@ -221,6 +317,128 @@ test("hooks consume reserved event variables, never argv or stdin for event data
     }
   }
   await invoke("hook turn-settled", "", { ...base, COHUB_HOOK_EVENT_TYPE: "webhook" }, false);
+});
+
+const challengePath = "goals/cobo-probe.json";
+const hookPath = ".cohub/hooks/10-fs-sync.yml";
+
+function probeFixture() {
+  const dir = mkdtempSync(join(temp, "event-"));
+  const event = {
+    WORKSPACE_DIR: dir,
+    COHUB_HOOK_EVENT_TYPE: "space.fs.changed",
+    COHUB_HOOK_EVENT_ID: "event-1",
+    COHUB_HOOK_SPACE_ID: "space",
+    COHUB_HOOK_PATH: hookPath,
+    COHUB_HOOK_FS_PATHS: JSON.stringify([challengePath]),
+    COHUB_HOOK_FS_KINDS: '["modify"]',
+    COHUB_HOOK_FS_CHANGE_COUNT: "1",
+  };
+  mkdirSync(join(dir, "goals"));
+  mkdirSync(join(dir, ".cohub/hooks"), { recursive: true });
+  const digests: Record<string, string> = {};
+  for (const [name, command] of [
+    ["00-turn-settled.yml", "turn-settled"],
+    ["10-fs-sync.yml", "fs-sync"],
+  ]) {
+    const text = `run: /mods/cobo/bin/cobo hook ${command}\r\n`;
+    writeFileSync(join(dir, ".cohub/hooks", name), text);
+    digests[name] = createHash("sha256").update(text).digest("hex");
+  }
+  const challenge = join(dir, challengePath);
+  const proof = join(dir, ".cohub/cobo/hook-probe.json");
+  const nonce = crypto.randomUUID();
+  writeFileSync(challenge, JSON.stringify({ version: 1, nonce }));
+  return { event, challenge, proof, nonce, digests };
+}
+
+test("only the base fs-sync event logs the nonce and exact hook bytes; mixed events still deliver business changes", async () => {
+  const { event, challenge, proof, nonce, digests } = probeFixture();
+  const count = calls.length;
+  await invoke("setup", "", event);
+  await invoke("probe", "", event);
+  await invoke("hook fs-sync", "", { ...event, COHUB_HOOK_PATH: ".cohub/hooks/trigger-trip.yml" });
+  expect(existsSync(proof)).toBeFalse();
+  const start = Date.now();
+  await invoke("hook fs-sync", "ignored", event);
+  const record = JSON.parse(readFileSync(proof, "utf8"));
+  expect(record).toEqual({
+    version: 1,
+    nonce,
+    eventId: "event-1",
+    hookPath,
+    origin,
+    checkedAt: expect.any(Number),
+    digests,
+  });
+  expect(record.checkedAt).toBeGreaterThanOrEqual(start);
+  expect(calls).toHaveLength(count);
+
+  const second = crypto.randomUUID();
+  writeFileSync(challenge, JSON.stringify({ version: 1, nonce: second }));
+  const mixed = {
+    ...event,
+    ...grant,
+    COHUB_HOOK_EVENT_ID: "event-2",
+    COHUB_HOOK_FS_PATHS: `${challengePath}\nmemory/entries.json`,
+    COHUB_HOOK_FS_CHANGE_COUNT: "2",
+  };
+  const { deliveryKey } = await invoke("hook fs-sync", "", mixed);
+  expect(JSON.parse(readFileSync(proof, "utf8"))).toMatchObject({
+    nonce: second,
+    eventId: "event-2",
+  });
+  expect(calls.at(-1)).toMatchObject({
+    path: "/api/internal/agent/fs-sync",
+    body: {
+      deliveryKey,
+      payload: { paths: ["memory/entries.json"], changeCount: 1, eventId: "event-2" },
+    },
+  });
+  writeFileSync(challenge, "bad");
+  await invoke("hook fs-sync", "", { ...mixed, COHUB_HOOK_EVENT_ID: "event-3" }, false);
+  expect(calls.at(-1)?.body).toMatchObject({
+    payload: { paths: ["memory/entries.json"], eventId: "event-3" },
+  });
+  expect(calls).toHaveLength(count + 2);
+});
+
+test("bad challenge, wrong event, origin mismatch or linked hook never refresh evidence", async () => {
+  const { event, challenge, proof, nonce } = probeFixture();
+  const count = calls.length;
+  await invoke("hook fs-sync", "", event);
+  const original = readFileSync(proof, "utf8");
+  const noLock = mkdtempSync(join(temp, "no-flock-"));
+  symlinkSync(Bun.which("node")!, join(noLock, "node"));
+  expect((await invoke("hook fs-sync", "", { ...event, PATH: noLock }, false)).error).toBe(
+    "flock_failed",
+  );
+  const invalidEvents: Record<string, string>[] = [
+    { COHUB_HOOK_PATH: ".cohub/hooks/other.yml" },
+    { COHUB_HOOK_EVENT_TYPE: "webhook" },
+    { COHUB_HOOK_EVENT_ID: " " },
+    { COHUB_HOOK_FS_CHANGE_COUNT: "0" },
+    { COBO_ORIGIN: nextOrigin },
+  ];
+  for (const extra of invalidEvents) {
+    await invoke("hook fs-sync", "", { ...event, ...extra }, false);
+  }
+  for (const value of [
+    "{",
+    { version: 2, nonce },
+    { version: 1, nonce: "bad" },
+    { version: 1, nonce, extra: true },
+  ]) {
+    writeFileSync(challenge, typeof value === "string" ? value : JSON.stringify(value));
+    await invoke("hook fs-sync", "", event, false);
+  }
+  writeFileSync(challenge, JSON.stringify({ version: 1, nonce: crypto.randomUUID() }));
+  const hook = join(event.WORKSPACE_DIR, hookPath);
+  rmSync(hook);
+  symlinkSync(challenge, hook);
+  expect((await invoke("hook fs-sync", "", event, false)).error).toBe("unsafe_path");
+  expect(readFileSync(proof, "utf8")).toBe(original);
+  expect(calls).toHaveLength(count);
 });
 
 test("rejects invalid input, missing grant, origin replacement, redirects and upstream errors", async () => {

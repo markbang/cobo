@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { z } from "zod";
 import { callback, sendHook } from "./callbacks.ts";
 import { CliError } from "./config.ts";
+import { setup } from "./install.ts";
 import { appendMarkdown, probe, updateMemory } from "./workspace.ts";
 
 function input(): unknown {
@@ -12,6 +13,8 @@ function input(): unknown {
 
 function run(command: string) {
   switch (command) {
+    case "setup":
+      return setup();
     case "probe":
       return probe();
     case "memory upsert":
