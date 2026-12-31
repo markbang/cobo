@@ -1,7 +1,7 @@
 export type SpaceVersion = { mtimeMs: number; size: number };
 export type SpaceText = SpaceVersion & { content: string };
 export interface SpaceFiles {
-  read(path: string): Promise<SpaceText | null>;
+  read(path: string, signal?: AbortSignal): Promise<SpaceText | null>;
   write(input: {
     path: string;
     content: string;
@@ -46,6 +46,7 @@ export interface AssistantSpace {
   listMods(): Promise<Mount[]>;
   mountMod(modSpaceId: string): Promise<void>;
   removeMod(id: string): Promise<void>;
+  setup(): Promise<void>;
   probe(hooks: ReadonlyMap<string, string>): Promise<void>;
   createCronJob(spec: CronSpec): Promise<string>;
   listCronJobs(): Promise<CronJob[]>;
