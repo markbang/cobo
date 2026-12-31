@@ -1,0 +1,84 @@
+import {
+  ArtifactOpen,
+  CreateLoop,
+  InteractionAction,
+  ProductId,
+  SaveMemory,
+  SendMessage,
+  UpdateLoop,
+  UpdatePreferences,
+  type WorkbenchSnapshot,
+} from "@cobo/protocol";
+import { CoboError, createRequest, snapshot, type Transport, validate } from "./http";
+import { watch } from "./watch";
+
+export { CoboError, type ErrorCode } from "./http";
+
+export interface ClientOptions {
+  origin?: string;
+  fetch?: Transport;
+  retryMs?: number;
+}
+
+export function createCoboClient(options: ClientOptions = {}) {
+  const origin = options.origin ? new URL(options.origin).origin : "";
+  const request = createRequest(origin, options.fetch ?? globalThis.fetch.bind(globalThis));
+  const id = (value: string) => validate(ProductId, value);
+  const mutate = async (method: string, path: string, body?: unknown) =>
+    snapshot(
+      await request(path, {
+        method,
+        ...(body === undefined
+          ? {}
+          : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
+      }),
+    );
+
+  return {
+    loginUrl: `${origin}/api/auth/login`,
+    async logout() {
+      const response = await request("/auth/logout", { method: "POST" });
+      if (response.status !== 204) throw new CoboError("invalid_response", response.status);
+    },
+    async workbench(signal?: AbortSignal) {
+      return snapshot(await request("/workbench", { signal }));
+    },
+    watch(initial: WorkbenchSnapshot, signal: AbortSignal) {
+      return watch(request, initial, signal, options.retryMs ?? 1000);
+    },
+    async sendMessage(input: SendMessage) {
+      return mutate("POST", "/messages", validate(SendMessage, input));
+    },
+    async interact(input: InteractionAction) {
+      return mutate("POST", "/interactions", validate(InteractionAction, input));
+    },
+    artifactUrl(input: ArtifactOpen) {
+      const { messageId, blockId, artifactId } = validate(ArtifactOpen, input);
+      const params = new URLSearchParams({ messageId, blockId });
+      return `${origin}/api/artifacts/${artifactId}?${params}`;
+    },
+    async updatePreferences(patch: UpdatePreferences) {
+      return mutate("PATCH", "/preferences", validate(UpdatePreferences, patch));
+    },
+    async markRead(notificationId: string) {
+      return mutate("POST", `/notifications/${id(notificationId)}/read`);
+    },
+    async addMemory(input: SaveMemory) {
+      return mutate("POST", "/memory", validate(SaveMemory, input));
+    },
+    async editMemory(entryId: string, input: SaveMemory) {
+      return mutate("PUT", `/memory/${id(entryId)}`, validate(SaveMemory, input));
+    },
+    async forgetMemory(entryId: string) {
+      return mutate("DELETE", `/memory/${id(entryId)}`);
+    },
+    async createLoop(input: CreateLoop) {
+      return mutate("POST", "/loops", validate(CreateLoop, input));
+    },
+    async updateLoop(loopId: string, patch: UpdateLoop) {
+      return mutate("PATCH", `/loops/${id(loopId)}`, validate(UpdateLoop, patch));
+    },
+  };
+}
+
+export type CoboClient = ReturnType<typeof createCoboClient>;
