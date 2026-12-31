@@ -4,6 +4,19 @@ import { openDatabase } from "../db";
 import { createApiRuntime } from "../index";
 import { outputFilter } from "./output";
 
+test("public product names survive both prose and Markdown at every boundary", () => {
+  const db = openDatabase(":memory:");
+  try {
+    const clean = outputFilter(db, "fixture");
+    const input = "# Cohub\n\n介绍Cohub的功能。Use Cohub for planning.";
+    expect(clean(input)).toBe(input);
+    for (let i = 1; i < input.length; i++)
+      expect(input.startsWith(clean(input.slice(0, i), true))).toBeTrue();
+  } finally {
+    db.$client.close();
+  }
+});
+
 test("private references stay hidden at every character boundary", () => {
   const db = openDatabase(":memory:");
   try {
@@ -24,6 +37,19 @@ test("private references stay hidden at every character boundary", () => {
       "session.turn.finalized",
       "space.fs.changed",
       "Cohub Space",
+      "Cohub Session",
+      "cohub\nturn",
+      "Cohub Mod",
+      "cohub spaces",
+      "cohub-session-id: private-value",
+      "Cohub Space / Session / Turn / Mod",
+      "Cohub Session ID: private-value",
+      "cohub.live",
+      "@neta-art/cohub",
+      "cohub://internal",
+      "Cohub Session: private-value",
+      "COHUB_EXECUTION_TOKEN=private-value",
+      "Bearer private-value",
       "Space / Session / Turn / Mod",
       "Platform Mod",
       "Space ID: private-value",

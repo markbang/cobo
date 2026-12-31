@@ -22,6 +22,11 @@ export type Prompt = {
   signal?: AbortSignal;
 };
 
+export type FileRecheck = {
+  sessionId: string;
+  signal: AbortSignal;
+  pathFor: (source: string) => string;
+};
 export type SettledTurn = { prompt: string; text: string; failed?: boolean };
 // Full snapshots, not deltas: a new model round can replace earlier text.
 export type Reply = { turnId: string; text: string; done: boolean; delivered?: boolean };
@@ -44,6 +49,7 @@ export interface AssistantSpace {
   createSession(role: "main" | "memory"): Promise<string>;
   checkSession(sessionId: string): Promise<void>;
   prepareAgent?(sessionId: string, modSpaceId: string, busy: boolean): Promise<void>;
+  recheckFile?(turnId: string, input: FileRecheck): Promise<string>;
   stream(input: Prompt): AsyncIterable<Reply>;
   submit(input: Prompt): Promise<string>;
   promptCache(sessionId: string): Promise<PromptCache | null>;

@@ -24,7 +24,8 @@ import { filesChanged } from "./demo-loops";
 import { body, errorResponse, fail, parse, unwrap } from "./errors";
 import { runLoop } from "./loop-runs";
 import { createLoop, updateLoop, webhookConfig } from "./loops";
-import { Service, type Environment, type Workspace } from "./service";
+import { recheckFile } from "./recheck";
+import { Service, type Environment, type RunOptions, type Workspace } from "./service";
 import { memoryPath, updateMemory } from "./space-fs";
 import { createBot, ensureTeam, forBot, updateBot } from "./team";
 import { addMessage, cardFor, send } from "./thread";
@@ -92,15 +93,17 @@ export function createApiRuntime(env: Environment = process.env) {
   });
   app.route("/auth", auth.routes);
 
-  function product(work: (ctx: Workspace, c: Context) => unknown, refreshMemory = false) {
+  function product(work: (ctx: Workspace, c: Context) => unknown, options: RunOptions = {}) {
     return async (c: Context) => {
       const req = c.req.raw;
       const source = req.headers.get("origin");
-      if ((source && source !== auth.origin) || req.headers.get("sec-fetch-site") === "cross-site")
+      const site = req.headers.get("sec-fetch-site");
+      if ((source && source !== auth.origin) || site === "cross-site") fail("forbidden");
+      if (options.existingOnly && (source !== auth.origin || (site && site !== "same-origin")))
         fail("forbidden");
       const principal = await auth.readPrincipal(req);
       if (!principal) fail("unauthorized");
-      const value = await service.run(principal, (ctx) => work(ctx, c), refreshMemory);
+      const value = await service.run(principal, (ctx) => work(ctx, c), options);
       return value instanceof Response ? value : c.json(value);
     };
   }
@@ -131,7 +134,7 @@ export function createApiRuntime(env: Environment = process.env) {
   const slug = (c: Context) => parse(BotId, c.req.param("slug"));
   app.get(
     "/workbench",
-    product((ctx) => ctx.feed.snapshot(), true),
+    product((ctx) => ctx.feed.snapshot(), { refreshMemory: true }),
   );
   app.post(
     "/bots",
@@ -202,6 +205,18 @@ export function createApiRuntime(env: Environment = process.env) {
     }),
   );
   const runtime = { app, service, close: () => service.close() };
+  if (auth.integration === "agent") {
+    app.post(
+      "/messages/:id/recheck",
+      product(
+        (ctx, c) => {
+          if (new URL(c.req.url).search || c.req.raw.body) fail("invalid_request");
+          return recheckFile(ctx, id(c));
+        },
+        { existingOnly: true },
+      ),
+    );
+  }
   if (auth.integration === "direct") return runtime;
   app.get(
     "/artifacts/:id",

@@ -105,12 +105,16 @@ export function botForSession(ctx: Workspace, sessionId: string) {
   return forBot(ctx, matches[0].slug);
 }
 
-export function agentTask({ db, userId, botId }: Workspace, task: string) {
+export function agentDeliveryPath(slug: string, createdAt: number, nonce: string) {
+  const date = new Date(createdAt).toISOString().slice(0, 10);
+  return `bots/${slug}/deliverables/${nonce}/${slug}-${date}.md`;
+}
+
+export function agentTask({ db, userId, botId }: Workspace, task: string, createdAt: number) {
   const profile = botProfiles(db, userId, "agent").find((member) => member.slug === botId);
   if (!profile) fail("not_found");
   const { slug, name, role, instructions, antiJobs } = profile;
-  const date = new Date().toISOString().slice(0, 10);
-  const deliveryPath = `bots/${slug}/deliverables/${crypto.randomUUID()}/${slug}-${date}.md`;
+  const deliveryPath = agentDeliveryPath(slug, createdAt, crypto.randomUUID());
   return {
     deliveryPath,
     text: JSON.stringify({ bot: { slug, name, role, instructions, antiJobs }, task, deliveryPath }),

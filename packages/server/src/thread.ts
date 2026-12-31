@@ -234,7 +234,7 @@ export function send(ctx: Workspace, input: string | InteractionAction) {
     const reply = addMessage(ctx, "assistant", []);
     const task =
       ctx.feed.integration === "agent"
-        ? agentTask(ctx, text)
+        ? agentTask(ctx, text, reply.createdAt)
         : ctx.feed.integration === "direct"
           ? { text, chatSystem: chatSystem(ctx) }
           : { text: ctx.offline ? text : botPrompt(ctx, `[cobo-user] ${JSON.stringify(text)}`) };

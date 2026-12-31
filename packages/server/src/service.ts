@@ -12,6 +12,7 @@ import { checkIntegration, provisionDirect } from "./provision/direct";
 import { refreshTeamMemory } from "./team";
 import { createRelay, webhookKeys } from "./webhooks";
 
+export type RunOptions = { refreshMemory?: boolean; existingOnly?: boolean };
 export type Environment = Record<string, string | undefined>;
 type Execution = NonNullable<ReturnType<Auth["readExecution"]>>;
 export type Workspace = {
@@ -96,7 +97,13 @@ export class Service {
     return fake;
   }
 
-  private prepare(userId: string, adapter: SdkCohubAdapter | FakeCohubAdapter, execution: boolean) {
+  private prepare(
+    userId: string,
+    adapter: SdkCohubAdapter | FakeCohubAdapter,
+    execution: boolean,
+    existingOnly: boolean,
+  ) {
+    if (existingOnly && this.auth.integration !== "agent") fail("forbidden");
     if (this.auth.direct) {
       if (execution || adapter.kind !== "sdk") fail("forbidden");
       return provisionDirect(
@@ -105,6 +112,7 @@ export class Service {
         adapter,
         this.env.COHUB_SPACE_ID?.trim(),
         this.auth.integration === "agent" ? this.env.COBO_PLATFORM_MOD_SPACE_ID!.trim() : undefined,
+        existingOnly,
       );
     }
     return provisionAssistantSpace(this.db, userId, adapter, {
@@ -133,17 +141,16 @@ export class Service {
   async run<T>(
     caller: Principal | Execution,
     work: (workspace: Workspace) => Promise<T> | T,
-    refreshMemory = false,
+    { refreshMemory = false, existingOnly = false }: RunOptions = {},
   ): Promise<T> {
     const { userId } = caller;
     const run = async () => {
       const adapter = this.adapter(caller);
       let deferred = false;
       try {
-        const binding = await this.prepare(userId, adapter, "grant" in caller);
-        let feed = this.feeds.get(userId);
-        if (!feed) {
-          feed = new Feed(this.db, userId, this.auth.integration);
+        const binding = await this.prepare(userId, adapter, "grant" in caller, existingOnly);
+        const feed = this.feeds.get(userId) ?? new Feed(this.db, userId, this.auth.integration);
+        if (!existingOnly && !this.feeds.has(userId)) {
           for (const { id, itemJson } of this.db
             .select()
             .from(messages)

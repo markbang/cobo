@@ -236,6 +236,7 @@ export const ThreadItem = z
     botId: BotId.optional(),
     role: z.enum(["user", "assistant"]),
     status: z.enum(["streaming", "complete", "failed"]),
+    canRecheck: z.literal(true).optional(),
     parts: z.array(MessagePart),
     createdAt: timestamp,
   })

@@ -4,23 +4,24 @@ import { assistants, bots, handoffs, messages, type CoboDatabase } from "../db";
 const privateEnvelope =
   /(?:\[cobo-|(?:<!--\s*)?\bcobo:profile\b|\/mods\/cobo\/bin\/cobo|\bcobo\s+(?:bot|memory|artifact|decision|notification|hook)\b|\bbot\s+(?:list|tell|report)\b|"(?:deliveryKey|payload|toBotId|handoffId|worktree(?:[_-]?(?:Path|Dir))?|\w*(?:space|session|turn|cohub[_-]?user|cohub[_-]?cron[_-]?job)[_-]?ids?|CO(?:BO|HUB)_\w+)"\s*:)[\s\S]*/i;
 const privatePath =
-  /(?:\b(?:https?:\/\/)?(?:api\.)?cohub\.live\b|\/(?:workspace|mods|configs)\b|(?<![\w./-])\/(?:tmp|home|root)\/|\/api\/(?:spaces|sessions|turns|mods|internal\/agent)\b|\.(?:cohub|agents)\b|(?<!\/api\/)bots\/|(?<!\/api\/bots\/[a-z0-9-]{2,32}\/)memory\/|(?:goals|deliverables)\/)[^\s"<>]*|\b(?:AGENTS\.md|bot\.json|memory\/entries\.json)\b/gi;
+  /(?:\b(?:https?:\/\/)?(?:api\.)?cohub\.live\b|@neta-art\/cohub\b|\bcohub(?::\/\/|\/)|\/(?:workspace|mods|configs)\b|(?<![\w./-])\/(?:tmp|home|root)\/|\/api\/(?:spaces|sessions|turns|mods|internal\/agent)\b|\.(?:cohub|agents)\b|(?<!\/api\/)bots\/|(?<!\/api\/bots\/[a-z0-9-]{2,32}\/)memory\/|(?:goals|deliverables)\/)[^\s"<>]*|\b(?:AGENTS\.md|bot\.json|memory\/entries\.json)\b/gi;
 const privateField =
-  /\b(?:CO(?:BO|HUB)_\w+|(?:(?:cohub|main|memory|source|target|report|mod)[_-]?)?(?:space|session|turn|cohub[_-]?user|cohub[_-]?cron[_-]?job)[_ -]?ids?|deliveryKey|deliveryPath|cobo-delivery-v1|worktree[_-]?(?:Path|Dir))\b(?:[=:： ]+(?:"[^"\n]*"?|[^\s"<>]*))?/gi;
+  /\b(?:CO(?:BO|HUB)_\w+|(?:cohub\s+)?(?:(?:cohub|main|memory|source|target|report|mod)[_-]?)?(?:space|session|turn|cohub[_-]?user|cohub[_-]?cron[_-]?job)[_ -]?ids?|deliveryKey|deliveryPath|cobo-delivery-v1|worktree[_-]?(?:Path|Dir))\b(?:[=:： ]+(?:"[^"\n]*"?|[^\s"<>]*))?/gi;
 const platformHierarchy =
-  /\b(?:Space|Session|Turn|Mod)(?:\s*[/→|]\s*(?:Space|Session|Turn|Mod)\b)+/g;
+  /\b(?:Cohub\s+)?(?:Space|Session|Turn|Mod)(?:\s*[/→|]\s*(?:Space|Session|Turn|Mod)\b)+/g;
 
 // Do not emit a trailing token that may still be part of an ID, path or command.
 function stablePrefix(text: string) {
   let end = text.length;
-  while (end > 0 && /[\w./:%["~=-]/.test(text[end - 1])) end--;
+  while (end > 0 && /[\w@./:%["~=-]/.test(text[end - 1])) end--;
   const head = text.slice(0, end);
   return head
     .replace(
       /\b(?:bot|cobo|bearer|cohub|platform|space|session|turn|mod)\s+$|<(?:!(?:--?)?)?\s*$/i,
       "",
     )
-    .replace(/(?:\b(?:Space|Session|Turn|Mod)\s*[/→|]\s*){1,4}$/, "");
+    .replace(/(?:\b(?:Space|Session|Turn|Mod)\s*[/→|]\s*){1,4}$/, "")
+    .replace(/\bcohub\s+$/i, "");
 }
 
 export function outputFilter(db: CoboDatabase, userId: string, turnId?: string) {
@@ -73,9 +74,9 @@ export function outputFilter(db: CoboDatabase, userId: string, turnId?: string) 
       .replace(privatePath, "[private]")
       .replace(privateField, "[private]")
       .replace(platformHierarchy, "[private]")
-      .replace(/\b(?:Space|Session|Turn|Mod)\s*[:：=]\s*[^\s"<>]*/g, "[private]")
+      .replace(/\b(?:Cohub\s+)?(?:Space|Session|Turn|Mod)\s*[:：=]\s*[^\s"<>]*/g, "[private]")
       .replace(
-        /\b(?:Cohub(?:\s+(?:Space|Session|Turn|Mod))?|platform\s+Mod|SpaceFS|worktrees?|session\.turn\.finalized|space\.fs\.changed)\b/gi,
+        /\b(?:Cohub(?:\s+(?:Space|Session|Turn|Mod)s?|-[\w-]+)|platform\s+Mod|SpaceFS|worktrees?|session\.turn\.finalized|space\.fs\.changed)\b/gi,
         "[private]",
       )
       .replace(/\bBearer\s+[\w.~-]+|\beyJ[\w-]+\.[\w-]+\.[\w-]+/gi, "[private]");

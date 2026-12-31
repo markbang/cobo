@@ -3,7 +3,7 @@ import { BotAvatar, Button } from "@cobo/ui";
 import { ArrowDown, ArrowUp, ArrowUpRight, LoaderCircle } from "lucide-react";
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { PreviewResized } from "./artifact";
-import { actionError, useCobo } from "./connection";
+import { actionError, useAction, useCobo } from "./connection";
 import { Handoff } from "./handoff";
 import { Interaction } from "./interactions";
 import { Prose } from "./prose";
@@ -17,6 +17,36 @@ function isFile(item: ThreadItem) {
     item.parts.length === 1 &&
     part.type === "interaction" &&
     part.spec.component.kind === "artifact"
+  );
+}
+
+function Recheck({ messageId }: { messageId: string }) {
+  const { t } = useCobo();
+  const { api, run, busy, error } = useAction();
+  return (
+    <>
+      <p role="alert">
+        {error
+          ? t(
+              "仍未能核验文件。请检查工作区中的原文件，稍后再试。",
+              "Still unable to verify the file. Check the original in your workspace and try again later.",
+            )
+          : t(
+              "未能核实任务结果。重新核验只会读取原文件，不会重跑任务。",
+              "Couldn’t verify the result. Rechecking reads the original file without running the task again.",
+            )}
+      </p>
+      <div className="actions">
+        <Button
+          tone="soft"
+          disabled={busy}
+          aria-busy={busy}
+          onClick={() => run(() => api.recheckFile(messageId))}
+        >
+          {busy ? t("正在核验文件…", "Checking file…") : t("重新核验文件", "Recheck file")}
+        </Button>
+      </div>
+    </>
   );
 }
 
@@ -86,16 +116,19 @@ function Message({
             •••
           </span>
         ))}
-      {item.status === "failed" && (
-        <p role="alert">
-          {snapshot!.agent
-            ? t(
-                "未能核实任务结果。请先检查工作区再重试，文件须为不超过 2 MiB 的 Markdown。",
-                "Couldn’t verify the task. Check your workspace before retrying. Files must be Markdown up to 2 MiB.",
-              )
-            : t("没能完成，请再发一次。", "Couldn't finish. Please send again.")}
-        </p>
-      )}
+      {item.status === "failed" &&
+        (snapshot!.agent && item.canRecheck ? (
+          <Recheck messageId={item.id} />
+        ) : (
+          <p role="alert">
+            {snapshot!.agent
+              ? t(
+                  "未能确认任务是否已启动。请先检查工作区，再决定是否重新发送。",
+                  "Couldn’t confirm whether the task started. Check your workspace before resending.",
+                )
+              : t("没能完成，请再发一次。", "Couldn't finish. Please send again.")}
+          </p>
+        ))}
     </article>
   );
 }
