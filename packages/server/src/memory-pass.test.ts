@@ -1,8 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
-import { randomBytes } from "node:crypto";
-import { createCohubClient } from "@neta-art/cohub";
+import { createHmac, randomBytes } from "node:crypto";
 import { assistants, hookDeliveries, messages, userPreferences, users } from "./db";
 import { createApiRuntime } from "./index";
+import { SETUP_VERSION } from "./provision";
 
 const spaceId = "bound-space";
 const mainSessionId = "main-chat";
@@ -35,6 +35,10 @@ type Submission = {
 };
 
 function fixture(idleMinutes?: string) {
+  const key = randomBytes(32).toString("hex");
+  const grants = new Set<string>();
+  const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: respond });
+  cleanups.push(() => upstream.stop(true));
   const { app, service, close } = createApiRuntime({
     NODE_ENV: "test",
     COBO_ORIGIN: "https://offline.invalid",
@@ -43,7 +47,8 @@ function fixture(idleMinutes?: string) {
     LOGTO_APP_ID: "offline",
     LOGTO_APP_SECRET: "offline",
     LOGTO_COOKIE_SECRET: randomBytes(32).toString("hex"),
-    COHUB_EXECUTION_SIGNING_KEY: randomBytes(32).toString("hex"),
+    COHUB_BASE_URL: upstream.url.origin,
+    COHUB_EXECUTION_SIGNING_KEY: key,
     COBO_MEMORY_IDLE_MINUTES: idleMinutes,
   });
   cleanups.push(close);
@@ -60,7 +65,7 @@ function fixture(idleMinutes?: string) {
       mainSessionId,
       memorySessionId,
       spaceState: "ready",
-      setupVersion: 1,
+      setupVersion: SETUP_VERSION,
     })
     .run();
 
@@ -79,8 +84,10 @@ function fixture(idleMinutes?: string) {
   const model: { promptCache?: object } = { promptCache: { short: 180, long: 4800 } };
   const failures = { index: false, catalog: false, submit: false, rejected: false };
   const requests: string[] = [];
-  const respond = async (url: string, init: RequestInit) => {
-    const { pathname, searchParams } = new URL(url);
+  async function respond(req: Request) {
+    if (!grants.has(req.headers.get("authorization") ?? ""))
+      return new Response(null, { status: 401 });
+    const { pathname, searchParams } = new URL(req.url);
     requests.push(pathname);
     if (pathname === `/api/spaces/${spaceId}`)
       return Response.json({ id: spaceId, userUuid: cohubUserId });
@@ -101,8 +108,8 @@ function fixture(idleMinutes?: string) {
         custom: [{ provider: "custom", id: "writer", model }],
       });
     }
-    if (pathname === `/api/spaces/${spaceId}/prompt` && init.method === "POST") {
-      submitted.push(JSON.parse(String(init.body)));
+    if (pathname === `/api/spaces/${spaceId}/prompt` && req.method === "POST") {
+      submitted.push((await req.json()) as Submission);
       if (failures.submit) return new Response(null, { status: 503 });
       return Response.json({
         mode: "immediate",
@@ -115,34 +122,32 @@ function fixture(idleMinutes?: string) {
       });
     }
     throw new Error(`Unexpected SDK request: ${pathname}`);
-  };
-  const now = Math.floor(Date.now() / 1000);
-  service.auth.readExecution = () => ({
-    ...owner,
-    grant: {
-      actorUserId: cohubUserId,
-      spaceId,
-      sessionId: null,
-      turnId: null,
-      source: "hook",
-      scopes: ["files:read"],
-      iat: now,
-      exp: now + 120,
-    },
-    client: createCohubClient({
-      baseUrl: "https://offline.invalid",
-      fetch: respond as typeof fetch,
-      getAccessToken: () => "offline",
-    }),
-  });
+  }
   async function settle(
     turnId: string,
     sessionId = mainSessionId,
     deliveryKey: string = crypto.randomUUID(),
+    actorUserId = cohubUserId,
   ) {
+    const iat = Math.floor(Date.now() / 1000);
+    const claims = {
+      actorUserId,
+      spaceId,
+      sessionId,
+      turnId,
+      source: "hook",
+      scopes: ["space.view", "file.view", "session.view", "session.prompt.fullaccess"],
+      iat,
+      exp: iat + 120,
+    };
+    const data = [{ typ: "JWT", alg: "HS256" }, claims]
+      .map((value) => Buffer.from(JSON.stringify(value)).toString("base64url"))
+      .join(".");
+    const authorization = `Bearer ${data}.${createHmac("sha256", key).update(data).digest("base64url")}`;
+    grants.add(authorization);
     const response = await app.request("/api/internal/agent/turn-settled", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { authorization, "content-type": "application/json" },
       body: JSON.stringify({
         deliveryKey,
         payload: {
@@ -163,6 +168,8 @@ function fixture(idleMinutes?: string) {
 
 test("one canonical main turn submits one isolated memory prompt even on concurrent redelivery", async () => {
   const { db, submitted, requests, settle } = fixture();
+  expect(await settle("first", mainSessionId, "unbound", "another-owner")).toBe(401);
+  expect(requests).toEqual([]);
   expect(await Promise.all([settle("first"), settle("first")])).toEqual([200, 200]);
   expect(await settle("pass-2", memorySessionId)).toBe(200);
   expect(await settle("worker-turn", "another-chat")).toBe(403);
@@ -223,6 +230,19 @@ test("missing or invalid TTL and unavailable catalog use the configured idle fal
   expect(await settle("offline")).toBe(200);
   expect(submitted.map((prompt) => prompt.compactFirst)).toEqual([false, true, false, false]);
   expect(() => fixture("-1")).toThrow("COBO_MEMORY_IDLE_MINUTES");
+});
+
+test("cache history must belong to the memory session before using the 45-minute default", async () => {
+  const { history, model, submitted, settle } = fixture();
+  delete model.promptCache;
+  history[0] = { ...previous, sessionId: mainSessionId };
+  expect(await settle("recent")).toBe(503);
+  expect(submitted).toHaveLength(0);
+  history[0] = { ...previous, completedAt: ago(44) };
+  expect(await settle("recent")).toBe(200);
+  history[0] = { ...previous, completedAt: ago(46) };
+  expect(await settle("idle")).toBe(200);
+  expect(submitted.map((prompt) => prompt.compactFirst)).toEqual([false, true]);
 });
 
 test("no compaction on first pass, during active work, or without a reliable completion time", async () => {
