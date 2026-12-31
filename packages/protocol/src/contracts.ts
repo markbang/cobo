@@ -326,6 +326,7 @@ export const WorkbenchSnapshot = z.strictObject({
   decisions: z.array(DecisionCard),
   notifications: z.array(NotificationItem),
   memory: z.array(MemoryEntry),
+  memoryUnavailable: z.array(z.union([z.literal("shared"), BotId])).optional(),
   loops: z.array(LoopSpec),
   artifacts: z.array(ArtifactRef),
 });
