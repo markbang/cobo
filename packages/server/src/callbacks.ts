@@ -1,10 +1,9 @@
 import { createHash } from "node:crypto";
 import { ProductId } from "@cobo/protocol";
-import type { Permission } from "@neta-art/cohub";
 import { and, desc, eq, inArray, like } from "drizzle-orm";
 import { z } from "zod";
 import { registerArtifact } from "./artifacts";
-import type { ExecutionGrant } from "./auth";
+import { canPrompt, type ExecutionGrant } from "./auth";
 import { hookDeliveries, messages } from "./db";
 import { body, fail, parse, unwrap } from "./errors";
 import { notify } from "./feed";
@@ -80,10 +79,8 @@ function authorize(
   binding: { mainSessionId: string | null; memorySessionId: string | null },
 ) {
   if (grant.exp <= Math.floor(Date.now() / 1000)) fail("unauthorized");
-  const has = (scope: Permission) => grant.scopes.includes(scope);
-  if (!has("space.view") || !has("file.view")) fail("forbidden");
   const sync = route === "fs-sync" && payload.hookPath === syncPath;
-  if (!sync && (!has("session.view") || !has("session.prompt.fullaccess"))) fail("forbidden");
+  if (!sync && !canPrompt(grant)) fail("forbidden");
 
   const { source, sessionId, turnId } = grant;
   if (route === "fs-sync" || route === "webhook") {
@@ -91,7 +88,6 @@ function authorize(
   } else if (route === "turn-settled") {
     if (
       source !== "hook" ||
-      (sessionId === null) !== (turnId === null) ||
       (sessionId && sessionId !== binding.mainSessionId && sessionId !== binding.memorySessionId)
     )
       fail("forbidden");

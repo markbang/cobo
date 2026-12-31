@@ -10,6 +10,7 @@ import { createSessionStore, SESSION_TTL_MS } from "./session-store";
 import { findUser, registerUser, type Profile } from "./users";
 
 export {
+  canPrompt,
   verifyExecutionGrant,
   cohubClientFromExecutionRequest,
   type ExecutionGrant,

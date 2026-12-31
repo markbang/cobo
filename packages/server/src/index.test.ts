@@ -336,6 +336,8 @@ test("execution identity, provenance, inbox collapse and decision ownership are 
     { spaceId: "other" },
     { actorUserId: "other" },
     { exp: Math.floor(Date.now() / 1000) - 1, iat: Math.floor(Date.now() / 1000) - 60 },
+    { exp: 2, iat: 1, source: "agent", scopes: [] },
+    { scopes: "file.view" },
   ]) {
     expect((await post("notification", notice, claims)).status).toBe(401);
   }
