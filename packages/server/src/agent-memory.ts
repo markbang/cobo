@@ -14,7 +14,7 @@ import { assistants, bots } from "./db";
 import { fail, parse } from "./errors";
 import type { Feed } from "./feed";
 import type { Workspace } from "./service";
-import { updateSpaceJson, updateSpaceText } from "./space-fs";
+import { updateSpaceText } from "./space-fs";
 
 function scopes({ feed, db, userId, space, botId, mainSessionId, memorySessionId }: Workspace) {
   if (feed.integration !== "agent" || feed.userId !== userId || feed.db !== db) fail("forbidden");
@@ -41,21 +41,29 @@ function pathFor(scope?: string) {
   return scope === undefined ? "memory/cobo.json" : `bots/${scope}/memory/cobo.json`;
 }
 
-const decode = (value: unknown) => parseState(JSON.stringify(value));
+function decode(source: string | null): MemoryState | null {
+  if (source === null) return null;
+  try {
+    return parseState(source);
+  } catch {
+    return null;
+  }
+}
 
 type Scope = string | undefined;
 const forgotten = new WeakMap<Feed, Map<Scope, string[]>>();
 
 export function memorySnapshot({ feed, botId }: Workspace) {
-  return new Map(
-    [undefined, botId].map((scope) => [
-      scope,
-      {
-        entries: feed.memoryEntries.filter((entry) => entry.botId === scope),
-        forgotten: forgotten.get(feed)?.get(scope) ?? [],
-      },
-    ]),
-  );
+  const snapshot = new Map<Scope, { entries: MemoryEntry[]; forgotten: string[] }>();
+  for (const scope of [undefined, botId]) {
+    const hashes = forgotten.get(feed)?.get(scope);
+    if (!hashes) continue;
+    snapshot.set(scope, {
+      entries: feed.memoryEntries.filter((entry) => entry.botId === scope),
+      forgotten: hashes,
+    });
+  }
+  return snapshot;
 }
 
 function visible(
@@ -71,12 +79,14 @@ function visible(
     .map(({ id, text, updatedAt }) => ({ id, text, updatedAt, ...(scope && { botId: scope }) }));
 }
 
-async function load(ctx: Workspace, initialize: boolean): Promise<MemoryEntry[]> {
+async function load(ctx: Workspace, initialize: boolean): Promise<void> {
   const ids = scopes(ctx);
   const clean = outputFilter(ctx.db, ctx.userId);
   const entries: MemoryEntry[] = [];
   const tombstones = new Map<Scope, string[]>();
-  function project(state: MemoryState, scope: Scope) {
+  function project(source: string | null, scope: Scope) {
+    const state = decode(source);
+    if (!state) return [];
     tombstones.set(scope, state.forgotten);
     return visible(state, scope, clean);
   }
@@ -90,25 +100,22 @@ async function load(ctx: Workspace, initialize: boolean): Promise<MemoryEntry[]>
             current ? null : `${JSON.stringify(emptyMemory(), null, 2)}\n`,
           );
           if (result.status === "conflict") fail("conflict");
-          if (result.status === "unchanged" && result.value !== null)
-            return project(parseState(result.value), scope);
+          if (result.status === "unchanged") return project(result.value, scope);
         }
         // An SDK batch outlives an individual abort. Drain scheduled reads before
         // disposing the adapter, and don't start another batch during shutdown.
         ctx.signal.throwIfAborted();
         const file = await files.read(path);
-        if (!file) fail("unavailable");
-        return project(parseState(file.content), scope);
+        return project(file?.content ?? null, scope);
       }),
     );
     entries.push(...groups.flat());
   }
   forgotten.set(ctx.feed, tombstones);
-  return entries;
-}
-
-export function readAgentMemory(ctx: Workspace): Promise<MemoryEntry[]> {
-  return load(ctx, false);
+  ctx.feed.setMemory(
+    entries,
+    ids.filter((scope) => !tombstones.has(scope)).map((scope) => scope ?? "shared"),
+  );
 }
 
 // Background passes outlive the request lock. Publish reads in order so a slower
@@ -126,11 +133,11 @@ async function ordered(feed: Feed, work: () => Promise<void>) {
 }
 
 export function initializeAgentMemory(ctx: Workspace): Promise<void> {
-  return ordered(ctx.feed, async () => ctx.feed.setMemory(await load(ctx, true)));
+  return ordered(ctx.feed, () => load(ctx, true));
 }
 
 export function refreshAgentMemory(ctx: Workspace): Promise<void> {
-  return ordered(ctx.feed, async () => ctx.feed.setMemory(await readAgentMemory(ctx)));
+  return ordered(ctx.feed, () => load(ctx, false));
 }
 
 export function changeAgentMemory(
@@ -150,8 +157,18 @@ export function changeAgentMemory(
       fail("invalid_request");
     const path = pathFor(scope);
     const { files } = ctx.space;
-    const result = await updateSpaceJson(files, path, decode, (current) => {
-      if (!current) fail("unavailable");
+    const tombstones = forgotten.get(ctx.feed);
+    if (!explicit && !tombstones?.has(scope)) return;
+    function checked(source: string | null) {
+      const state = decode(source);
+      if (state) return state;
+      tombstones?.delete(scope);
+      ctx.feed.setMemoryScope(scope, null);
+      fail("unavailable");
+    }
+    // Validate the raw file on every MVCC attempt, before re-encoding can hide an oversized file.
+    const result = await updateSpaceText(files, path, (file) => {
+      const current = checked(file?.content ?? null);
       if (guard && !guard(visible(current, scope, clean), current.forgotten)) return null;
       if (op.action === "edit" || op.action === "forget") {
         const target = visible(current, scope, clean).find((entry) => entry.id === op.id);
@@ -163,7 +180,7 @@ export function changeAgentMemory(
       }
       try {
         const next = changeMemory(current, op, explicit);
-        return next === current ? null : next;
+        return next === current ? null : `${JSON.stringify(next, null, 2)}\n`;
       } catch {
         fail("invalid_request");
       }
@@ -171,11 +188,10 @@ export function changeAgentMemory(
     if (result.status === "conflict") fail("conflict");
     ctx.signal.throwIfAborted();
     const file = await files.read(path);
-    if (!file) fail("unavailable");
-    const saved = parseState(file.content);
-    forgotten.get(ctx.feed)?.set(scope, saved.forgotten);
+    const saved = checked(file?.content ?? null);
+    tombstones?.set(scope, saved.forgotten);
     ctx.feed.setMemoryScope(scope, visible(saved, scope, clean));
-    if (!isDeepStrictEqual(saved, result.value)) fail("conflict");
+    if (!isDeepStrictEqual(saved, decode(result.value))) fail("conflict");
   });
 }
 

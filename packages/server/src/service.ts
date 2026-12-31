@@ -152,17 +152,18 @@ export class Service {
         const binding = await this.prepare(userId, adapter, "grant" in caller, existingOnly);
         const feed = this.feeds.get(userId) ?? new Feed(this.db, userId, this.auth.integration);
         if (!existingOnly && !this.feeds.has(userId)) {
-          for (const { id, itemJson } of this.db
+          for (const { id, itemJson, cohubTurnId, agentPromptHash } of this.db
             .select()
             .from(messages)
             .where(eq(messages.userId, userId))
             .all()) {
-            if (itemJson.status === "streaming")
-              this.db
-                .update(messages)
-                .set({ itemJson: { ...itemJson, status: "failed" } })
-                .where(eq(messages.id, id))
-                .run();
+            if (itemJson.status !== "streaming") continue;
+            const failed = { ...itemJson, status: "failed" as const };
+            if (feed.integration === "agent" && itemJson.role === "assistant") {
+              failed.parts = [];
+              failed.canRecheck = cohubTurnId && agentPromptHash ? true : undefined;
+            }
+            this.db.update(messages).set({ itemJson: failed }).where(eq(messages.id, id)).run();
           }
           this.feeds.set(userId, feed);
         }

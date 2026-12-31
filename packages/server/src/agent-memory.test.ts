@@ -8,6 +8,7 @@ import type { ThreadItem } from "@cobo/protocol";
 import {
   changeMemory,
   emptyMemory,
+  maxMemoryBytes,
   parseState,
 } from "../../cobo-cli/platform-mod/tools/memory-state";
 import { createCoboClient } from "../../sdk/src";
@@ -17,7 +18,9 @@ import type { SpaceText } from "./cohub";
 import { assistants, bots, messages } from "./db";
 import { migrateLegacy } from "./db/migration-fixture";
 import { createApiRuntime } from "./index";
-import { forBot } from "./team";
+import { recheckFile } from "./recheck";
+import { agentTask, digest, forBot } from "./team";
+import { addMessage, send } from "./thread";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
@@ -291,16 +294,115 @@ test("memory accepts product UUIDs without disclosing real bindings or UUIDs in 
   await expect(api.addMemory({ text: uuidInText })).rejects.toMatchObject({ status: 400 });
   expect(files.get(shared)).toEqual(original);
   const broken = set(shared, "{incomplete");
-  await expect(api.workbench()).rejects.toMatchObject({ status: 503 });
+  expect(await api.workbench()).toMatchObject({
+    memoryUnavailable: ["shared"],
+    memory: [],
+    thread: [item],
+  });
   await expect(api.addMemory({ text: "New note" })).rejects.toMatchObject({ status: 503 });
+  await expect(api.editMemory(product, { text: "Edit" })).rejects.toMatchObject({ status: 503 });
+  await expect(api.forgetMemory(product)).rejects.toMatchObject({ status: 503 });
+  const healthy = await api.addMemory({ text: "Use lists" }, "pm");
+  expect(healthy.memoryUnavailable).toEqual(["shared"]);
+  expect(healthy.memory).toMatchObject([{ botId: "pm", text: "Use lists" }]);
   expect(files.get(shared)).toEqual(broken);
   expect(writes).not.toContain(shared);
+  set(shared, original.content);
+  const repaired = await api.workbench();
+  expect(repaired.memoryUnavailable).toBeUndefined();
+  expect(repaired.memory).toEqual([...snapshot.memory, ...healthy.memory]);
+});
+
+test("a broken personal file drops stale notes without blocking native replies or healthy passes", async () => {
+  const { api, service, principal, set, writes, files } = fixture();
+  await api.addMemory({ text: "Start early" });
+  await api.addMemory({ text: "Old preference" }, "pm");
+  const broken = set(pm, " ".repeat(maxMemoryBytes) + JSON.stringify(emptyMemory()));
+  writes.length = 0;
+  await expect(api.addMemory({ text: "New note" }, "pm")).rejects.toMatchObject({ status: 503 });
+  expect(files.get(pm)).toEqual(broken);
+  expect(writes).toBeEmpty();
+  await service.run(principal, async (workspace) => {
+    const ctx = forBot(workspace, "pm");
+    expect(ctx.feed.snapshot().memoryUnavailable).toEqual(["pm"]);
+    expect(coreMemory(ctx)).toEqual({ shared: ["Start early"], personal: [] });
+    await refreshAgentMemory(ctx);
+    const jobs: Promise<void>[] = [];
+    ctx.background = (job) => jobs.push(job);
+    let prompt = "";
+    ctx.space.stream = async function* (input) {
+      prompt = input.text;
+      input.onAccepted!("turn-1");
+      yield { turnId: "turn-1", text: "Ready", done: true };
+    };
+    ctx.space.promptCache = async () => null;
+    ctx.space.memoryPass = async () => {
+      set(pm, JSON.stringify(emptyMemory()));
+      return JSON.stringify({
+        ops: [
+          { scope: "personal", text: "I like lists" },
+          { scope: "shared", text: "We use UTC" },
+        ],
+      });
+    };
+    send(ctx, "I like lists. Share with the team: We use UTC.");
+    await Promise.all(jobs);
+    expect(JSON.parse(prompt).memory).toEqual({ shared: ["Start early"], personal: [] });
+  });
+  const state = await api.workbench();
+  expect(state.thread[0]).toEqual(item);
+  expect(state.thread.at(-1)).toMatchObject({ status: "complete", parts: [{ text: "Ready" }] });
+  expect(state.memory.map((entry) => entry.text)).toEqual(["Start early", "We use UTC"]);
+  expect(state.memoryUnavailable).toBeUndefined();
+  expect(writes).toEqual([shared]);
+});
+
+test("restart discards agent drafts and rechecks a bound reply in place, but preserves direct drafts", async () => {
+  const { service, principal, start, db } = fixture();
+  const draft = [{ type: "markdown" as const, text: "Unverified draft" }];
+  const { id, source } = await service.run(principal, (ctx) => {
+    const source = agentTask(ctx, "Export").text;
+    addMessage(ctx, "user", [{ type: "markdown", text: "Export" }], "turn-1");
+    const { id } = addMessage(ctx, "assistant", draft);
+    db.$client.run("UPDATE messages SET cohub_turn_id = ?, agent_prompt_hash = ? WHERE id = ?", [
+      "turn-1",
+      digest(source),
+      id,
+    ]);
+    addMessage(ctx, "assistant", draft);
+    return { id, source };
+  });
+  const restarted = start();
+  const { thread } = await restarted.api.workbench();
+  expect(thread.at(-2)).toMatchObject({ id, status: "failed", parts: [], canRecheck: true });
+  expect(thread.at(-1)).toMatchObject({ status: "failed", parts: [] });
+  expect(thread.at(-1)?.canRecheck).toBeUndefined();
+  await restarted.service.run(restarted.principal, async (ctx) => {
+    ctx.space.recheckFile = async (_, { targetFor }) => `${targetFor(source).outputDir}/report.md`;
+    ctx.space.openFile = async () => new Blob(["Verified report"]).stream();
+    const verified = await recheckFile(ctx, id);
+    expect(verified.thread).toHaveLength(thread.length);
+    expect(verified.thread.at(-2)).toMatchObject({
+      id,
+      status: "complete",
+      parts: [{ type: "interaction" }],
+    });
+    expect(verified.artifacts).toHaveLength(1);
+  });
+  const direct = start("direct");
+  await direct.service.run(direct.principal, (ctx) => addMessage(ctx, "assistant", draft));
+  const restored = await start("direct").api.workbench();
+  expect(restored.thread.at(-1)).toMatchObject({ status: "failed", parts: draft });
 });
 
 test("background file refresh publishes SSE and injects bounded role-specific facts only into main tasks", async () => {
   const { api, service, principal, set } = fixture();
   const snapshot = await api.workbench();
   const stream = api.watch(snapshot, AbortSignal.timeout(2000));
+  const unavailable = stream.next();
+  set(pm, "{}");
+  await service.run(principal, refreshAgentMemory);
+  expect((await unavailable).value).toMatchObject({ memory: [], memoryUnavailable: ["pm"] });
   const next = stream.next();
   const entries = Array.from({ length: 10 }, (_, n) => ({
     id: `note-${n}`,
@@ -332,6 +434,7 @@ test("background file refresh publishes SSE and injects bounded role-specific fa
     expect(JSON.stringify(input)).not.toMatch(/Internal log|No headings/);
   });
   const update = (await next).value!;
+  expect(update.memoryUnavailable).toBeUndefined();
   expect(update.memory).toHaveLength(12);
   expect(update.artifacts).toBeEmpty();
   expect(update.thread).toEqual([item]);

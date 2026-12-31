@@ -147,7 +147,7 @@ export async function afterAgentTurn(
   const previous = queue.get(sessionId) ?? Promise.resolve();
   const run = async () => {
     signal.throwIfAborted();
-    if (source.artifactId)
+    if (source.artifactId && before.has(ctx.botId) && foreground.has(ctx.botId))
       await changeAgentMemory(
         ctx,
         ctx.botId,
@@ -170,8 +170,9 @@ export async function afterAgentTurn(
     const candidates = facts(user);
     for (const { scope, text } of proposals(raw, candidates)) {
       const target = scope === "shared" ? undefined : ctx.botId;
-      const start = before.get(target)!;
-      const end = foreground.get(target)!;
+      const start = before.get(target);
+      const end = foreground.get(target);
+      if (!start || !end) continue;
       // The foreground may paraphrase an explicit request. Don't save its verbatim
       // alias as a second note, but keep independent facts from the same turn.
       if (

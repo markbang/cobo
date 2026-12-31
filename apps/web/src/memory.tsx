@@ -107,6 +107,17 @@ function Note({ entry, botId }: { entry?: MemoryEntry; botId?: string }) {
 
 function Notes({ botId, hidden }: { botId?: string; hidden: boolean }) {
   const { t, snapshot } = useCobo();
+  if (snapshot!.memoryUnavailable?.includes(botId ?? "shared"))
+    return (
+      <section className="panel-notes" hidden={hidden}>
+        <p role="status">
+          {t(
+            "暂时无法读取这些记忆。你可以继续对话。",
+            "These notes are unavailable. You can keep chatting.",
+          )}
+        </p>
+      </section>
+    );
   const entries = snapshot!.memory.filter((entry) => entry.botId === botId);
   return (
     <section className="panel-notes" hidden={hidden}>
