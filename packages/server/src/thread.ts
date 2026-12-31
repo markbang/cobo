@@ -224,6 +224,9 @@ function select(ctx: Workspace, action: InteractionAction) {
 }
 
 export function send(ctx: Workspace, input: string | InteractionAction) {
+  const simulate = ctx.offline && ctx.simulate;
+  if (simulate && typeof input === "string" && /\[cobo-|<\/?interaction-json/i.test(input))
+    fail("invalid_request");
   const { prompt, reply } = ctx.db.transaction(() => {
     const text = typeof input === "string" ? input : select(ctx, input);
     const user = addMessage(ctx, "user", [{ type: "markdown", text: protect(ctx, "", text) }]);
@@ -232,6 +235,7 @@ export function send(ctx: Workspace, input: string | InteractionAction) {
       prompt: {
         text: ctx.offline ? text : botPrompt(ctx, `[cobo-user] ${JSON.stringify(text)}`),
         clientMessageId: user.id,
+        ...(simulate && { simulate: (turnId: string) => simulate(ctx, turnId, input, text) }),
         sessionId: ctx.mainSessionId,
         signal: ctx.signal,
       },
