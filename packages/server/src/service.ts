@@ -18,6 +18,7 @@ export type Workspace = {
   origin: string;
   mainSessionId: string;
   memorySessionId: string;
+  memoryIdleMs: number;
   signal: AbortSignal;
   background: (run: Promise<void>) => void;
 };
@@ -55,8 +56,12 @@ export class Service {
   private readonly pending = new Map<string, Promise<unknown>>();
   private readonly jobs = new Set<Promise<void>>();
   private readonly shutdown = new AbortController();
+  private readonly memoryIdleMs: number;
 
   constructor(private readonly env: Environment) {
+    this.memoryIdleMs = Number(env.COBO_MEMORY_IDLE_MINUTES?.trim() || 45) * 60_000;
+    if (!Number.isFinite(this.memoryIdleMs) || this.memoryIdleMs < 0)
+      throw new Error("COBO_MEMORY_IDLE_MINUTES must be a non-negative number");
     this.db = openDatabase(
       env.COBO_DB_PATH ?? (env.COBO_AUTH_MODE === "dev" ? ":memory:" : "cobo.sqlite"),
     );
@@ -184,6 +189,7 @@ export class Service {
           feed,
           db: this.db,
           origin: this.auth.origin,
+          memoryIdleMs: this.memoryIdleMs,
           signal: this.shutdown.signal,
           background: (run) => {
             deferred = true;

@@ -37,6 +37,7 @@ function fakeSpace(
 ): AssistantSpace {
   const files = memoryFiles();
   const sessions = new Set<string>();
+  const lastCompleted = new Map<string, number>();
   const jobs = new Map<string, CronJob>();
   const turns = new Map<string, { sessionId: string; prompt: string; text: string }>();
   let sequence = 0;
@@ -73,13 +74,20 @@ function fakeSpace(
       }
       input.signal?.throwIfAborted();
       turns.set(turnId, { sessionId: input.sessionId, prompt: input.text, text });
+      lastCompleted.set(input.sessionId, Date.now());
       yield { turnId, text, done: true };
     },
     async submit({ sessionId, text }) {
       await checkSession(sessionId);
       const id = next("turn");
       turns.set(id, { sessionId, prompt: text, text: "" });
+      lastCompleted.set(sessionId, Date.now());
       return id;
+    },
+    async promptCache(sessionId) {
+      await checkSession(sessionId);
+      const completedAtMs = lastCompleted.get(sessionId);
+      return completedAtMs === undefined ? null : { completedAtMs };
     },
     async settled(sessionId, turnId) {
       const turn = turns.get(turnId);
