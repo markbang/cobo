@@ -207,12 +207,23 @@ export const CreateLoop = z.strictObject({ title, trigger: HookTriggerSpec });
 export type CreateLoop = z.infer<typeof CreateLoop>;
 export const UpdateLoop = z.strictObject({ enabled: z.boolean() });
 export type UpdateLoop = z.infer<typeof UpdateLoop>;
+export const LoopRun = z.strictObject({
+  status: z.enum(["received", "submitted", "completed", "failed"]),
+  summary: title.nullable(),
+});
+export type LoopRun = z.infer<typeof LoopRun>;
 export const LoopSpec = CreateLoop.extend({
   id: ProductId,
   enabled: z.boolean(),
   lastTriggeredAt: timestamp.nullable(),
+  lastRun: LoopRun.nullable().optional(),
 });
 export type LoopSpec = z.infer<typeof LoopSpec>;
+export const WebhookConfig = z.strictObject({
+  endpoint: z.url({ protocol: /^https?$/ }),
+  secret: z.string().regex(/^[0-9a-f]{64}$/),
+});
+export type WebhookConfig = z.infer<typeof WebhookConfig>;
 
 export const ArtifactRef = z.strictObject({
   id: ProductId,

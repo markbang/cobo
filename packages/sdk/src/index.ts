@@ -7,6 +7,7 @@ import {
   SendMessage,
   UpdateLoop,
   UpdatePreferences,
+  WebhookConfig,
   type WorkbenchSnapshot,
 } from "@cobo/protocol";
 import { CoboError, createRequest, snapshot, type Transport, validate } from "./http";
@@ -86,6 +87,15 @@ export function createCoboClient(options: ClientOptions = {}) {
     },
     async updateLoop(loopId: string, patch: UpdateLoop) {
       return mutate("PATCH", `/loops/${id(loopId)}`, validate(UpdateLoop, patch));
+    },
+    async runLoop(loopId: string) {
+      return mutate("POST", `/loops/${id(loopId)}/run`);
+    },
+    async webhookConfig(loopId: string): Promise<WebhookConfig> {
+      const response = await request(`/loops/${id(loopId)}/webhook`, { method: "POST" });
+      const parsed = WebhookConfig.safeParse(await response.json().catch(() => null));
+      if (!parsed.success) throw new CoboError("invalid_response", response.status);
+      return parsed.data;
     },
   };
 }
