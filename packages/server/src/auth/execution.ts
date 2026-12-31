@@ -1,8 +1,8 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { createCohubClient, type Permission } from "@neta-art/cohub";
-import { and, eq } from "drizzle-orm";
+import { and, eq, ne, or } from "drizzle-orm";
 import { z } from "zod";
-import { assistants, users, type CoboDatabase } from "../db";
+import { assistants, bots, handoffs, messages, users, type CoboDatabase } from "../db";
 import { fail, MissingConfiguration } from "../errors";
 
 const identifier = z.string().regex(/^\S+$/);
@@ -97,8 +97,6 @@ export function readExecution(db: CoboDatabase, req: Request, key: string, baseU
     .select({
       userId: users.id,
       cohubUserId: users.cohubUserId,
-      mainSessionId: assistants.mainSessionId,
-      memorySessionId: assistants.memorySessionId,
     })
     .from(users)
     .innerJoin(assistants, eq(users.id, assistants.userId))
@@ -107,4 +105,84 @@ export function readExecution(db: CoboDatabase, req: Request, key: string, baseU
     )
     .get();
   return owner ? { ...owner, grant, client: clientForToken(token, baseUrl) } : null;
+}
+
+export function executionBinding(
+  db: CoboDatabase,
+  userId: string,
+  grant: ExecutionGrant,
+  sessionId: string | null,
+  turnId: string | null = grant.turnId,
+) {
+  if (grant.exp <= Math.floor(Date.now() / 1000)) fail("unauthorized");
+  const matches = db
+    .select({
+      botId: bots.slug,
+      mainSessionId: bots.mainSessionId,
+      memorySessionId: bots.memorySessionId,
+    })
+    .from(bots)
+    .innerJoin(users, eq(users.id, bots.userId))
+    .innerJoin(assistants, eq(assistants.userId, bots.userId))
+    .where(
+      and(
+        eq(bots.userId, userId),
+        eq(users.cohubUserId, grant.actorUserId),
+        eq(assistants.cohubSpaceId, grant.spaceId),
+        sessionId === null
+          ? eq(bots.isPrimary, true)
+          : or(eq(bots.mainSessionId, sessionId), eq(bots.memorySessionId, sessionId)),
+      ),
+    )
+    .all();
+  if (matches.length !== 1) fail("forbidden");
+  const { botId, mainSessionId, memorySessionId } = matches[0];
+  if (!mainSessionId || !memorySessionId || mainSessionId === memorySessionId) fail("forbidden");
+  const overlap = db
+    .select({ slug: bots.slug })
+    .from(bots)
+    .where(
+      and(
+        eq(bots.userId, userId),
+        or(eq(bots.mainSessionId, memorySessionId), eq(bots.memorySessionId, mainSessionId)),
+      ),
+    )
+    .get();
+  if (overlap) fail("forbidden");
+  if (turnId && sessionId) {
+    // The issuer attests active turns before they have local rows. Known correlations must agree.
+    const mismatch = db
+      .select({ id: messages.id })
+      .from(messages)
+      .where(
+        and(
+          eq(messages.userId, userId),
+          eq(messages.cohubTurnId, turnId),
+          or(ne(messages.botId, botId), ne(messages.cohubSessionId, sessionId)),
+        ),
+      )
+      .get();
+    if (mismatch) fail("forbidden");
+    const transfer = db
+      .select()
+      .from(handoffs)
+      .where(
+        and(
+          eq(handoffs.userId, userId),
+          or(
+            eq(handoffs.sourceTurnId, turnId),
+            eq(handoffs.targetTurnId, turnId),
+            eq(handoffs.reportTurnId, turnId),
+          ),
+        ),
+      )
+      .get();
+    if (
+      transfer &&
+      (sessionId !== mainSessionId ||
+        botId !== (transfer.targetTurnId === turnId ? transfer.toBotId : transfer.fromBotId))
+    )
+      fail("forbidden");
+  }
+  return { botId, mainSessionId, memorySessionId };
 }
