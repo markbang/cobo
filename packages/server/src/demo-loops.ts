@@ -7,19 +7,20 @@ import { verifyCron } from "./provision";
 import type { Service, Workspace } from "./service";
 
 // Only product edits emulate an fs event. Provisioning, probes and loop replies never call this.
-export async function memoryChanged(ctx: Workspace) {
+export async function filesChanged(ctx: Workspace, paths: string[]) {
   if (!ctx.offline) return;
   const eventId = crypto.randomUUID();
   for (const loop of ctx.db.select().from(loops).where(eq(loops.userId, ctx.userId)).all()) {
     const trigger = loop.triggerJson;
-    if (!loop.enabled || trigger.kind !== "change" || trigger.source !== "memory") continue;
+    if (!loop.enabled || trigger.kind !== "change") continue;
+    if (!paths.some((path) => path.startsWith(`${trigger.source}/`))) continue;
     try {
       await runTrigger(
         ctx,
         {
           eventId,
           eventType: "space.fs.changed",
-          paths: ["memory/entries.json"],
+          paths,
           hookPath: `.cohub/hooks/${loop.hookName}.yml`,
         },
         `${loop.id}:${eventId}`,

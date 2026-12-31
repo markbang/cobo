@@ -63,7 +63,9 @@ test("all three types run immediately, respect pause/resume and only a completed
     await client.updateLoop(loop.id, { enabled: false });
     await expect(client.runLoop(loop.id)).rejects.toMatchObject({ code: "conflict" });
     await client.updateLoop(loop.id, { enabled: true });
+    const jobs = await ctx.space.listCronJobs();
     const state = await client.runLoop(loop.id);
+    expect(await ctx.space.listCronJobs()).toEqual(jobs);
     expect(state.loops.find(({ id }) => id === loop.id)).toMatchObject({
       lastRun: { status: "completed", summary: `${loop.title}：已检查，没有待处理事项。` },
       lastTriggeredAt: expect.any(Number),
@@ -155,6 +157,37 @@ test("only actual product memory edits trigger the offline change hook, not setu
   await client.updateLoop(loop.id, { enabled: true });
   await client.forgetMemory(memory.id);
   expect(calls).toEqual([ctx.mainSessionId, ctx.mainSessionId]);
+});
+
+test("one deliverables change follows each committed demo batch without triggering memory", async () => {
+  const { client, create, ctx, initial } = await fixture();
+  const memory = await create(change);
+  const files = await create({ kind: "change", source: "deliverables" }, "Files");
+  const submit = ctx.space.submit;
+  const counts: number[] = [];
+  ctx.space.submit = (input) => {
+    counts.push(ctx.feed.snapshot().artifacts.length);
+    return submit(input);
+  };
+  const first = await client.sendMessage({ text: "交付物" });
+  expect(counts).toEqual([4]);
+  expect(first.loops.find(({ id }) => id === files.id)?.lastRun).toEqual({
+    status: "completed",
+    summary: "Files：已检查，没有待处理事项。",
+  });
+  expect(first.notifications).toHaveLength(initial.notifications.length + 1);
+  expect(first.notifications[0]).toMatchObject({
+    delivery: "silent",
+    title: "Files：已检查，没有待处理事项。",
+  });
+  const next = await client.sendMessage({ text: "Deliverables" });
+  expect(counts).toEqual([4, 8]);
+  expect(next.notifications).toEqual(first.notifications);
+  await client.updateLoop(files.id, { enabled: false });
+  const paused = await client.sendMessage({ text: "交付物" });
+  expect(paused.artifacts).toHaveLength(12);
+  expect(counts).toEqual([4, 8]);
+  expect(paused.loops.find(({ id }) => id === memory.id)).toEqual(memory);
 });
 
 test("only the owner can fetch the product setup; wrong key, raw body tampering, malformed, stale and oversized requests are rejected", async () => {

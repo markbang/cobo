@@ -1,5 +1,6 @@
 import { registerArtifact } from "./artifacts";
 import { MemoryFiles } from "./cohub/fake";
+import { filesChanged } from "./demo-loops";
 import type { Workspace } from "./service";
 
 const sunrise = Buffer.from(
@@ -31,6 +32,7 @@ p{display:flex;gap:1.5rem}time{font-variant-numeric:tabular-nums;color:light-dar
 ${agenda.map(({ time, task }) => `<p><time>${time}</time>${task}</p>`).join("\n")}
 </main></body></html>`;
   const turnId = crypto.randomUUID();
+  const paths: string[] = [];
   const commits: Array<() => void> = [];
   for (const [name, mime, content] of [
     [`${title}.md`, "text/markdown", markdown],
@@ -41,9 +43,11 @@ ${agenda.map(({ time, task }) => `<p><time>${time}</time>${task}</p>`).join("\n"
     const path = `deliverables/${turnId}/${name}`;
     files.put(path, new Blob([content]));
     commits.push(await registerArtifact(ctx, turnId, path, mime));
+    paths.push(path);
   }
   ctx.db.transaction(() => {
     for (const commit of commits) commit();
   });
   ctx.feed.publish();
+  await filesChanged(ctx, paths);
 }

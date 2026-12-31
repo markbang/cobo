@@ -16,7 +16,7 @@ import { callback } from "./callbacks";
 import { MemoryFiles } from "./cohub/fake";
 import { notifications } from "./db";
 import { demoArtifacts } from "./demo-artifacts";
-import { memoryChanged } from "./demo-loops";
+import { filesChanged } from "./demo-loops";
 import { body, errorResponse, fail, parse, unwrap } from "./errors";
 import { runLoop } from "./loop-runs";
 import { createLoop, updateLoop, webhookConfig } from "./loops";
@@ -42,7 +42,7 @@ async function memory(ctx: Workspace, id?: string, text?: string) {
   );
   if (id && !found) fail("not_found");
   ctx.feed.setMemory(entries);
-  await memoryChanged(ctx);
+  await filesChanged(ctx, ["memory/entries.json"]);
   return ctx.feed.snapshot();
 }
 
