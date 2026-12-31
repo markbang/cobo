@@ -6,7 +6,7 @@ import { useAction, useCobo } from "./connection";
 import { PanelScope, useEditorTrigger, type Scope } from "./feed";
 
 function Note({ entry, botId }: { entry?: MemoryEntry; botId?: string }) {
-  const { t } = useCobo();
+  const { t, snapshot } = useCobo();
   const { busy, run, api, error } = useAction();
   const [draft, setDraft] = useState<string | null>(null);
   const [forget, setForget] = useState(false);
@@ -30,23 +30,28 @@ function Note({ entry, botId }: { entry?: MemoryEntry; botId?: string }) {
             setDraft(null);
         }}
       >
-        <label>
-          {label}
-          <textarea
-            autoFocus
-            required
-            name="text"
-            rows={3}
-            maxLength={8192}
-            value={draft}
-            disabled={busy}
-            onChange={(event) => setDraft(event.target.value)}
-            placeholder={t(
-              "例如：安排会议时优先考虑上午",
-              "For example: I prefer meetings in the morning",
-            )}
-          />
-        </label>
+        <label htmlFor={note}>{label}</label>
+        {snapshot!.agent && (
+          <span id={`${note}-hint`} className="muted">
+            {t("请勿保存密码、令牌或卡号。", "Don’t save passwords, tokens or card numbers.")}
+          </span>
+        )}
+        <textarea
+          id={note}
+          aria-describedby={snapshot!.agent ? `${note}-hint` : undefined}
+          autoFocus
+          required
+          name="text"
+          rows={3}
+          maxLength={8192}
+          value={draft}
+          disabled={busy}
+          onChange={(event) => setDraft(event.target.value)}
+          placeholder={t(
+            "例如：安排会议时优先考虑上午",
+            "For example: I prefer meetings in the morning",
+          )}
+        />
         {error}
         <div className="actions">
           <Button tone="primary" type="submit" disabled={busy || !draft.trim()}>
@@ -110,7 +115,12 @@ function Notes({ botId, hidden }: { botId?: string; hidden: boolean }) {
         <p className="empty">
           <NotebookPen />
           {botId
-            ? t("只在与这位成员的对话中使用。", "Only this bot will use these notes.")
+            ? snapshot!.agent
+              ? t(
+                  "为这位成员记录偏好，所有成员共用工作区。",
+                  "Save preferences for this teammate in the shared workspace.",
+                )
+              : t("只在与这位成员的对话中使用。", "Only this bot will use these notes.")
             : t(
                 "告诉 Cobo 你的习惯和偏好，下次对话就不用再说一遍。",
                 "Save your preferences so you don't have to repeat them next time.",

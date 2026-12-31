@@ -215,6 +215,10 @@ export class Feed {
     return workload(state);
   }
 
+  get memoryEntries(): readonly MemoryEntry[] {
+    return this.memory;
+  }
+
   setMemoryScope(botId: string | undefined, entries: MemoryEntry[]) {
     const scopes = [undefined, ...botProfiles(this.db, this.userId).map((bot) => bot.slug)];
     this.setMemory(
