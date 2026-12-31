@@ -15,12 +15,13 @@ const first = "我喜欢先看结论";
 const second = "我习惯上午开会";
 const fresh = "我偏好下午写作";
 const personal = "复盘先列风险";
-const edits: (MemoryStep & { answer: string })[] = [
+type Step = MemoryStep & { answer: string };
+const edits: Step[] = [
   {
     task: `团队共享：请记住：${first}。团队共享：${second}。`,
     answer: "记住了。",
     tool: { action: "remember", text: first },
-    pass: [second],
+    pass: [{ scope: "shared", text: second }],
   },
   {
     task: "按我的偏好，复盘怎么安排？",
@@ -32,7 +33,7 @@ const edits: (MemoryStep & { answer: string })[] = [
     task: `团队共享：${first}。团队共享：${second}。团队共享：${fresh}。`,
     answer: "好的。",
     core: { shared: [], personal: [personal] },
-    pass: [first, second, fresh],
+    pass: [first, second, fresh].map((text) => ({ scope: "shared", text })),
   },
 ];
 
@@ -49,21 +50,111 @@ function bindings(path: string) {
   }
 }
 
-test("legacy Agent chats upgrade in place; CLI and read-only passes update open notes without reviving deletions", async ({
-  page,
-}) => {
+async function start(script: Step[], legacy = false) {
   const dir = await mkdtemp(join(tmpdir(), "cobo-memory-"));
   const workspace = join(dir, "space");
   const db = join(dir, "cobo.sqlite");
   await mkdir(workspace);
   const server = spawn(
     "bun",
-    ["packages/server/test/natural-fixture.ts", workspace, JSON.stringify(edits), db],
+    [
+      "packages/server/test/natural-fixture.ts",
+      workspace,
+      JSON.stringify(script),
+      ...(legacy ? [db] : []),
+    ],
     {
       stdio: ["pipe", "pipe", "inherit"],
       env: { PATH: process.env.PATH, HOME: process.env.HOME },
     },
   );
+  const disk = async (slug?: string) =>
+    JSON.parse(
+      await readFile(join(workspace, slug ? `bots/${slug}` : "", "memory/cobo.json"), "utf8"),
+    );
+  return { dir, db, server, disk };
+}
+
+test("a scheduling question gets one direct reply while a silent pass saves the routine for the next turn", async ({
+  page,
+}) => {
+  const routine = "我每周三下午固定带团队复盘";
+  const question: Step = {
+    task: `${routine}，帮我排下周日程？`,
+    answer: "周一对齐目标，周三下午团队复盘，周五验收。",
+    pass: [{ scope: "personal", text: routine }],
+  };
+  const followUp: Step = {
+    task: "周三下午适合约客户吗？",
+    answer: "周三下午有团队复盘，建议改约周四。",
+    core: { shared: [], personal: [routine] },
+  };
+  const { dir, server, disk } = await start([question, followUp]);
+  try {
+    const [origin] = await once(createInterface({ input: server.stdout }), "line");
+    expect(origin).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+    const events = page.waitForResponse(`${origin}/api/events`);
+    const dialogs: string[] = [];
+    page.on("dialog", (dialog) => {
+      dialogs.push(dialog.message());
+      return dialog.accept();
+    });
+    await page.goto(origin);
+    expect((await events).headers()["content-type"]).toContain("text/event-stream");
+    const replies = page.locator(".messages article.assistant");
+    async function send({ task, answer }: Step) {
+      await page.getByRole("textbox", { name: "消息" }).fill(task);
+      await button(page, "发送").click();
+      await expect(replies.last().locator(".prose")).toHaveText(answer);
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      expect(dialogs).toEqual([expect.stringMatching(/^允许所有成员在你的专属工作区执行命令/)]);
+    }
+    await send(question);
+    await expect(replies).toHaveCount(1);
+    expect((await disk("cos")).entries).toEqual([]);
+    await button(page, "记忆").click();
+    const drawer = page.getByRole("dialog", { name: "记忆" });
+    await drawer.getByRole("radio", { name: /CoS/ }).check();
+    await expect(drawer.getByRole("article")).toHaveCount(0);
+    const requests: string[] = [];
+    page.on("request", (request) => requests.push(new URL(request.url()).pathname));
+    server.stdin.write("pass\n");
+    await expect(drawer.getByRole("article").locator(".note")).toHaveText([routine]);
+    expect(requests).not.toContain("/api/workbench");
+    expect((await disk("cos")).entries).toMatchObject([{ text: routine }]);
+    expect((await disk()).entries).toEqual([]);
+    await button(drawer, "关闭").click();
+    await expect(replies).toHaveCount(1);
+    await expect(replies.locator(".prose")).toHaveText([question.answer]);
+    await send(followUp);
+    await expect(replies).toHaveCount(2);
+    await expect(page.locator(".messages")).not.toContainText(
+      /记忆|记住|已保存|Memory pass:|cobo\.json/,
+    );
+    await expect(replies.getByRole("link")).toHaveCount(0);
+    const state: WorkbenchSnapshot = await (
+      await page.request.get(`${origin}/api/workbench`)
+    ).json();
+    expect(state.thread).toHaveLength(4);
+    expect(
+      state.thread.filter(({ role }) => role === "assistant").map(({ parts }) => parts),
+    ).toEqual([
+      [{ type: "markdown", text: question.answer }],
+      [{ type: "markdown", text: followUp.answer }],
+    ]);
+    expect(state.artifacts).toEqual([]);
+    expect(state.memory).toMatchObject([{ botId: "cos", text: routine }]);
+    expect(await page.pageErrors()).toEqual([]);
+  } finally {
+    server.kill();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("legacy Agent chats upgrade in place; CLI and read-only passes update open notes without reviving deletions", async ({
+  page,
+}) => {
+  const { dir, db, server, disk } = await start(edits, true);
   try {
     const [origin] = await once(createInterface({ input: server.stdout }), "line");
     expect(origin).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
@@ -93,10 +184,6 @@ test("legacy Agent chats upgrade in place; CLI and read-only passes update open 
     const close = () => button(drawer, "关闭").click();
     const own = () => drawer.getByRole("radio", { name: /CoS/ }).check();
     const note = (text: string) => drawer.getByRole("article").filter({ hasText: text });
-    const disk = async (slug?: string) =>
-      JSON.parse(
-        await readFile(join(workspace, slug ? `bots/${slug}` : "", "memory/cobo.json"), "utf8"),
-      );
     async function save(text: string, old?: string) {
       if (old) await button(note(old), "编辑").click();
       else await button(drawer, "添加记忆").click();
