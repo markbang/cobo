@@ -154,6 +154,7 @@ export async function afterAgentTurn(
         { action: "log", text: `Delivered file: ${source.artifactId}` },
         false,
       );
+    if (!user) return;
     const cache = await space.promptCache(sessionId);
     const compactFirst =
       cache !== null && Date.now() - cache.completedAtMs >= (cache.ttlMs ?? ctx.memoryIdleMs);

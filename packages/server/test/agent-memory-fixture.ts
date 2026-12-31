@@ -159,6 +159,7 @@ export function agentMemoryFixture({
   const fs = memoryFiles(workspace);
   const upgraded = !!process.argv[4];
   const firstPass = Promise.withResolvers<void>();
+  const expectedPasses = script.filter(({ tool }) => tool?.action !== "forget");
   const turns = new Map<string, { id: string; sessionId: string; sequence: number }>();
   let db: CoboDatabase;
 
@@ -196,8 +197,8 @@ export function agentMemoryFixture({
         assert.ok(sessionId && sessions.has(sessionId));
         const userText = content[0].text;
         assert.match(userText, /^Memory pass:/);
-        const step = script[turns.size];
-        if (step.pass) assert.ok(userText.includes(step.task));
+        const step = expectedPasses[turns.size];
+        assert.deepEqual(JSON.parse(userText.split("\n").at(-1)), { user: step.task });
         const session = { id: sessionId, spaceId, userUuid };
         const turn = {
           id: crypto.randomUUID(),
