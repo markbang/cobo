@@ -1,6 +1,7 @@
 import type { DecisionCard, InteractionSpec } from "@cobo/protocol";
 import { Button } from "@cobo/ui";
-import { Check, CircleDashed, Download, FileText } from "lucide-react";
+import { Check, CircleDashed } from "lucide-react";
+import { Artifact } from "./artifact";
 import { Prose } from "./prose";
 import { useAction, useCobo } from "./connection";
 import { decisionAt } from "./model";
@@ -77,7 +78,7 @@ export function Interaction({
   messageId: string;
   blockId: string;
 }) {
-  const { snapshot, api } = useCobo();
+  const { snapshot } = useCobo();
   const { component, fallback } = spec;
   if (component.kind !== "options" && component.kind !== "artifact") {
     const card = decisionAt(snapshot!.decisions, messageId, blockId);
@@ -89,26 +90,9 @@ export function Interaction({
         <Options choices={{ ...component, messageId, blockId }} />
       </section>
     );
-  } else if (
-    component.kind === "artifact" &&
-    snapshot!.artifacts.some((item) => item.id === component.artifactId)
-  ) {
-    return (
-      <a
-        className="file"
-        download
-        href={api.artifactUrl({
-          type: "artifact.open",
-          messageId,
-          blockId,
-          artifactId: component.artifactId,
-        })}
-      >
-        <FileText size={19} />
-        {component.title}
-        <Download size={16} />
-      </a>
-    );
+  } else {
+    const file = snapshot!.artifacts.find((item) => item.id === component.artifactId);
+    if (file) return <Artifact file={file} messageId={messageId} blockId={blockId} />;
   }
   return <Prose text={fallback} />;
 }

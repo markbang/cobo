@@ -1,0 +1,102 @@
+.artifact {
+  display: flex;
+  align-items: center;
+  inline-size: min(100%, 460px);
+  border-radius: var(--radius);
+  background: var(--soft);
+  line-height: 1.5;
+}
+.artifact > button,
+.artifact a {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent);
+  font-weight: 550;
+  font-size: 0.875rem;
+  border-radius: var(--radius);
+}
+.artifact > button {
+  flex: 1;
+  text-align: start;
+  gap: 12px;
+  padding: 10px 8px 10px 16px;
+}
+.artifact-info {
+  flex: 1;
+  display: grid;
+  color: var(--ink);
+  font-size: 0.9375rem;
+}
+.artifact-info .muted {
+  font-weight: 400;
+}
+.artifact a {
+  text-decoration: none;
+  flex: none;
+  min-block-size: 44px;
+}
+.artifact > a {
+  inline-size: 44px;
+  margin-inline-end: 4px;
+  color: var(--muted);
+  border-radius: 8px;
+}
+@media (max-width: 640px) {
+  .artifact > button {
+    gap: 8px;
+    padding-inline-start: 12px;
+  }
+  .artifact-info {
+    font-size: 0.875rem;
+  }
+}
+@media (hover: hover) {
+  .artifact > button:hover,
+  .artifact > a:hover {
+    background: var(--line);
+  }
+  .artifact dialog a:hover {
+    text-decoration: underline;
+  }
+}
+.artifact dialog {
+  inline-size: min(100%, 640px);
+  block-size: 100dvh;
+}
+.artifact dialog header {
+  padding-block-end: 0;
+}
+.artifact dialog h1 {
+  overflow: auto;
+  max-block-size: 20dvh;
+}
+.artifact .drawer-content {
+  flex: 1;
+  padding-block-start: 0;
+  gap: 16px;
+}
+.artifact .artifact-contents {
+  flex: 1;
+  overflow: auto;
+  overscroll-behavior: contain;
+  line-height: 1.75;
+}
+.artifact-contents .prose h2 {
+  font-size: 1.5rem;
+}
+.artifact-contents > pre {
+  margin: 0;
+  font-size: 0.875rem;
+  white-space: pre-wrap;
+  tab-size: 2;
+}
+.artifact-contents img,
+.artifact-contents iframe {
+  display: block;
+  inline-size: 100%;
+  block-size: 100%;
+  border: 0;
+  object-fit: contain;
+}

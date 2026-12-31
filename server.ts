@@ -89,9 +89,16 @@ export async function serverOptions(
     fetch(request: Request, server: Pick<Bun.Server<undefined>, "timeout">) {
       const path = new URL(request.url).pathname;
       if (path === "/api" || path.startsWith("/api/")) {
-        if (request.method === "GET") {
-          if (path === "/api/events") server.timeout(request, 0);
-          else if (path === "/api/workbench") server.timeout(request, 180);
+        if (request.method === "GET" && path === "/api/events") server.timeout(request, 0);
+        if (request.method === "GET" && path === "/api/workbench") server.timeout(request, 180);
+        if (request.method === "POST" && path === "/api/internal/agent/artifact")
+          server.timeout(request, 90);
+        if (
+          (request.method === "GET" || request.method === "HEAD") &&
+          /^\/api\/artifacts\/[\w-]+(?:\/preview)?$/.test(path)
+        ) {
+          // Bun clamps nonzero timeouts to 255s. The artifact stream owns a 300s deadline.
+          server.timeout(request, 0);
         }
         return api.fetch(request);
       }

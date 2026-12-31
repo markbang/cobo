@@ -37,6 +37,30 @@ test("only GET /api/workbench gets a bounded provisioning timeout", async () => 
   expect(server.timeout).toHaveBeenCalledWith(request, 180);
 });
 
+test("only registration and file reads get the artifact deadlines", async () => {
+  const options = await serverOptions(development, api);
+  const server = { timeout: mock() };
+  for (const [method, path, seconds] of [
+    ["GET", "/api/artifacts/file-1?messageId=m&blockId=b", 0],
+    ["GET", "/api/artifacts/file-1/preview", 0],
+    ["HEAD", "/api/artifacts/file-1", 0],
+    ["POST", "/api/internal/agent/artifact", 90],
+  ] as const) {
+    const request = new Request(`http://localhost${path}`, { method });
+    await options.fetch(request, server);
+    expect(server.timeout).toHaveBeenCalledWith(request, seconds);
+  }
+  for (const [method, path] of [
+    ["GET", "/api/internal/agent/artifact"],
+    ["POST", "/api/internal/agent/notification"],
+    ["POST", "/api/artifacts/file-1"],
+    ["GET", "/api/artifacts/file-1/other"],
+  ]) {
+    await options.fetch(new Request(`http://localhost${path}`, { method }), server);
+  }
+  expect(server.timeout).toHaveBeenCalledTimes(4);
+});
+
 test("offline auth requires explicit local development or test", async () => {
   for (const env of [
     { ...development, NODE_ENV: "production" },
