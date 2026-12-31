@@ -55,9 +55,11 @@ export async function registerArtifact(ctx: Workspace, turnId: string, path: str
   if (forBot(ctx, ctx.botId).mainSessionId !== ctx.mainSessionId) fail("forbidden");
   const title = path.split("/").at(-1)!;
   if (!isDeliverablePath(path, ctx.botId) || title.length > 256) fail("invalid_request");
-  const hash = await artifactHash(ctx, path);
+  const hash = await artifactHash(ctx, path, turnId);
   const id = randomBytes(16).toString("base64url");
   return () => {
+    if (ctx.feed.integration === "agent" && registration(ctx, turnId, eq(artifacts.path, path)))
+      return;
     ctx.db
       .insert(artifacts)
       .values({

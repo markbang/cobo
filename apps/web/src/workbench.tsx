@@ -75,13 +75,17 @@ function Desk() {
   const panels = {
     feed: { title: t("动态", "Inbox"), icon: pending ? ListChecks : Bell, content: <Feed /> },
     ...(!snapshot!.chatOnly && {
-      loops: { title: t("盯办", "Loops"), icon: Repeat2, content: <Loops /> },
+      ...(!snapshot!.agent && {
+        loops: { title: t("盯办", "Loops"), icon: Repeat2, content: <Loops /> },
+      }),
       deliverables: {
         title: t("交付物", "Deliverables"),
         icon: FolderOpen,
         content: <Deliverables />,
       },
-      memory: { title: t("记忆", "Memory"), icon: BookOpen, content: <Memory /> },
+      ...(!snapshot!.agent && {
+        memory: { title: t("记忆", "Memory"), icon: BookOpen, content: <Memory /> },
+      }),
     }),
     settings: { title: t("设置", "Settings"), icon: null, content: <Settings /> },
   };

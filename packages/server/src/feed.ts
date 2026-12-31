@@ -6,7 +6,7 @@ import {
   type WorkbenchEvent,
 } from "@cobo/protocol";
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
-import { readViewer } from "./auth";
+import { readViewer, type Auth } from "./auth";
 import { outputFilter } from "./cohub/output";
 import {
   artifacts,
@@ -107,7 +107,7 @@ export class Feed {
   constructor(
     readonly db: CoboDatabase,
     readonly userId: string,
-    readonly chatOnly = false,
+    readonly integration: Auth["integration"] = "full",
   ) {}
 
   snapshot(cursor = this.cursor) {
@@ -116,8 +116,9 @@ export class Feed {
     const state = WorkbenchSnapshot.parse({
       cursor,
       viewer,
-      ...(this.chatOnly && { chatOnly: true }),
-      bots: botProfiles(db, userId, this.chatOnly),
+      ...(this.integration === "direct" && { chatOnly: true }),
+      ...(this.integration === "agent" && { agent: true }),
+      bots: botProfiles(db, userId, this.integration),
       handoffs: db
         .select({
           id: handoffs.id,

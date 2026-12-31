@@ -33,10 +33,18 @@ function configuration(env: Environment) {
   const mode = env.COBO_AUTH_MODE ?? "logto";
   if (mode !== "dev" && mode !== "logto") throw new Error("COBO_AUTH_MODE must be dev or logto");
   const integration = env.COBO_INTEGRATION ?? "full";
-  if (integration !== "full" && integration !== "direct")
-    throw new Error("COBO_INTEGRATION must be full or direct");
-  const direct = integration === "direct";
-  if (direct && mode !== "logto") throw new Error("COBO_INTEGRATION=direct requires Logto");
+  if (integration !== "full" && integration !== "direct" && integration !== "agent")
+    throw new Error("COBO_INTEGRATION must be full, direct or agent");
+  const direct = integration !== "full";
+  if (direct && mode !== "logto") throw new Error(`COBO_INTEGRATION=${integration} requires Logto`);
+  if (integration === "agent") {
+    if (!env.COHUB_SPACE_ID?.trim()) throw new Error("Missing COHUB_SPACE_ID");
+    if (
+      !env.COBO_PLATFORM_MOD_SPACE_ID?.trim() ||
+      env.COBO_PLATFORM_MOD_SPACE_ID.trim() === env.COHUB_SPACE_ID.trim()
+    )
+      throw new Error("A separate COBO_PLATFORM_MOD_SPACE_ID is required");
+  }
   const local = env.NODE_ENV === "development" || env.NODE_ENV === "test";
   if (mode === "dev" && !local)
     throw new Error("COBO_AUTH_MODE=dev requires NODE_ENV=development or test");
@@ -74,6 +82,7 @@ function configuration(env: Environment) {
         ? (env.LOGTO_COOKIE_SECRET ?? randomBytes(32).toString("base64url"))
         : required("LOGTO_COOKIE_SECRET"),
     direct,
+    integration,
     signingKey: direct
       ? null
       : mode === "dev"
@@ -83,7 +92,8 @@ function configuration(env: Environment) {
 }
 
 export function createAuth(db: CoboDatabase, env: Environment = process.env) {
-  const { mode, origin, secure, secret, oidc, signingKey, direct } = configuration(env);
+  const { mode, origin, secure, secret, oidc, signingKey, direct, integration } =
+    configuration(env);
   const store = createSessionStore(db, secret, `${mode}:${origin}:${oidc?.appId ?? ""}`);
   const cookieName = secure ? "__Host-session_id" : "session_id";
   const cookie = { httpOnly: true, secure, path: "/", sameSite: "Lax" } as const;
@@ -176,6 +186,7 @@ export function createAuth(db: CoboDatabase, env: Environment = process.env) {
     mode,
     origin,
     direct,
+    integration,
     routes,
     readPrincipal,
     hasSession(req: Request) {

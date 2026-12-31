@@ -1,4 +1,9 @@
-import type { CohubClient, ContentBlock, SessionTurnRecord } from "@neta-art/cohub";
+import {
+  isAgentTurn,
+  type CohubClient,
+  type ContentBlock,
+  type SessionTurnRecord,
+} from "@neta-art/cohub";
 import type { Prompt, Reply } from "./types";
 
 type Space = ReturnType<CohubClient["space"]>;
@@ -26,13 +31,77 @@ function completed(turn: SessionTurnRecord): Reply | null {
   }
 }
 
-export async function* streamReply(space: Space, input: Prompt): AsyncGenerator<Reply> {
-  const { sessionId, clientMessageId, compactFirst } = input;
+function nativeAgent(turn: SessionTurnRecord) {
+  return isAgentTurn(turn) && turn.meta?.mode !== "chat" && turn.intent !== "compact";
+}
+
+async function agentResult(
+  space: Space,
+  input: Prompt,
+  user: string,
+  turnId: string,
+): Promise<Reply> {
+  const { sessionId, signal, deliveryPath } = input;
+  const target = space.session(sessionId);
+  const { session, turn } = await target.turns.get(turnId, { signal });
+  if (
+    !deliveryPath ||
+    session.id !== sessionId ||
+    session.spaceId !== space.id ||
+    session.userUuid !== user ||
+    turn.userUuid !== user ||
+    turn.sessionId !== sessionId ||
+    turn.id !== turnId ||
+    !nativeAgent(turn) ||
+    turn.status !== "completed" ||
+    (turn.userText ?? textOf(turn.userContent)) !== input.text
+  )
+    throw new Error("Unverified agent turn");
+  const reply = completed(turn)!;
+  if (/^\[answer\]\s+\S/.test(reply.text))
+    return { ...reply, text: reply.text.replace(/^\[answer\]\s+/, ""), delivered: false };
+  const calls = turn.intermediateSummary?.toolCallCount;
+  if (!calls || !Number.isSafeInteger(calls) || calls < 1) throw new Error("Missing tool evidence");
+  // The SDK returns a bounded recent list, not a cursor. Never guess on a miss.
+  const changes = await target.files({ signal });
+  const files = changes.files.filter((file) => file.path === deliveryPath);
+  if (
+    changes.sessionId !== sessionId ||
+    files.length !== 1 ||
+    files[0].lastTurnId !== turnId ||
+    files[0].lastTurnSequence !== turn.sequence ||
+    !files[0].kinds.includes("write")
+  )
+    throw new Error("Missing write evidence");
+  const entry = await space.files.stat(deliveryPath, { signal });
+  if (
+    entry?.type !== "file" ||
+    entry.path !== deliveryPath ||
+    !entry.size ||
+    entry.size > 2 * 1024 * 1024
+  )
+    throw new Error("Missing or invalid file");
+  return { ...reply, delivered: true };
+}
+
+export async function* streamReply(
+  space: Space,
+  input: Prompt,
+  user: string,
+): AsyncGenerator<Reply> {
+  const { sessionId, clientMessageId, compactFirst, deliveryPath } = input;
   input.signal?.throwIfAborted();
+  if (
+    deliveryPath &&
+    (input.chatSystem !== undefined ||
+      (await space.files.stat(deliveryPath, { signal: input.signal })))
+  )
+    throw new Error("Invalid delivery target");
   const result = await space.prompt({
     sessionId,
     clientMessageId,
     compactFirst,
+    ...(deliveryPath && { mode: "agent", accessMode: "full_access", harness: "cohub" }),
     ...(input.chatSystem !== undefined && {
       mode: "chat",
       accessMode: "read_only",
@@ -45,7 +114,11 @@ export async function* streamReply(space: Space, input: Prompt): AsyncGenerator<
     !result.turn.id ||
     result.turn.sessionId !== sessionId ||
     result.session.id !== sessionId ||
-    result.session.spaceId !== space.id
+    result.session.spaceId !== space.id ||
+    (deliveryPath &&
+      (result.session.userUuid !== user ||
+        result.turn.userUuid !== user ||
+        !nativeAgent(result.turn)))
   ) {
     throw new Error("Assistant prompt was not accepted in the requested session");
   }
@@ -54,7 +127,7 @@ export async function* streamReply(space: Space, input: Prompt): AsyncGenerator<
   const session = space.session(sessionId);
   let final = completed(result.turn);
   if (final) {
-    yield final;
+    yield deliveryPath ? await agentResult(space, input, user, turnId) : final;
     return;
   }
 
@@ -67,7 +140,7 @@ export async function* streamReply(space: Space, input: Prompt): AsyncGenerator<
   const unsubscribe = session.generation.subscribe(
     {
       state({ state }) {
-        if (state.turnId !== turnId || state.sessionId !== sessionId) return;
+        if (input.deliveryPath || state.turnId !== turnId || state.sessionId !== sessionId) return;
         latest = textOf(state.contentBlocks);
         wake?.();
       },
@@ -115,7 +188,7 @@ export async function* streamReply(space: Space, input: Prompt): AsyncGenerator<
         });
       }
     }
-    yield final;
+    yield deliveryPath ? await agentResult(space, input, user, turnId) : final;
   } finally {
     unsubscribe();
   }

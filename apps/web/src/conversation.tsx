@@ -29,7 +29,7 @@ function Message({
   previous?: ThreadItem | BotHandoff;
   bot: Member;
 }) {
-  const { t, locale } = useCobo();
+  const { t, locale, snapshot } = useCobo();
   const grouped =
     previous &&
     "role" in previous &&
@@ -75,13 +75,26 @@ function Message({
           />
         ),
       )}
-      {streaming && !item.parts.length && (
-        <span className="thinking" aria-hidden="true">
-          •••
-        </span>
-      )}
+      {streaming &&
+        !item.parts.length &&
+        (snapshot!.agent ? (
+          <span className="muted" role="status">
+            {t("正在执行任务…", "Working on your task…")}
+          </span>
+        ) : (
+          <span className="thinking" aria-hidden="true">
+            •••
+          </span>
+        ))}
       {item.status === "failed" && (
-        <p role="alert">{t("没能完成，请再发一次。", "Couldn't finish. Please send again.")}</p>
+        <p role="alert">
+          {snapshot!.agent
+            ? t(
+                "未能核实任务结果。请先检查工作区再重试，文件须为不超过 2 MiB 的 Markdown。",
+                "Couldn’t verify the task. Check your workspace before retrying. Files must be Markdown up to 2 MiB.",
+              )
+            : t("没能完成，请再发一次。", "Couldn't finish. Please send again.")}
+        </p>
       )}
     </article>
   );
@@ -177,7 +190,7 @@ function History({
 type Draft = { text: string; busy?: boolean; error?: string };
 
 export function Conversation({ bot }: { bot: Member }) {
-  const { t, snapshot, api, apply, botId } = useCobo();
+  const { t, snapshot, sendMessage, apply, botId, agentAllowed } = useCobo();
   const thread = timeline(snapshot!, botId);
   const [positions] = useState(() => new Map<string, number>());
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
@@ -194,10 +207,10 @@ export function Conversation({ bot }: { bot: Member }) {
     input.current?.focus();
     update(({ text }) => ({ text, busy: true }));
     try {
-      await apply(api.sendMessage({ text: starter ?? draft, botId }));
+      await apply(sendMessage({ text: starter ?? draft, botId }));
       update(({ text }) => ({ text: !starter && text === draft ? "" : text }));
     } catch (cause) {
-      update(({ text }) => ({ text, error: actionError(cause, t) }));
+      update(({ text }) => ({ text, error: actionError(cause, t, snapshot?.agent) }));
     }
   }
   useLayoutEffect(() => {
@@ -212,11 +225,13 @@ export function Conversation({ bot }: { bot: Member }) {
           <BotAvatar preset={bot.avatar} size={48} />
           <p>{bot.role}</p>
           <h2>
-            {bot.isPrimary
-              ? t("今天想一起做点什么？", "What’s on your mind?")
-              : bot.slug === "pm"
-                ? t("想推进哪个项目？", "Which project should we tackle?")
-                : t(`和 ${bot.name} 聊聊`, `Chat with ${bot.name}`)}
+            {snapshot!.agent
+              ? t(`想让 ${bot.name} 完成什么任务？`, `What should ${bot.name} work on?`)
+              : bot.isPrimary
+                ? t("今天想一起做点什么？", "What’s on your mind?")
+                : bot.slug === "pm"
+                  ? t("想推进哪个项目？", "Which project should we tackle?")
+                  : t(`和 ${bot.name} 聊聊`, `Chat with ${bot.name}`)}
           </h2>
         </div>
       ) : (
@@ -267,7 +282,20 @@ export function Conversation({ bot }: { bot: Member }) {
             {busy ? <LoaderCircle className="spin" size={20} /> : <ArrowUp size={22} />}
           </Button>
         </form>
-        {empty && !!bot.starters.length && (
+        {snapshot!.agent && (
+          <p className="agent-access muted">
+            {agentAllowed
+              ? t(
+                  "已授权成员在你的专属工作区执行命令、读写文件。",
+                  "Teammates can run commands and read and write files in your dedicated workspace.",
+                )
+              : t(
+                  "首次执行前会请你授权命令和文件访问。",
+                  "You’ll be asked to allow command and file access before your first task.",
+                )}
+          </p>
+        )}
+        {(empty || (snapshot!.agent && !agentAllowed)) && !!bot.starters.length && (
           <div
             className="starters"
             role="group"

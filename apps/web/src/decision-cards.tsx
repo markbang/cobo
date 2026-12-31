@@ -10,7 +10,7 @@ type Card<Kind extends DecisionCard["kind"]> = Extract<DecisionCard, { kind: Kin
 
 export function Comparison({ card }: { card: Card<"comparison"> }) {
   const { t } = useCobo();
-  const { api, busy, run, error } = useAction();
+  const { interact, busy, run, error } = useAction();
   const { messageId, blockId } = card;
   return (
     <>
@@ -22,7 +22,7 @@ export function Comparison({ card }: { card: Card<"comparison"> }) {
             disabled={busy}
             onClick={() =>
               run(() =>
-                api.interact({
+                interact({
                   type: "comparison.choose",
                   messageId,
                   blockId,
@@ -90,7 +90,7 @@ function useDraft(id: string) {
 
 export function EditableDecision({ card }: { card: Card<"multi" | "brief"> }) {
   const { t, locale, snapshot } = useCobo();
-  const { api, busy, run, error } = useAction();
+  const { interact, busy, run, error } = useAction();
   const { messageId, blockId } = card;
   const { fields, edit } = useDraft(`${snapshot!.viewer.id}:${card.id}`);
   const count = fields?.size ?? 0;
@@ -104,7 +104,7 @@ export function EditableDecision({ card }: { card: Card<"multi" | "brief"> }) {
         if (empty || busy) return;
         const data = new FormData(event.currentTarget);
         run(() =>
-          api.interact(
+          interact(
             card.kind === "multi"
               ? {
                   type: "multi.submit",

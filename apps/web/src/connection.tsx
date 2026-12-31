@@ -1,4 +1,4 @@
-import type { WorkbenchSnapshot } from "@cobo/protocol";
+import type { InteractionAction, SendMessage, WorkbenchSnapshot } from "@cobo/protocol";
 import { CoboError, createCoboClient } from "@cobo/sdk";
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { newer, translator, type Locale } from "./model";
@@ -7,6 +7,8 @@ import { teamMembers } from "./team-model";
 function unauthorized(error: unknown) {
   return error instanceof CoboError && (error.status === 401 || error.code === "unauthorized");
 }
+
+class Cancelled extends Error {}
 
 export function useConnection() {
   const [api] = useState(() => createCoboClient());
@@ -28,6 +30,55 @@ export function useConnection() {
   const preferences = snapshot?.viewer.preferences;
   const locale = preferences?.locale ?? language;
   const theme = preferences?.theme;
+  const t = translator(locale);
+  const consentKey = snapshot?.agent ? `cobo-agent-v1:${snapshot.viewer.id}` : undefined;
+  const [allowed, setAllowed] = useState<string>();
+  useLayoutEffect(() => {
+    function sync() {
+      try {
+        setAllowed(
+          consentKey && localStorage.getItem(consentKey) === "yes" ? consentKey : undefined,
+        );
+      } catch {
+        setAllowed(undefined);
+      }
+    }
+    sync();
+    window.addEventListener("storage", sync);
+    return () => window.removeEventListener("storage", sync);
+  }, [consentKey]);
+  function rememberConsent(allow: boolean) {
+    if (!consentKey) return;
+    setAllowed(allow ? consentKey : undefined);
+    try {
+      if (allow) localStorage.setItem(consentKey, "yes");
+      else localStorage.removeItem(consentKey);
+    } catch {
+      // Private browsing may limit consent to this tab.
+    }
+  }
+  function consent() {
+    if (!consentKey) return;
+    let approved = allowed === consentKey;
+    try {
+      approved = localStorage.getItem(consentKey) === "yes";
+    } catch {
+      // Storage-disabled tabs can only reuse their own in-memory choice.
+    }
+    if (!approved) {
+      if (
+        !window.confirm(
+          t(
+            "允许所有成员在你的专属工作区执行命令、读写文件吗？首次安装共享只读扩展会短暂重启工作区。此后发消息和确认卡片都可执行任务。此浏览器将记住你的选择，可在设置中撤销。",
+            "Allow all teammates to run commands and read and write files in your dedicated workspace? Installing the shared read-only extension briefly restarts it. Messages and card choices can then run tasks. This browser remembers your choice until you revoke it in Settings.",
+          ),
+        )
+      )
+        throw new Cancelled();
+      rememberConsent(true);
+    }
+    return snapshot!.viewer.id;
+  }
 
   useLayoutEffect(() => {
     document.documentElement.lang = locale;
@@ -90,6 +141,10 @@ export function useConnection() {
 
   return {
     api,
+    agentAllowed: !!consentKey && consentKey === allowed,
+    revokeAgent: () => rememberConsent(false),
+    sendMessage: (input: SendMessage) => api.sendMessage(input, consent()),
+    interact: (input: InteractionAction) => api.interact(input, consent()),
     locale,
     setLanguage,
     snapshot,
@@ -101,7 +156,7 @@ export function useConnection() {
     failed,
     signedOut,
     retry,
-    t: translator(locale),
+    t,
     async apply(request: Promise<WorkbenchSnapshot | void>) {
       try {
         const next = await request;
@@ -118,8 +173,19 @@ export function useConnection() {
 export const Connection = createContext<ReturnType<typeof useConnection> | null>(null);
 export const useCobo = () => useContext(Connection)!;
 
-export function actionError(cause: unknown, t: ReturnType<typeof translator>) {
+export function actionError(cause: unknown, t: ReturnType<typeof translator>, agent = false) {
+  if (cause instanceof Cancelled) return "";
   const code = cause instanceof CoboError ? cause.code : "network";
+  if (agent && code === "conflict")
+    return t(
+      "任务在进行中或配置有冲突。请稍后刷新重试。",
+      "A task is active or settings conflict. Refresh and try again shortly.",
+    );
+  if (agent && (code === "forbidden" || code === "unavailable"))
+    return t(
+      "无法启用任务。请刷新重试，若仍失败请联系管理员检查团队扩展和账号权限。",
+      "Couldn’t start the task. Refresh and retry, or ask an administrator to check the team extension and your permissions.",
+    );
   if (code === "conflict")
     return t("内容有更新，请核对后重试。", "This changed. Review it and try again.");
   if (code === "invalid_request") return t("请检查输入后重试。", "Check your input and try again.");
@@ -130,7 +196,7 @@ export function actionError(cause: unknown, t: ReturnType<typeof translator>) {
 }
 
 export function useAction() {
-  const { api, apply, t } = useCobo();
+  const { api, apply, t, interact, snapshot } = useCobo();
   const lock = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -143,12 +209,12 @@ export function useAction() {
       await apply(action());
       return true;
     } catch (cause) {
-      setError(actionError(cause, t));
+      setError(actionError(cause, t, snapshot?.agent));
       return false;
     } finally {
       lock.current = false;
       setBusy(false);
     }
   }
-  return { api, run, busy, error: error && <p role="alert">{error}</p> };
+  return { api, interact, run, busy, error: error && <p role="alert">{error}</p> };
 }
