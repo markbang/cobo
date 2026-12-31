@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import {
   chmodSync,
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -22,9 +23,30 @@ const upgrade = join(temp, "next/mods/cobo");
 const nextOrigin = "https://cobo.example";
 const memorySkill = ".agents/skills/cobo-memory/SKILL.md";
 const deliverySkill = ".agents/skills/cobo-delivery/SKILL.md";
+const teamSkill = ".agents/skills/cobo-team/SKILL.md";
 const calls: { path: string; method: string; authorization: string | null; body: unknown }[] = [];
 const token = "fixture-grant";
-let respond = () => Response.json({ ok: true });
+const bots = [
+  { slug: "cos", name: "CoS", role: "Priorities", antiJobs: "No specs" },
+  { slug: "pm", name: "PM", role: "规划", antiJobs: "不做日程管理" },
+];
+function reply(req: Request) {
+  const auth = req.headers.get("authorization");
+  const memory = auth === `Bearer ${token}-memory`;
+  const botId = auth === `Bearer ${token}-pm` || memory ? "pm" : "cos";
+  if (new URL(req.url).pathname.endsWith("/bot-scope")) return Response.json({ ok: true, botId });
+  if (memory) return new Response(null, { status: 403 });
+  switch (new URL(req.url).pathname.split("/").at(-1)) {
+    case "bot-list":
+      return Response.json({ ok: true, botId, bots });
+    case "bot-tell":
+      return Response.json({ ok: true, handoffId: "assignment-1" });
+    case "artifact":
+      if (botId === "pm") return Response.json({ ok: true, artifactId: "file-1" });
+  }
+  return Response.json({ ok: true });
+}
+let respond = reply;
 const server = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
@@ -35,7 +57,7 @@ const server = Bun.serve({
       authorization: req.headers.get("authorization"),
       body: await req.json(),
     });
-    return respond();
+    return respond(req);
   },
 });
 const origin = server.url.origin;
@@ -53,7 +75,7 @@ beforeAll(() => {
     expect(build.stderr.toString()).toBe("");
     expect(build.exitCode).toBe(0);
     if (source === upgrade) {
-      for (const file of ["AGENTS.md", memorySkill, deliverySkill]) {
+      for (const file of ["AGENTS.md", memorySkill, deliverySkill, teamSkill]) {
         writeFileSync(join(source, file), "\nNew release.\n", { flag: "a" });
       }
     }
@@ -134,6 +156,7 @@ test("setup installs and upgrades an offline workspace CLI and Mod docs without 
     "AGENTS.md",
     memorySkill,
     deliverySkill,
+    teamSkill,
   ];
   const times = () => files.map((file) => statSync(join(managed, file)).mtimeMs);
   const initial = times();
@@ -143,8 +166,19 @@ test("setup installs and upgrades an offline workspace CLI and Mod docs without 
   await invoke("memory upsert", { id: "test", text: "Offline" }, local, true, managed);
   expect(readFileSync(join(dir, "memory/entries.json"), "utf8")).toContain("Offline");
 
+  const manifest = join(managed, "install.json");
+  const old = JSON.parse(readFileSync(manifest, "utf8"));
+  delete old.hashes[teamSkill];
+  writeFileSync(manifest, JSON.stringify(old));
+  rmSync(join(managed, teamSkill));
   const next = { ...local, COBO_ORIGIN: nextOrigin };
   await invoke("setup", "", next, true, upgrade);
+  expect(readFileSync(join(managed, "AGENTS.md"), "utf8")).toContain(`/mods/cobo/${teamSkill}`);
+  expect(JSON.parse(readFileSync(manifest, "utf8")).hashes[teamSkill]).toBe(
+    createHash("sha256")
+      .update(readFileSync(join(managed, teamSkill)))
+      .digest("hex"),
+  );
   for (const file of files) {
     expect(readFileSync(join(managed, file), "utf8")).toBe(
       readFileSync(join(upgrade, file), "utf8"),
@@ -248,6 +282,7 @@ const notice = { eventId: "e1", title: "完成", delivery: "silent", collapseKey
 test("business callbacks carry only scoped JSON and retries use stable identities", async () => {
   const decision = { title: "Go?", options: [{ id: "yes", label: "Yes" }], blockId: "b1" };
   const artifact = { path: "deliverables/trip.md", mime: "text/markdown" };
+  await invoke("deliverable write", { path: artifact.path, text: "Kyoto" }, grant);
   for (const [command, payload] of Object.entries({ decision, notification: notice, artifact })) {
     const { deliveryKey } = await invoke(command, payload, grant);
     expect(deliveryKey).toMatch(/^[0-9a-f]{64}$/);
@@ -261,6 +296,208 @@ test("business callbacks carry only scoped JSON and retries use stable identitie
   }
   const other = await invoke("decision", decision, { ...grant, COHUB_TURN_ID: "t2" });
   expect(other.deliveryKey).not.toEqual((await invoke("decision", decision, grant)).deliveryKey);
+});
+
+const pm = { COHUB_EXECUTION_TOKEN: `${token}-pm`, COHUB_TURN_ID: "t2" };
+const memoryGrant = { COHUB_EXECUTION_TOKEN: `${token}-memory`, COHUB_TURN_ID: "m1" };
+const assignment = { toBotId: "pm", goal: "写反馈箱 PRD", context: "Two people, one week." };
+const results = { handoffId: "assignment-1", report: "Spec ready.", artifactIds: ["file-1"] };
+
+test("roster → delegate → register → report uses signed envelopes, stable retries and real references", async () => {
+  const roster = await invoke("bot list", "", grant);
+  expect(roster).toMatchObject({ botId: "cos", bots });
+  expect(calls.at(-1)).toEqual({
+    path: "/api/internal/agent/bot-list",
+    method: "POST",
+    authorization: `Bearer ${token}`,
+    body: { deliveryKey: roster.deliveryKey, payload: {} },
+  });
+  const tell = await invoke("bot tell", assignment, grant);
+  expect(tell.handoffId).toBe(results.handoffId);
+  expect(calls.at(-1)).toMatchObject({
+    path: "/api/internal/agent/bot-tell",
+    method: "POST",
+    authorization: `Bearer ${token}`,
+    body: { deliveryKey: tell.deliveryKey, payload: assignment },
+  });
+  expect(await invoke("bot tell", assignment, grant)).toEqual(tell);
+  expect(
+    (await invoke("bot tell", assignment, { ...grant, COHUB_TURN_ID: "next" })).deliveryKey,
+  ).not.toBe(tell.deliveryKey);
+  const file = { path: "bots/pm/deliverables/反馈箱.md", text: "# 反馈箱\n" };
+  const writes = await Promise.all([1, 2, 3].map(() => invoke("deliverable write", file, pm)));
+  expect(writes.filter((write) => write.changed)).toHaveLength(1);
+  expect((await invoke("deliverable write", file, pm)).changed).toBeFalse();
+  expect((await invoke("deliverable write", { ...file, text: "new" }, pm, false)).error).toBe(
+    "deliverable_exists",
+  );
+  expect(readFileSync(join(root, file.path), "utf8")).toBe(file.text);
+  const artifact = { path: file.path, mime: "text/markdown" };
+  const saved = await invoke("artifact", artifact, pm);
+  expect(saved.artifactId).toBe("file-1");
+  expect(calls.at(-1)).toEqual({
+    path: "/api/internal/agent/artifact",
+    method: "POST",
+    authorization: `Bearer ${pm.COHUB_EXECUTION_TOKEN}`,
+    body: { deliveryKey: saved.deliveryKey, payload: artifact },
+  });
+  const report = await invoke(
+    "bot report",
+    { ...results, handoffId: tell.handoffId, artifactIds: [saved.artifactId] },
+    pm,
+  );
+  expect(calls.at(-1)).toEqual({
+    path: "/api/internal/agent/bot-report",
+    method: "POST",
+    authorization: `Bearer ${pm.COHUB_EXECUTION_TOKEN}`,
+    body: { deliveryKey: report.deliveryKey, payload: results },
+  });
+  expect(await invoke("bot report", results, pm)).toEqual(report);
+}, 15_000);
+
+test("rejects invented identities, unsafe IDs and oversized payloads before dispatch", async () => {
+  const count = calls.length;
+  await invoke("bot list", { botId: "cos" }, grant, false);
+  await invoke("bot tell", assignment, { COHUB_EXECUTION_TOKEN: token }, false);
+  for (const extra of [
+    { fromBotId: "cos" },
+    { depth: 1 },
+    { toBotId: "../" },
+    { toBotId: "constructor" },
+    { goal: " " },
+    { goal: "a".repeat(501) },
+    { context: "a".repeat(8001) },
+  ])
+    await invoke("bot tell", { ...assignment, ...extra }, grant, false);
+  for (const extra of [
+    { handoffId: "../file" },
+    { artifactIds: ["a", "a"] },
+    { artifactIds: Array.from({ length: 13 }, (_, i) => `f-${i}`) },
+    { report: "a".repeat(2001) },
+    { botId: "pm" },
+  ])
+    await invoke("bot report", { ...results, ...extra }, pm, false);
+  expect(calls).toHaveLength(count);
+}, 15_000);
+
+test("only validated callback fields can authorize a write or appear in a result", async () => {
+  const dir = mkdtempSync(join(temp, "bad-response-"));
+  const local = { ...pm, WORKSPACE_DIR: dir };
+  try {
+    respond = () => Response.json({ ok: true, botId: "pm", bots, sessionId: token });
+    expect((await invoke("bot list", {}, local, false)).error).toBe("invalid_callback_response");
+    await invoke("memory upsert", { id: "a", text: "no", botId: "pm" }, local, false);
+    respond = () => Response.json({ ok: true });
+    await invoke("bot tell", assignment, local, false);
+    await invoke("memory upsert", { id: "a", text: "no" }, local, false);
+    expect(readdirSync(dir)).toEqual([]);
+    const path = "bots/pm/deliverables/data.csv";
+    respond = reply;
+    await invoke("deliverable write", { path, text: "a,b\n" }, local);
+    respond = (req) => (req.url.endsWith("/artifact") ? Response.json({ ok: true }) : reply(req));
+    expect((await invoke("artifact", { path, mime: "text/csv" }, local, false)).error).toBe(
+      "invalid_callback_response",
+    );
+  } finally {
+    respond = reply;
+  }
+});
+
+test("memory passes use the scope binding, keep shared and private IDs independent and lock per list", async () => {
+  const dir = mkdtempSync(join(temp, "memory-"));
+  const local = { ...memoryGrant, WORKSPACE_DIR: dir };
+  const entry = { id: "style", text: "Concise" };
+  await invoke("memory upsert", entry, local);
+  expect(calls.at(-1)).toEqual({
+    path: "/api/internal/agent/bot-scope",
+    method: "POST",
+    authorization: `Bearer ${memoryGrant.COHUB_EXECUTION_TOKEN}`,
+    body: { deliveryKey: expect.any(String), payload: {} },
+  });
+  await invoke("bot list", {}, local, false);
+  await invoke("markdown append", { path: "bots/pm/goals/test.md", text: "wrong" }, local, false);
+  const ids = [entry.id, "a", "b", "c"];
+  await Promise.all(
+    ids.map((id) => invoke("memory upsert", { botId: "pm", id, text: `private ${id}` }, local)),
+  );
+  const read = (prefix = "") =>
+    JSON.parse(readFileSync(join(dir, prefix, "memory/entries.json"), "utf8"));
+  expect(
+    read("bots/pm").sort((a: { id: string }, b: { id: string }) => a.id.localeCompare(b.id)),
+  ).toEqual(
+    ids.toSorted().map((id) => ({ id, text: `private ${id}`, updatedAt: expect.any(Number) })),
+  );
+  await invoke("memory forget", { botId: "pm", id: entry.id }, { ...pm, WORKSPACE_DIR: dir });
+  expect(read("bots/pm")).toHaveLength(3);
+  expect(read()).toEqual([{ ...entry, updatedAt: expect.any(Number) }]);
+  expect(readdirSync(join(dir, "bots/pm/memory")).sort()).toEqual([
+    "entries.json",
+    "entries.json.flock",
+  ]);
+}, 15_000);
+
+test("no legacy or foreign writes for specialists, no offline fallback for scoped paths", async () => {
+  const dir = mkdtempSync(join(temp, "scope-"));
+  const local = { ...pm, WORKSPACE_DIR: dir };
+  const offline = { WORKSPACE_DIR: dir };
+  const entry = { id: "x", text: "test", botId: "cos" };
+  await invoke("memory upsert", entry, local, false);
+  await invoke("memory forget", { id: "x", botId: "cos" }, local, false);
+  await invoke("memory upsert", entry, offline, false);
+  await invoke(
+    "memory upsert",
+    { id: "x", text: "test" },
+    { ...offline, COHUB_TURN_ID: "active" },
+    false,
+  );
+  await invoke("memory upsert", { ...entry, botId: ".." }, local, false);
+  await invoke("markdown append", { path: "bots/cos/goals/a.md", text: "no" }, offline, false);
+  for (const path of [
+    "goals/a.md",
+    "memory/a.md",
+    "bots/cos/goals/a.md",
+    "bots/pm/AGENTS.md",
+    "bots/pm/goals/../../cos/goals/a.md",
+  ]) {
+    await invoke("markdown append", { path, text: "no" }, local, false);
+  }
+  for (const path of [
+    "deliverables/old.md",
+    "bots/cos/deliverables/x.md",
+    "bots/pm/deliverables/x.md.flock",
+  ]) {
+    await invoke("deliverable write", { path, text: "no" }, local, false);
+    await invoke("artifact", { path, mime: "text/markdown" }, local, false);
+  }
+  expect(readdirSync(dir)).toEqual([]);
+  const path = "bots/pm/goals/a.md";
+  await invoke("markdown append", { path, text: "ready" }, local);
+  expect(readFileSync(join(dir, path), "utf8")).toBe("ready\n");
+}, 15_000);
+
+test("links and linked locks cannot redirect a scoped write or file registration", async () => {
+  const dir = mkdtempSync(join(temp, "links-"));
+  const target = join(dir, "personal");
+  writeFileSync(target, "original");
+  const local = { ...pm, WORKSPACE_DIR: dir };
+  mkdirSync(join(dir, "bots/pm/deliverables"), { recursive: true });
+  symlinkSync(dir, join(dir, "bots/pm/memory"));
+  await invoke("memory upsert", { botId: "pm", id: "x", text: "no" }, local, false);
+  expect(existsSync(join(dir, "entries.json"))).toBeFalse();
+  const path = "bots/pm/deliverables/plan.md";
+  for (const link of [symlinkSync, linkSync]) {
+    link(target, join(dir, path));
+    await invoke("markdown append", { path, text: "no" }, local, false);
+    await invoke("artifact", { path, mime: "text/markdown" }, local, false);
+    rmSync(join(dir, path));
+  }
+  for (const link of [symlinkSync, linkSync]) {
+    rmSync(join(dir, `${path}.flock`));
+    link(target, join(dir, `${path}.flock`));
+    await invoke("deliverable write", { path, text: "no" }, local, false);
+    expect(existsSync(join(dir, path))).toBeFalse();
+  }
+  expect(readFileSync(target, "utf8")).toBe("original");
 });
 
 test("hooks consume reserved event variables, never argv or stdin for event data", async () => {
@@ -470,6 +707,6 @@ test("rejects invalid input, missing grant, origin replacement, redirects and up
       "invalid_callback_response",
     );
   } finally {
-    respond = () => Response.json({ ok: true });
+    respond = reply;
   }
 });
