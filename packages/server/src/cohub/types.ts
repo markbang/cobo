@@ -10,6 +10,7 @@ export interface SpaceFiles {
   }): Promise<void>;
 }
 
+export type PromptCache = { completedAtMs: number; ttlMs?: number };
 export type Prompt = {
   sessionId: string;
   text: string;
@@ -41,6 +42,7 @@ export interface AssistantSpace {
   checkSession(sessionId: string): Promise<void>;
   stream(input: Prompt): AsyncIterable<Reply>;
   submit(input: Prompt): Promise<string>;
+  promptCache(sessionId: string): Promise<PromptCache | null>;
   settled(sessionId: string, turnId: string): Promise<{ prompt: string; text: string } | null>;
   readBytes(path: string): Promise<Uint8Array | null>;
   listMods(): Promise<Mount[]>;

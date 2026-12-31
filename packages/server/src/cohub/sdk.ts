@@ -1,5 +1,11 @@
 import { createHash } from "node:crypto";
-import { createCohubClient, type CohubClient } from "@neta-art/cohub";
+import {
+  createCohubClient,
+  isAgentTurn,
+  SETTLED_TURN_STATUSES,
+  type CohubClient,
+} from "@neta-art/cohub";
+import { readPromptCache } from "./prompt-cache";
 import { streamReply, textOf } from "./stream";
 import type { AssistantSpace, CohubAdapter, SpaceFiles } from "./types";
 
@@ -68,14 +74,31 @@ function bind(client: CohubClient, space: Space): AssistantSpace {
         compactFirst,
         content: [{ type: "text", text }],
       });
-      if (result.mode !== "immediate" || result.turn.sessionId !== sessionId)
+      if (
+        result.mode !== "immediate" ||
+        result.session.spaceId !== space.id ||
+        result.session.id !== sessionId ||
+        result.turn.sessionId !== sessionId ||
+        !result.turn.id ||
+        ["failed", "cancelled", "interrupted"].includes(result.turn.status)
+      )
         throw new Error("Prompt rejected");
       return result.turn.id;
     },
+    promptCache: (sessionId) => readPromptCache(client, space.id, sessionId),
     async settled(sessionId, turnId) {
-      const { turn } = await space.session(sessionId).turns.get(turnId);
-      if (turn.id !== turnId || turn.sessionId !== sessionId) throw new Error("Unexpected turn");
-      if (turn.status !== "completed") return null;
+      const { session, turn } = await space.session(sessionId).turns.get(turnId);
+      if (
+        session.spaceId !== space.id ||
+        session.id !== sessionId ||
+        turn.id !== turnId ||
+        turn.sessionId !== sessionId
+      )
+        throw new Error("Unexpected turn");
+      if (!SETTLED_TURN_STATUSES.some((status) => status === turn.status))
+        throw new Error("Turn not settled yet");
+      if (turn.status !== "completed" || !isAgentTurn(turn) || turn.intent === "compact")
+        return null;
       return {
         prompt: turn.userText ?? textOf(turn.userContent),
         text: turn.assistantContent?.length
