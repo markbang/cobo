@@ -1,0 +1,90 @@
+import { expect, test } from "bun:test";
+import { createHmac, randomBytes } from "node:crypto";
+import { assistants, openDatabase, users } from "../db";
+import { cohubClientFromExecutionRequest, createAuth, verifyExecutionGrant } from "./index";
+
+const key = randomBytes(32).toString("hex");
+const now = Math.floor(Date.now() / 1000);
+const payload = {
+  spaceId: "space-1",
+  actorUserId: "actor",
+  sessionId: "thread",
+  turnId: "turn",
+  source: "hook",
+  scopes: ["files:read"],
+  iat: now,
+  exp: now + 120,
+};
+function sign(claims: Record<string, unknown>, alg = "HS256") {
+  const body = [{ typ: "JWT", alg }, claims]
+    .map((value) => Buffer.from(JSON.stringify(value)).toString("base64url"))
+    .join(".");
+  return body + "." + createHmac("sha256", key).update(body).digest("base64url");
+}
+const request = (token: string) =>
+  new Request("https://example.test/api/internal/agent/decision", {
+    headers: { authorization: `Bearer ${token}` },
+  });
+
+test("execution JWT signature, exact framing, required claims and expiry are validated before issuing a client", () => {
+  const token = sign(payload);
+  expect(verifyExecutionGrant(token, key, now)).toEqual(payload);
+  expect(verifyExecutionGrant(token, key, payload.exp)).toBeNull();
+  expect(verifyExecutionGrant(token, key + "x", now)).toBeNull();
+  expect(verifyExecutionGrant(token, "", now)).toBeNull();
+  for (const invalid of [
+    "x",
+    token + ".extra",
+    sign(payload, "none"),
+    sign({ ...payload, source: "" }),
+    sign({ ...payload, spaceId: "" }),
+    sign({ ...payload, exp: now }),
+    sign({ ...payload, iat: undefined }),
+  ]) {
+    expect(cohubClientFromExecutionRequest(request(invalid), key)).toBeUndefined();
+  }
+});
+
+test("the SDK forwards exactly the verified execution credential, with no browser or fallback credentials", async () => {
+  const token = sign(payload);
+  const client = cohubClientFromExecutionRequest(request(token), key, "https://example.test")!;
+  const headers: (string | null)[] = [];
+  const transport: typeof fetch = Object.assign(
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      headers.push(new Request(input, init).headers.get("authorization"));
+      return Response.json({ id: payload.spaceId });
+    },
+    { preconnect: fetch.preconnect },
+  );
+  try {
+    await client.spaces.get(payload.spaceId, transport);
+    expect(headers).toEqual([`Bearer ${token}`]);
+  } finally {
+    client.dispose();
+  }
+});
+
+test("callbacks must match both the authenticated actor and its assigned workspace", async () => {
+  const db = openDatabase(":memory:");
+  try {
+    db.insert(users)
+      .values({ id: "product", logtoSub: "sub", cohubUserId: "actor", displayName: "Sam" })
+      .run();
+    db.insert(assistants).values({ userId: "product", cohubSpaceId: payload.spaceId }).run();
+    const auth = createAuth(db, {
+      COBO_AUTH_MODE: "dev",
+      NODE_ENV: "test",
+      COHUB_EXECUTION_SIGNING_KEY: key,
+    });
+    expect(auth.readExecution(request(sign({ ...payload, spaceId: "another" })))).toBeNull();
+    expect(auth.readExecution(request(sign({ ...payload, actorUserId: "sub" })))).toBeNull();
+    expect(auth.readExecution(request(sign({ ...payload, actorUserId: null })))).toBeNull();
+    const req = request(sign(payload));
+    expect(await auth.readPrincipal(req)).toBeNull();
+    const execution = auth.readExecution(req)!;
+    expect(execution).toMatchObject({ userId: "product", cohubUserId: "actor", grant: payload });
+    execution.client.dispose();
+  } finally {
+    db.$client.close();
+  }
+});

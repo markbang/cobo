@@ -1,0 +1,57 @@
+export type SpaceVersion = { mtimeMs: number; size: number };
+export type SpaceText = SpaceVersion & { content: string };
+export interface SpaceFiles {
+  read(path: string): Promise<SpaceText | null>;
+  write(input: {
+    path: string;
+    content: string;
+    encoding: "utf-8";
+    expected?: SpaceVersion;
+  }): Promise<void>;
+}
+
+export type Prompt = {
+  sessionId: string;
+  text: string;
+  clientMessageId?: string;
+  compactFirst?: boolean;
+  signal?: AbortSignal;
+};
+
+// Full snapshots, not deltas: a new model round can replace earlier text.
+export type Reply = { turnId: string; text: string; done: boolean };
+export type Mount = { id: string; modSpaceId: string; mountSlug: string; enabled: boolean };
+export type CronSpec = {
+  sessionId: string;
+  text: string;
+  cronExpression: string;
+  timezone: string;
+};
+export type CronJob = Omit<CronSpec, "text" | "sessionId"> & {
+  id: string;
+  sessionId: string | null;
+  enabled: boolean;
+};
+
+export interface AssistantSpace {
+  readonly id: string;
+  readonly files: SpaceFiles;
+  createSession(role: "main" | "memory"): Promise<string>;
+  checkSession(sessionId: string): Promise<void>;
+  stream(input: Prompt): AsyncIterable<Reply>;
+  listMods(): Promise<Mount[]>;
+  mountMod(modSpaceId: string): Promise<void>;
+  removeMod(id: string): Promise<void>;
+  probe(hooks: ReadonlyMap<string, string>): Promise<void>;
+  createCronJob(spec: CronSpec): Promise<string>;
+  listCronJobs(): Promise<CronJob[]>;
+  toggleCronJob(id: string, enabled: boolean): Promise<void>;
+  deleteCronJob(id: string): Promise<void>;
+}
+
+export interface CohubAdapter {
+  readonly kind: "sdk" | "fake";
+  createSpace(input: { origin: string; modSpaceId: string }): Promise<AssistantSpace>;
+  getSpace(spaceId: string): Promise<AssistantSpace>;
+  close(): Promise<void>;
+}
