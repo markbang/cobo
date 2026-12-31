@@ -159,7 +159,7 @@ export function agentMemoryFixture({
   const fs = memoryFiles(workspace);
   const upgraded = !!process.argv[4];
   const firstPass = Promise.withResolvers<void>();
-  const expectedPasses = script.filter(({ tool }) => tool?.action !== "forget");
+  const expectedPasses = new Map<string, MemoryStep>();
   const turns = new Map<string, { id: string; sessionId: string; sequence: number }>();
   let db: CoboDatabase;
 
@@ -171,7 +171,9 @@ export function agentMemoryFixture({
     },
     main(turn: MainTurn) {
       if (upgraded) assert.equal(turn.sessionId, "old-cos");
-      const { core, tool } = script[turn.sequence - 1];
+      const step = script[turn.sequence - 1];
+      const { core, tool } = step;
+      if (tool?.action !== "forget") expectedPasses.set(step.task, step);
       if (core) {
         const { memory } = JSON.parse(turn.userText);
         assert.deepEqual(memory.shared.sort(), [...core.shared].sort());
@@ -198,11 +200,14 @@ export function agentMemoryFixture({
         assert.ok(sessionId && sessions.has(sessionId));
         const userText = content[0].text;
         assert.match(userText, /^Memory pass:/);
-        const step = expectedPasses[turns.size];
         const payload = JSON.parse(userText.split("\n").at(-1));
+        const step = expectedPasses.get(payload.user);
+        assert.ok(step, "Unexpected memory pass");
+        expectedPasses.delete(step.task);
         assert.deepEqual(payload, {
           user: step.task,
-          ...("personal" in payload && { personal: step.core?.personal ?? [] }),
+          ...(step.core?.personal.length &&
+            "personal" in payload && { personal: step.core.personal }),
         });
         const session = { id: sessionId, spaceId, userUuid };
         const turn = {
