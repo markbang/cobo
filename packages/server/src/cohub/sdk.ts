@@ -10,7 +10,7 @@ import {
 } from "@neta-art/cohub";
 import { prepareAgent } from "./agent";
 import { readPromptCache } from "./prompt-cache";
-import { agentResult, streamReply, textOf } from "./stream";
+import { agentResult, sourceText, streamReply, textOf } from "./stream";
 import type { AssistantSpace, CohubAdapter, Prompt, SpaceFiles } from "./types";
 
 type Space = ReturnType<CohubClient["space"]>;
@@ -66,7 +66,7 @@ async function memoryPass(space: Space, user: string, input: Prompt) {
   if (!owns(session) || session.archivedAt || session.activeTurn)
     throw new Error("Memory session unavailable");
 
-  function verify({ session, turn }: SessionTurnResponse, id: string) {
+  function verify({ session, turn }: SessionTurnResponse, id: string, readback = false) {
     if (
       !owns(session) ||
       !id ||
@@ -78,6 +78,10 @@ async function memoryPass(space: Space, user: string, input: Prompt) {
       (turn.meta?.mode != null && turn.meta.mode !== "agent") ||
       (turn.meta?.accessMode != null && turn.meta.accessMode !== "read_only") ||
       (turn.meta?.harness != null && turn.meta.harness !== "cohub") ||
+      (((readback && turn.status === "completed") ||
+        turn.userText != null ||
+        turn.userContent != null) &&
+        sourceText(turn) !== text) ||
       !["queued", "running", "completed"].includes(turn.status)
     )
       throw new Error("Unverified memory turn");
@@ -101,11 +105,10 @@ async function memoryPass(space: Space, user: string, input: Prompt) {
   // Re-read even synchronous completions. Interim text never enters the Cobo feed.
   for (;;) {
     const result = await target.turns.get(id, { signal });
-    verify(result, id);
+    verify(result, id, true);
     const { turn } = result;
     if (turn.status === "completed") {
       if (
-        (turn.userText ?? textOf(turn.userContent)) !== text ||
         turn.intermediateSummary?.toolCallCount !== 0 ||
         turn.assistantContent?.some(({ type }) => type !== "text" && type !== "thinking")
       )

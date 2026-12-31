@@ -80,7 +80,25 @@ async function fixture() {
             id: fault.kind === "turn" ? "foreign" : "pass",
             meta: fault.kind === "chat" ? { mode: "chat" } : null,
             status: fault.kind === "failed" ? "failed" : "completed",
-            userText: fault.kind === "source" ? "previous" : body.content[0].text,
+            userContent:
+              fault.kind === "fallback" || fault.kind === "source"
+                ? undefined
+                : [
+                    {
+                      type: "text",
+                      text:
+                        fault.kind === "raw"
+                          ? body.content[0].text.replaceAll("\n", " ")
+                          : body.content[0].text,
+                    },
+                    ...(fault.kind === "mixed" ? [{ type: "thinking", thinking: "other" }] : []),
+                  ],
+            userText:
+              fault.kind === "source" || fault.kind === "display"
+                ? "previous"
+                : fault.kind === "fallback"
+                  ? body.content[0].text
+                  : body.content[0].text.replace(/\s+/g, " ").trim(),
             intermediateSummary: { toolCallCount: fault.kind === "tools" ? 1 : 0 },
             assistantContent: [
               { type: "thinking", thinking: "internal" },
@@ -190,6 +208,19 @@ test("agent passes are native read-only, scoped, compact when idle, and never ec
   expect(JSON.stringify(snapshot)).not.toMatch(/Memory pass:|\bops\b|pm-memory|cos-memory/);
 });
 
+test("only exact raw memory prompts authorize collapsed display text", async () => {
+  const { state, turn, fault, submitted } = await fixture();
+  for (const kind of ["display", "raw", "mixed"]) {
+    fault.kind = kind;
+    await expect(turn(personal).run()).rejects.toThrow();
+  }
+  expect((await state()).entries).toEqual([]);
+  fault.kind = "fallback";
+  await turn(personal).run();
+  expect(submitted[0].content[0].text.split("\n")).toHaveLength(3);
+  expect((await state()).entries).toMatchObject([{ text: personal }]);
+});
+
 test("wrong identities, non-agent turns, mismatched prompts and tool calls cannot write", async () => {
   const { state, turn, fault, submitted } = await fixture();
   for (const kind of ["owner", "user", "turn", "source", "chat", "failed", "tools"]) {
@@ -238,11 +269,12 @@ test("a foreground rewrite owns its scope; the pass still runs and applies indep
   const { ctx, state, turn, fault, submitted } = await fixture();
   const original = "我喜欢结论在前、理由在后";
   const rewritten = "回复偏好：结论在前，理由在后。";
-  const current = turn(`请记住，${original}。团队共享：${shared}。`);
+  const current = turn(`请记住，${original}。${personal}。团队共享：${shared}。`);
   await changeAgentMemory(ctx, "cos", { action: "remember", text: rewritten }, true);
   fault.output = JSON.stringify({
     ops: [
       { scope: "personal", text: original },
+      { scope: "personal", text: personal },
       { scope: "shared", text: shared },
     ],
   });
@@ -250,12 +282,12 @@ test("a foreground rewrite owns its scope; the pass still runs and applies indep
   expect(submitted).toHaveLength(1);
   expect((await state("")).entries).toMatchObject([{ text: shared }]);
   const notes = (await state()).entries;
-  expect(notes).toMatchObject([{ text: rewritten }]);
+  expect(notes).toMatchObject([{ text: rewritten }, { text: personal }]);
   const pending = turn(`请记住，${original}。`);
   await changeAgentMemory(ctx, "cos", { action: "forget", id: notes[0].id }, true);
   await pending.run();
   expect(submitted).toHaveLength(2);
-  expect((await state()).entries).toEqual([]);
+  expect((await state()).entries).toMatchObject([{ text: personal }]);
   expect(JSON.stringify(await state())).not.toContain(original);
 });
 

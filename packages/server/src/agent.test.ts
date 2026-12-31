@@ -242,7 +242,8 @@ function fixture() {
           status: "completed",
           executionKind: "agent",
           sequence: 1,
-          userText,
+          userContent: [{ type: "text", text: userText }],
+          userText: userText.replace(/\s+/g, " ").trim(),
           assistantText: question,
         };
         if (path === `${base}/turns/stream-snapshot`)
@@ -304,7 +305,11 @@ function fixture() {
               meta: fault === "end-chat" ? { mode: "chat" } : null,
               userUuid: fault === "other-user" ? "bob" : userUuid,
               executionKind: fault === "note" ? "note" : "agent",
-              userText: fault === "mismatch" ? "unrelated" : userText,
+              userText: fault === "mismatch" ? "unrelated" : turn.userText,
+              userContent:
+                fault === "raw-mismatch"
+                  ? [{ type: "text", text: `${userText} ` }]
+                  : turn.userContent,
               intermediateSummary: {
                 toolCallCount: ["no-tools", "answer", "chat"].includes(fault) ? 0 : 2,
               },
@@ -654,11 +659,11 @@ test("recheck recovers a historical file in place once, without running tasks or
   observed.fault = "unreadable";
   const failed = await finish(
     old.alice,
-    await old.alice.sendMessage({ text: "介绍 Cohub", botId: "pm" }, owner),
+    await old.alice.sendMessage({ text: "介绍   Cohub", botId: "pm" }, owner),
   );
   const [user, reply] = failed.thread;
   expect(reply).toMatchObject({ status: "failed", canRecheck: true });
-  const original = { ...user, parts: [{ type: "markdown" as const, text: "介绍 [private]" }] };
+  const original = { ...user, parts: [{ type: "markdown" as const, text: "介绍   [private]" }] };
   const submitted = observed.prompts[0].content[0];
   const { bot, task, outputDir } = JSON.parse(submitted.text);
   const date = new Date(reply.createdAt).toISOString().slice(0, 10);
@@ -718,6 +723,7 @@ test("recheck recovers a historical file in place once, without running tasks or
     "end-chat",
     "answer",
     "mismatch",
+    "raw-mismatch",
     "no-tools",
     "other-bot",
     "stale",
@@ -801,6 +807,7 @@ test("unverified turns, false success, missing write evidence and unsafe bytes n
     "other-turn",
     "unfinished",
     "mismatch",
+    "raw-mismatch",
     "no-tools",
     "other-bot",
     "other-dir",
@@ -1080,7 +1087,10 @@ test("v2 retries bind the original task, profile and random directory across res
   Object.assign(observed, { fault: "unreadable", filename: "计划.csv", response: "准备好了。" });
   const state = await finish(
     old.alice,
-    await old.alice.sendMessage({ text: "Export", botId: "pm" }, owner),
+    await old.alice.sendMessage(
+      { text: `Export   weekly\n${"weekly   notes ".repeat(200)}`.trim(), botId: "pm" },
+      owner,
+    ),
   );
   const reply = state.thread.at(-1)!;
   expect(reply).toMatchObject({ status: "failed", parts: [], canRecheck: true });
@@ -1108,6 +1118,7 @@ test("v2 retries bind the original task, profile and random directory across res
   submitted.text = source;
   for (const fault of [
     "mismatch",
+    "raw-mismatch",
     "other-user",
     "stale",
     "readonly",

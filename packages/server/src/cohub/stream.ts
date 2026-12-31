@@ -13,6 +13,22 @@ export function textOf(blocks: ContentBlock[]) {
   return blocks.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("");
 }
 
+// userText can be the platform's whitespace-collapsed display copy. Never use it
+// to reconstruct a request when the original blocks are available.
+export function sourceText({ userContent, userText }: SessionTurnRecord) {
+  if (userContent == null) return userText;
+  if (
+    !Array.isArray(userContent) ||
+    !userContent.length ||
+    userContent.some((block) => block.type !== "text" || typeof block.text !== "string")
+  )
+    throw new Error("Unexpected source blocks");
+  const source = textOf(userContent);
+  if (userText != null && userText !== source && userText !== source.replace(/\s+/g, " ").trim())
+    throw new Error("Conflicting source text");
+  return source;
+}
+
 function completed(turn: SessionTurnRecord): Reply | null {
   switch (turn.status) {
     case "running":
@@ -56,13 +72,12 @@ export async function agentResult(
     turn.status !== "completed"
   )
     throw new Error("Unverified agent turn");
-  const source = turn.userText ?? textOf(turn.userContent);
-  if (!source || (turn.userContent?.length && textOf(turn.userContent) !== source))
-    throw new Error("Missing source task");
+  const source = sourceText(turn);
+  if (!source) throw new Error("Missing source task");
   const recheck = "targetFor" in input;
   let delivery;
   if (recheck) {
-    if (turn.executionKind !== "agent" || !turn.userText) throw new Error("Missing source task");
+    if (turn.executionKind !== "agent") throw new Error("Missing source task");
     delivery = input.targetFor(source);
   } else {
     if (!input.outputDir || source !== input.text) throw new Error("Unverified delivery target");
@@ -131,7 +146,8 @@ export async function* streamReply(
     (outputDir &&
       (result.session.userUuid !== user ||
         result.turn.userUuid !== user ||
-        (result.turn.userText != null && result.turn.userText !== input.text) ||
+        ((result.turn.userText != null || result.turn.userContent != null) &&
+          sourceText(result.turn) !== input.text) ||
         !nativeAgent(result.turn)))
   ) {
     throw new Error("Assistant prompt was not accepted in the requested session");

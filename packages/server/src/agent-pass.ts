@@ -40,6 +40,7 @@ function facts(user: string) {
     .filter(Boolean)
     .map((sentence) => ({
       scope: share.test(sentence) ? "shared" : "personal",
+      explicit: remember.test(sentence.replace(share, "")),
       text: sentence.replace(share, "").replace(remember, ""),
     }));
 }
@@ -170,15 +171,12 @@ export async function afterAgentTurn(
       const target = scope === "shared" ? undefined : ctx.botId;
       const start = before.get(target)!;
       const end = foreground.get(target)!;
-      // A rewritten foreground fact cannot safely be matched to a particular sentence.
-      // Only allow independent sentences alongside a verbatim append in this scope.
+      // The foreground may paraphrase an explicit request. Don't save its verbatim
+      // alias as a second note, but keep independent facts from the same turn.
       if (
         !isDeepStrictEqual(start.entries, end.entries.slice(0, start.entries.length)) ||
-        end.entries
-          .slice(start.entries.length)
-          .some(
-            (entry) => !candidates.some((fact) => fact.scope === scope && fact.text === entry.text),
-          )
+        (end.entries.length !== start.entries.length &&
+          candidates.some((fact) => fact.explicit && fact.scope === scope && fact.text === text))
       )
         continue;
       if (
