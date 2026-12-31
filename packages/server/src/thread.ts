@@ -8,6 +8,8 @@ import {
   type MessagePart,
 } from "@cobo/protocol";
 import { and, eq } from "drizzle-orm";
+import { coreMemory, memorySnapshot } from "./agent-memory";
+import { afterAgentTurn } from "./agent-pass";
 import { registerAgentArtifact } from "./artifacts";
 import { readViewer } from "./auth";
 import type { Prompt } from "./cohub";
@@ -235,7 +237,7 @@ export function send(ctx: Workspace, input: string | InteractionAction) {
     const reply = addMessage(ctx, "assistant", []);
     const task =
       ctx.feed.integration === "agent"
-        ? agentTask(ctx, text)
+        ? agentTask(ctx, text, coreMemory(ctx))
         : ctx.feed.integration === "direct"
           ? { text, chatSystem: chatSystem(ctx) }
           : { text: ctx.offline ? text : botPrompt(ctx, `[cobo-user] ${JSON.stringify(text)}`) };
@@ -316,6 +318,7 @@ export function importReply(ctx: Workspace, turnId: string, text: string) {
 }
 
 async function stream(ctx: Workspace, item: ThreadItem, prompt: Prompt) {
+  const before = prompt.outputDir ? memorySnapshot(ctx) : undefined;
   let parse = parser(ctx);
   let previous = "";
   let turnId: string | undefined;
@@ -395,6 +398,18 @@ async function stream(ctx: Workspace, item: ThreadItem, prompt: Prompt) {
           draft = ctx.db.transaction(() => finish(ctx, { ...item, parts }, reply.turnId));
         }
         ctx.feed.publish();
+        try {
+          await afterAgentTurn(
+            ctx,
+            reply.turnId,
+            prompt.task!,
+            draft.map((p) => (p.type === "markdown" ? p.text : p.spec.fallback)).join(""),
+            !!reply.deliveryPath,
+            before,
+          );
+        } catch {
+          if (!ctx.signal.aborted) console.error("cobo.agent_memory_pass_failed");
+        }
         return;
       }
       if (!text.startsWith(previous)) {

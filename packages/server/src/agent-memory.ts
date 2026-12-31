@@ -43,6 +43,21 @@ function pathFor(scope?: string) {
 
 const decode = (value: unknown) => parseState(JSON.stringify(value));
 
+type Scope = string | undefined;
+const forgotten = new WeakMap<Feed, Map<Scope, string[]>>();
+
+export function memorySnapshot({ feed, botId }: Workspace) {
+  return new Map(
+    [undefined, botId].map((scope) => [
+      scope,
+      {
+        entries: feed.memoryEntries.filter((entry) => entry.botId === scope),
+        forgotten: forgotten.get(feed)?.get(scope) ?? [],
+      },
+    ]),
+  );
+}
+
 function visible(
   state: MemoryState,
   scope: string | undefined,
@@ -60,6 +75,11 @@ async function load(ctx: Workspace, initialize: boolean): Promise<MemoryEntry[]>
   const ids = scopes(ctx);
   const clean = outputFilter(ctx.db, ctx.userId);
   const entries: MemoryEntry[] = [];
+  const tombstones = new Map<Scope, string[]>();
+  function project(state: MemoryState, scope: Scope) {
+    tombstones.set(scope, state.forgotten);
+    return visible(state, scope, clean);
+  }
   for (let i = 0; i < ids.length; i += 4) {
     const groups = await Promise.all(
       ids.slice(i, i + 4).map(async (scope) => {
@@ -71,15 +91,16 @@ async function load(ctx: Workspace, initialize: boolean): Promise<MemoryEntry[]>
           );
           if (result.status === "conflict") fail("conflict");
           if (result.status === "unchanged" && result.value !== null)
-            return visible(parseState(result.value), scope, clean);
+            return project(parseState(result.value), scope);
         }
         const file = await files.read(path, ctx.signal);
         if (!file) fail("unavailable");
-        return visible(parseState(file.content), scope, clean);
+        return project(parseState(file.content), scope);
       }),
     );
     entries.push(...groups.flat());
   }
+  forgotten.set(ctx.feed, tombstones);
   return entries;
 }
 
@@ -114,6 +135,7 @@ export function changeAgentMemory(
   scope: string | undefined,
   op: MemoryOp,
   explicit: boolean,
+  guard?: (entries: MemoryEntry[], forgotten: string[]) => boolean,
 ): Promise<void> {
   return ordered(ctx.feed, async () => {
     if (!scopes(ctx).includes(scope) || (scope !== undefined && scope !== ctx.botId))
@@ -127,6 +149,7 @@ export function changeAgentMemory(
     const { files } = ctx.space;
     const result = await updateSpaceJson(files, path, decode, (current) => {
       if (!current) fail("unavailable");
+      if (guard && !guard(visible(current, scope, clean), current.forgotten)) return null;
       if (op.action === "edit" || op.action === "forget") {
         const target = visible(current, scope, clean).find((entry) => entry.id === op.id);
         if (!target) fail("not_found");
@@ -146,6 +169,7 @@ export function changeAgentMemory(
     const file = await files.read(path, ctx.signal);
     if (!file) fail("unavailable");
     const saved = parseState(file.content);
+    forgotten.get(ctx.feed)?.set(scope, saved.forgotten);
     ctx.feed.setMemoryScope(scope, visible(saved, scope, clean));
     if (!isDeepStrictEqual(saved, result.value)) fail("conflict");
   });

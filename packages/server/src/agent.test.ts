@@ -49,11 +49,14 @@ function fixture() {
     mounts: [] as unknown[],
     commands: [] as string[],
     prompts: [] as Prompt[],
+    passes: [] as Prompt[],
+    memorySessions: new Set<string>(),
     reads: [] as string[],
     unexpected: [] as string[],
   };
   const mounted = new Set<string>();
   const files = new Map<string, string>();
+  const notes = new Map<string, { content: string; mtimeMs: number; size: number }>();
   const upstream = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -66,20 +69,41 @@ function fixture() {
         observed.unexpected.push(path);
         return new Response(null, { status: 401 });
       }
-      if (req.method !== "GET") observed.writes.push(path);
       const { fault } = observed;
       const spaceId = fault === "host" ? "deployment" : `personal-${userUuid}`;
       const space = { id: spaceId, userUuid: fault === "foreign" ? "elsewhere" : userUuid };
       const root = `/api/spaces/${spaceId}`;
       const body = req.method === "POST" ? await req.json() : null;
+      if (path === `${root}/fs/files` && req.method === "POST") {
+        const files = [],
+          errors = [];
+        for (const name of body.paths) {
+          if (!/^(?:bots\/[a-z0-9-]+\/)?memory\/cobo\.json$/.test(name))
+            observed.unexpected.push(name);
+          const note = notes.get(`${spaceId}/${name}`);
+          if (note) files.push({ path: name, encoding: "utf-8", ...note });
+          else
+            errors.push({
+              path: name,
+              status: 404,
+              code: "path_not_found",
+              message: "Missing memory",
+            });
+        }
+        return json({ files, errors });
+      }
+      if (req.method !== "GET") observed.writes.push(path);
       if (path === "/api/spaces") {
         observed.creates.push(body);
         return json({ space });
       }
       if (path === root) return json(space);
       if (path === `${root}/sessions`) {
-        if (req.method === "POST")
-          return json({ session: { id: `${spaceId}-${++observed.sessions}`, spaceId, userUuid } });
+        if (req.method === "POST") {
+          const id = `${spaceId}-${++observed.sessions}`;
+          if (body.title === "Cobo Memory") observed.memorySessions.add(id);
+          return json({ session: { id, spaceId, userUuid } });
+        }
         return json({
           sessions: [{ spaceId, activeTurn: fault === "busy" ? { id: "active" } : null }],
         });
@@ -136,6 +160,27 @@ function fixture() {
             result: { exitCode: fault === "probe" ? 1 : 0 },
           },
         });
+      if (path === `${root}/fs/file`) {
+        const write = req.method === "PUT" ? await req.json() : null;
+        const name = write?.path ?? params.get("path");
+        if (!/^(?:bots\/[a-z0-9-]+\/)?memory\/cobo\.json$/.test(name))
+          observed.unexpected.push(name);
+        const key = `${spaceId}/${name}`;
+        const old = notes.get(key);
+        if (write) {
+          if (old?.mtimeMs !== write.expected?.mtimeMs || old?.size !== write.expected?.size)
+            return json({ code: "version_conflict" }, { status: 409 });
+          notes.set(key, {
+            content: write.content,
+            size: Buffer.byteLength(write.content),
+            mtimeMs: (old?.mtimeMs ?? 0) + 1,
+          });
+        }
+        const note = notes.get(key);
+        return note
+          ? json({ path: name, encoding: "utf-8", ...note })
+          : json({ code: "path_not_found" }, { status: 404 });
+      }
       if (path === `${root}/fs/stat` || path === `${root}/fs/download`) {
         const target = params.get("path")!;
         const content = files.get(target) ?? (fault === "preexisting" ? "old" : undefined);
@@ -153,12 +198,33 @@ function fixture() {
         return new Response(content);
       }
       const isPrompt = path === `${root}/prompt`;
-      if (isPrompt) observed.prompts.push(body);
       const sessionId = isPrompt ? body.sessionId : path.split("/")[3];
       const session = { id: sessionId, spaceId: fault === "session" ? "other" : spaceId, userUuid };
       const base = `/api/sessions/${sessionId}`;
       if (sessionId?.startsWith(`${spaceId}-`)) {
         if (path === base) return json({ session, space });
+        if (observed.memorySessions.has(sessionId)) {
+          if (path === `${base}/turns/index`) return json({ session, turns: [] });
+          if (isPrompt) observed.passes.push(body);
+          const prompt = observed.passes.findLast((p) => p.sessionId === sessionId)!;
+          const id = `pass-${observed.passes.indexOf(prompt) + 1}`;
+          if (isPrompt || path === `${base}/turns/${id}`)
+            return json({
+              mode: "immediate",
+              session,
+              turn: {
+                id,
+                sessionId,
+                userUuid,
+                status: "completed",
+                executionKind: "agent",
+                userText: prompt.content[0].text,
+                assistantText: '{"ops":[]}',
+                intermediateSummary: { toolCallCount: 0 },
+              },
+            });
+        }
+        if (isPrompt) observed.prompts.push(body);
         const submitted = observed.prompts.at(-1)!;
         const id = `private-turn-${observed.prompts.length}`;
         const userText = submitted.content[0].text;
@@ -380,11 +446,16 @@ test("agent requires Logto and separate platform and deployment identities; no c
     "internal/agent/artifact",
     "internal/agent/bot-tell",
     "webhooks/triggers/x",
-    "memory",
-    "bots/pm/memory",
     "loops",
   ])
     expect((await app.request(`/api/${path}`, { method: "POST" })).status).toBe(404);
+  for (const path of ["memory", "bots/pm/memory"]) {
+    expect((await app.request(`/api/${path}`, { method: "POST" })).status).toBe(403);
+    expect(
+      (await app.request(`/api/${path}`, { method: "POST", headers: { origin: env.COBO_ORIGIN } }))
+        .status,
+    ).toBe(401);
+  }
 });
 
 test("upgrade and rollback retain bindings and history; consent also gates old decisions", async () => {
@@ -426,7 +497,9 @@ test("upgrade and rollback retain bindings and history; consent also gates old d
   expect(restored.chatOnly).toBeTrue();
   expect(restored.thread).toEqual(result.thread);
   expect(observed.creates).toHaveLength(2);
-  expect(observed.sessions).toBe(4);
+  expect(observed.sessions).toBe(8);
+  expect(observed.memorySessions.size).toBe(4);
+  expect(restored.memory).toEqual([]);
 });
 
 test("installation is opt-in, non-destructive, idle-only, verified and retryable", async () => {
@@ -459,6 +532,8 @@ test("installation is opt-in, non-destructive, idle-only, verified and retryable
   expect(observed.commands[0]).toContain("/mods/cobo/.cohub/APPEND_SYSTEM.md");
   expect(observed.commands[0]).toContain("/mods/cobo/.agents/skills/cobo-delivery/SKILL.md");
   expect(observed.commands[0]).toContain("test -r /mods/cobo/tools/cobo.ts");
+  expect(observed.commands[0]).toContain("grep -Fq cobo-memory-v1 /mods/cobo/tools/cobo.ts");
+  expect(observed.commands[0]).toContain("test -r /mods/cobo/tools/memory-state.ts");
   expect(observed.commands[0]).toContain(
     "grep -Fq cobo-memory-v1 /mods/cobo/.agents/skills/cobo-memory/SKILL.md",
   );
@@ -535,8 +610,21 @@ test("one read-only mount serves PM, CoS and later teammates; only verified byte
       .select()
       .from(bots)
       .all()
-      .every((row) => !row.memorySessionId),
+      .every(
+        (row) =>
+          row.memorySessionId &&
+          observed.memorySessions.has(row.memorySessionId) &&
+          row.mainSessionId &&
+          !observed.memorySessions.has(row.mainSessionId),
+      ),
   ).toBeTrue();
+  expect(observed.memorySessions.size).toBe(5);
+  expect(observed.passes).toHaveLength(3);
+  expect(new Set(observed.passes.map((p) => p.sessionId)).size).toBe(3);
+  for (const pass of observed.passes) {
+    expect(pass).toMatchObject({ mode: "agent", accessMode: "read_only", harness: "cohub" });
+    expect(pass.content[0].text).toStartWith("Memory pass:");
+  }
 });
 
 test("a public brand survives the task, agent reply and verified Markdown", async () => {
@@ -988,6 +1076,7 @@ test("v2 retries bind the original task, profile and random directory across res
   const { start, observed } = fixture();
   const old = start();
   const owner = (await old.alice.workbench()).viewer.id;
+  await old.alice.addMemory({ text: "Use headings" }, "pm");
   Object.assign(observed, { fault: "unreadable", filename: "计划.csv", response: "准备好了。" });
   const state = await finish(
     old.alice,
@@ -1003,9 +1092,11 @@ test("v2 retries bind the original task, profile and random directory across res
   const submitted = observed.prompts[0].content[0];
   const source = submitted.text;
   const task = JSON.parse(source);
+  expect(task.memory).toEqual({ shared: [], personal: ["Use headings"] });
   observed.fault = "";
   const retry = () => alice.recheckFile(reply.id);
   for (const patch of [
+    { memory: { shared: [], personal: ["Other note"] } },
     { task: "Other" },
     { bot: { ...task.bot, role: "Other" } },
     { outputDir: `bots/pm/deliverables/${crypto.randomUUID()}` },

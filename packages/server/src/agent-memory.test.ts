@@ -1,10 +1,10 @@
+import { Database } from "bun:sqlite";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ThreadItem } from "@cobo/protocol";
-import { eq } from "drizzle-orm";
 import {
   changeMemory,
   emptyMemory,
@@ -15,6 +15,7 @@ import { changeAgentMemory, coreMemory, refreshAgentMemory } from "./agent-memor
 import { findUser, registerUser } from "./auth/users";
 import type { SpaceText } from "./cohub";
 import { assistants, bots, messages } from "./db";
+import { migrateLegacy } from "./db/migration-fixture";
 import { createApiRuntime } from "./index";
 import { forBot } from "./team";
 
@@ -101,9 +102,30 @@ function fixture() {
     transport.mockRestore();
     rmSync(dir, { recursive: true, force: true });
   });
+  const path = join(dir, "db.sqlite");
+  const old = new Database(path);
+  try {
+    migrateLegacy(old, dir, "agent-v1");
+    old.run(
+      "INSERT INTO users(id, logto_sub, cohub_user_id, display_name) VALUES ('owner','alice','alice','Alice')",
+    );
+    old.run("INSERT INTO user_preferences(user_id, locale) VALUES ('owner','en')");
+    old.run("INSERT INTO logto_sessions VALUES ('old','opaque',2,4102444800000)");
+    old.run(
+      "INSERT INTO assistants(user_id, cohub_space_id, main_session_id, setup_version, space_state) VALUES ('owner',?,'original-cos',-1,'ready')",
+      [space.id],
+    );
+    old.run("UPDATE bots SET main_session_id = 'original-pm' WHERE slug = 'pm'");
+    old.run(
+      "INSERT INTO messages(id, user_id, bot_id, cohub_session_id, item_json, created_at) VALUES (?, 'owner', 'pm', 'original-pm', ?, ?)",
+      [item.id, JSON.stringify(item), item.createdAt],
+    );
+  } finally {
+    old.close();
+  }
   function start(integration = "agent") {
     const { app, service, close } = createApiRuntime({
-      COBO_DB_PATH: join(dir, "db.sqlite"),
+      COBO_DB_PATH: path,
       COBO_INTEGRATION: integration,
       COBO_ORIGIN: origin,
       COHUB_BASE_URL: "https://offline.invalid",
@@ -124,28 +146,7 @@ function fixture() {
     };
     registerUser(db, profile);
     const principal = { ...findUser(db, profile)!, accessToken: "test-alice" };
-    const { userId } = principal;
-    if (!db.select().from(assistants).get()) {
-      db.insert(assistants)
-        .values({
-          userId,
-          cohubSpaceId: space.id,
-          spaceState: "ready",
-          setupVersion: -1,
-          mainSessionId: "original-cos",
-        })
-        .run();
-      db.update(bots).set({ mainSessionId: "original-pm" }).where(eq(bots.slug, "pm")).run();
-      db.insert(messages)
-        .values({
-          userId,
-          id: item.id,
-          botId: "pm",
-          cohubSessionId: "original-pm",
-          itemJson: item,
-        })
-        .run();
-    }
+    expect(principal.userId).toBe("owner");
     spyOn(auth, "readPrincipal").mockResolvedValue(principal);
     spyOn(auth, "hasSession").mockReturnValue(true);
     const api = createCoboClient({
@@ -176,6 +177,15 @@ test("agent upgrades both existing chats once, resumes partial setup and support
   faults.failSecond = false;
   const [snapshot] = await Promise.all([api.workbench(), api.workbench()]);
   expect(snapshot.thread).toEqual([item]);
+  expect(snapshot.viewer).toMatchObject({ id: "owner", preferences: { locale: "en" } });
+  expect(db.select().from(messages).get()?.agentPromptHash).toBeNull();
+  expect(db.$client.query("SELECT * FROM logto_sessions").get()).toEqual({
+    session_id: "old",
+    data: "opaque",
+    version: 2,
+    expires_at: 4102444800000,
+  });
+  expect(db.$client.query("PRAGMA foreign_key_check").all()).toEqual([]);
   expect(snapshot.memory).toMatchObject([{ text: "Use lists", botId: "pm" }]);
   expect(JSON.stringify(snapshot)).not.toMatch(/original-space|original-pm|new-session-/);
   expect(db.select().from(assistants).get()).toMatchObject({

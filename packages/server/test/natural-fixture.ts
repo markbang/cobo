@@ -7,6 +7,7 @@ import type { SessionFileRecord } from "@neta-art/cohub";
 import { createApiRuntime } from "../src";
 import { findUser, registerUser } from "../src/auth/users";
 import { serverOptions } from "../src/server";
+import { agentMemoryFixture } from "./agent-memory-fixture";
 
 const workspace = process.argv[2];
 const script: {
@@ -24,6 +25,7 @@ const root = `/api/spaces/${spaceId}`;
 const json = Response.json;
 const sessions = new Set<string>();
 const files: SessionFileRecord[] = [];
+const memory = agentMemoryFixture({ workspace, space, sessions, files, script });
 let turn: {
   sessionId: string;
   id: string;
@@ -36,7 +38,9 @@ let turn: {
   intermediateSummary?: { toolCallCount: number };
 };
 let advance: (step: string) => void;
-createInterface({ input: process.stdin }).on("line", (step) => advance(step));
+createInterface({ input: process.stdin }).on("line", (step) =>
+  step === "pass" ? memory.release() : advance(step),
+);
 
 const upstream = Bun.serve({
   hostname: "127.0.0.1",
@@ -49,6 +53,8 @@ const upstream = Bun.serve({
     const { pathname: path, searchParams } = new URL(req.url);
     if (path === "/ws" && server.upgrade(req)) return;
     assert.equal(req.headers.get("authorization"), "Bearer fixture-alice");
+    const handled = await memory.handle(req);
+    if (handled) return handled;
     if (path === "/api/spaces") return json({ space });
     if (path === root) return json(space);
     if (path === `${root}/sessions`) {
@@ -173,7 +179,8 @@ const upstream = Bun.serve({
         }
         turn.status = "completed";
         turn.assistantText = answer;
-        turn.intermediateSummary = { toolCallCount: file || beforeTool || lookup ? 1 : 0 };
+        memory.main(turn);
+        turn.intermediateSummary ??= { toolCallCount: file || beforeTool || lookup ? 1 : 0 };
         emit("session.turn.finalized", { turn });
       }
       if (!beforeTool) return finish();
@@ -213,7 +220,7 @@ const api = Bun.serve({
 });
 const env = {
   NODE_ENV: "test",
-  COBO_DB_PATH: ":memory:",
+  COBO_DB_PATH: process.argv[4] ?? ":memory:",
   COBO_INTEGRATION: "agent",
   COBO_ORIGIN: api.url.origin,
   COHUB_SPACE_ID: "host",
@@ -235,6 +242,7 @@ const profile = {
   email: null,
 };
 registerUser(db, profile);
+memory.seed(db, findUser(db, profile)!.userId);
 auth.readPrincipal = async () => ({ ...findUser(db, profile)!, accessToken: "fixture-alice" });
 auth.hasSession = () => true;
 api.reload({ fetch: (await serverOptions(env, () => app)).fetch });

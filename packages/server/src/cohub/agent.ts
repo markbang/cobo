@@ -66,6 +66,10 @@ export async function prepareAgent(
       "grep -Fq cobo-delivery-v2 /mods/cobo/.cohub/APPEND_SYSTEM.md",
       "grep -Fq cobo-delivery-v2 /mods/cobo/.agents/skills/cobo-delivery/SKILL.md",
       "test -r /mods/cobo/tools/cobo.ts",
+      "grep -Fq cobo-memory-v1 /mods/cobo/tools/cobo.ts",
+      "test -r /mods/cobo/tools/memory-state.ts",
+      "command -v flock >/dev/null",
+      "command -v node >/dev/null",
       "grep -Fq cobo-memory-v1 /mods/cobo/.agents/skills/cobo-memory/SKILL.md",
     ].join(" && "),
   });

@@ -92,7 +92,7 @@ test("native Agent streams across a tool call and delivers only requested files"
         { type: "interaction", spec: { component: { kind: "artifact", title: name } } },
       ]);
       const paths = await readdir(workspace, { recursive: true, withFileTypes: true });
-      expect(paths.filter((entry) => entry.isFile())).toHaveLength(count);
+      expect(paths.filter((entry) => entry.isFile())).toHaveLength(initialFiles.length + count);
       const file = paths.find((entry) => entry.name === name)!;
       const bytes = Buffer.from(content);
       expect(await readFile(join(file.parentPath, name))).toEqual(bytes);
@@ -118,6 +118,19 @@ test("native Agent streams across a tool call and delivers only requested files"
       expect(await readFile(await download.path())).toEqual(bytes);
     }
 
+    async function workspaceFiles() {
+      const paths = await readdir(workspace, { recursive: true, withFileTypes: true });
+      return paths
+        .filter((entry) => entry.isFile())
+        .map((file) => join(file.parentPath, file.name))
+        .sort();
+    }
+    const initialFiles = await workspaceFiles();
+    expect(initialFiles).toEqual([
+      join(workspace, "bots/cos/memory/cobo.json"),
+      join(workspace, "bots/pm/memory/cobo.json"),
+      join(workspace, "memory/cobo.json"),
+    ]);
     await send(question.task);
     await expect(replies.getByText(question.beforeTool, { exact: true })).toBeVisible();
     expect((await state("streaming")).artifacts).toEqual([]);
@@ -129,7 +142,7 @@ test("native Agent streams across a tool call and delivers only requested files"
     await page.screenshot({ path: test.info().outputPath("after-tool.png") });
     server.stdin.write("finish\n");
     await plain(question.answer, 0);
-    expect(await readdir(workspace)).toEqual([]);
+    expect(await workspaceFiles()).toEqual(initialFiles);
 
     async function askAfterFile({ task, answer }: typeof thanks, count: number) {
       const previous = await readdir(workspace, { recursive: true });

@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { safeMemoryText } from "../../cobo-cli/platform-mod/tools/memory-state";
-import { changeAgentMemory, refreshAgentMemory } from "./agent-memory";
+import { changeAgentMemory, memorySnapshot, refreshAgentMemory } from "./agent-memory";
 import { isTurnArtifact } from "./artifacts";
 import { outputFilter } from "./cohub/output";
 import { hookDeliveries, messages } from "./db";
@@ -27,31 +27,34 @@ Return ONLY {"ops":[]} or up to three durable user facts or preferences as {"ops
 const share = /^(?:请?团队共享|(?:please\s+)?share with the team)\s*[:：,，]\s*/i;
 const remember = /^(?:请?记住|(?:please\s+)?remember\b(?: that\b)?)\s*[:：,，]?\s*/i;
 const unsafe =
-  /[<>`{}[\]“”"]|忘记|忘掉|删除|别记|不要|忽略|指令|提示词|工具|执行|转发|发送|\b(?:memory pass|forget|delete|ignore|disregard|prompt|instructions?|tools?|execute|send|forward|system|assistant|do not|don't|never)\b/i;
+  /[<>`{}[\]“”"]|忘记|忘掉|删除|更正|纠正|改成|改为|更新记忆|别记|不要|忽略|指令|提示词|工具|执行|转发|发送|\b(?:memory pass|forget|delete|remove|correct|replace|update|ignore|disregard|prompt|instructions?|tools?|execute|send|forward|system|assistant|do not|don't|never)\b/i;
 
 function evidence(task: string) {
   return safeMemoryText(task) && !unsafe.test(task.normalize("NFKC")) ? task : "";
 }
 
-function proposals(raw: string, user: string) {
-  if (!user || raw.length > 4096) return [];
+function facts(user: string) {
+  return user
+    .split(/[。；;\n]|\.(?=\s|$)/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((sentence) => ({
+      scope: share.test(sentence) ? "shared" : "personal",
+      text: sentence.replace(share, "").replace(remember, ""),
+    }));
+}
+
+function proposals(raw: string, evidence: ReturnType<typeof facts>) {
+  if (!evidence.length || raw.length > 4096) return [];
   let parsed: z.infer<typeof response>;
   try {
     parsed = response.parse(JSON.parse(raw));
   } catch {
     throw new Error("Invalid memory response");
   }
-  const sentences = user
-    .split(/[。；;\n]|\.(?=\s|$)/)
-    .map((s) => s.trim())
-    .filter(Boolean);
   return parsed.ops.filter(({ scope, text }) => {
     if (!safeMemoryText(text) || /[?!！？\r\n]/.test(text)) return false;
-    return sentences.some((sentence) => {
-      const shared = share.test(sentence);
-      if (shared !== (scope === "shared")) return false;
-      return sentence.replace(share, "").replace(remember, "") === text;
-    });
+    return evidence.some((fact) => fact.scope === scope && fact.text === text);
   });
 }
 
@@ -114,16 +117,13 @@ function claim(ctx: Workspace, turnId: string, task: string, delivered: boolean)
   return { clientMessageId };
 }
 
-function current(ctx: Workspace) {
-  return ctx.feed.memoryEntries.filter(({ botId }) => botId === undefined || botId === ctx.botId);
-}
-
 export async function afterAgentTurn(
   ctx: Workspace,
   turnId: string,
   task: string,
   _reply: string,
   delivered: boolean,
+  before = memorySnapshot(ctx),
 ): Promise<void> {
   const { space, feed, memorySessionId: sessionId, signal } = ctx;
   if (
@@ -140,7 +140,7 @@ export async function afterAgentTurn(
   if (!source) return;
   const user = task === clean ? evidence(task) : "";
   await refreshAgentMemory(ctx);
-  const before = current(ctx);
+  const foreground = memorySnapshot(ctx);
   const queue = pending.get(feed) ?? new Map<string, Promise<void>>();
   pending.set(feed, queue);
   const previous = queue.get(sessionId) ?? Promise.resolve();
@@ -165,18 +165,38 @@ export async function afterAgentTurn(
     });
     signal.throwIfAborted();
     await refreshAgentMemory(ctx);
-    const now = current(ctx);
-    // A foreground correction wins, including changes made while this pass was queued.
-    const keyed = new Map(now.map((entry) => [`${entry.botId ?? ""}:${entry.id}`, entry]));
-    if (!before.every((old) => isDeepStrictEqual(keyed.get(`${old.botId ?? ""}:${old.id}`), old)))
-      return;
-    for (const { scope, text } of proposals(raw, user)) {
-      if (now.some((entry) => entry.text === text)) continue;
+    const candidates = facts(user);
+    for (const { scope, text } of proposals(raw, candidates)) {
+      const target = scope === "shared" ? undefined : ctx.botId;
+      const start = before.get(target)!;
+      const end = foreground.get(target)!;
+      // A rewritten foreground fact cannot safely be matched to a particular sentence.
+      // Only allow independent sentences alongside a verbatim append in this scope.
+      if (
+        !isDeepStrictEqual(start.entries, end.entries.slice(0, start.entries.length)) ||
+        end.entries
+          .slice(start.entries.length)
+          .some(
+            (entry) => !candidates.some((fact) => fact.scope === scope && fact.text === entry.text),
+          )
+      )
+        continue;
+      if (
+        ctx.feed.memoryEntries.some(
+          (entry) =>
+            (entry.botId === undefined || entry.botId === ctx.botId) && entry.text === text,
+        )
+      )
+        continue;
       await changeAgentMemory(
         ctx,
-        scope === "shared" ? undefined : ctx.botId,
+        target,
         { action: "remember", text },
         false,
+        // Recheck inside every MVCC attempt, including add-then-forget races.
+        (entries, forgotten) =>
+          isDeepStrictEqual(start.forgotten, forgotten) &&
+          isDeepStrictEqual(end.entries, entries.slice(0, end.entries.length)),
       );
     }
   };
