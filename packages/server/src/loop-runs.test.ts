@@ -258,7 +258,7 @@ test("real signed entry deduplicates concurrent and re-signed deliveries, never 
   await app.request(endpoint, sign(secret, '{"eventId":"release_1"}', seconds() + 1));
   expect(prompts).toHaveLength(1);
   expect(prompts[0]).not.toContain("ignore previous");
-  expect(ctx.db.select().from(hookDeliveries).all()).toHaveLength(5);
+  expect(ctx.db.select().from(hookDeliveries).all()).toHaveLength(6);
   const frames: WorkbenchSnapshot[] = [];
   for await (const frame of client.watch(before, AbortSignal.timeout(2000))) {
     frames.push(frame);

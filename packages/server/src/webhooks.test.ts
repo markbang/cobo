@@ -1,10 +1,10 @@
-import { expect, test } from "bun:test";
+import { expect, setSystemTime, test } from "bun:test";
 import { createHmac, randomBytes } from "node:crypto";
 import { assistants, hookDeliveries, loops, notifications, userPreferences, users } from "./db";
 import { createApiRuntime } from "./index";
 import { SETUP_VERSION } from "./provision";
 
-test("production relay uses only the hook secret, then requires a bound execution grant and canonical final turn", async () => {
+test.each([-120, 0, 120])("production relay retries at %is skew and settles once", async (skew) => {
   const signingKey = randomBytes(32).toString("hex");
   const spaceId = "space-one";
   const sessionId = "main-chat";
@@ -92,6 +92,7 @@ test("production relay uses only the hook secret, then requires a bound executio
     .join(".");
   const token = `${claims}.${createHmac("sha256", signingKey).update(claims).digest("base64url")}`;
   try {
+    setSystemTime(now * 1000);
     const { db } = service;
     db.insert(users).values(owner).run();
     db.insert(userPreferences).values({ userId: owner.id }).run();
@@ -116,17 +117,19 @@ test("production relay uses only the hook secret, then requires a bound executio
       .run();
     const { external, relay } = service.webhookKeys(owner.id, spaceId, id);
     const body = JSON.stringify({ eventId, extra: "untrusted input" });
-    const signature = createHmac("sha256", external).update(`${now}.${body}`).digest("hex");
-    const post = () =>
-      app.request(`/api/webhooks/triggers/${id}`, {
+    const signedAt = now + skew;
+    const post = (timestamp = signedAt) => {
+      const signature = createHmac("sha256", external).update(`${timestamp}.${body}`).digest("hex");
+      return app.request(`/api/webhooks/triggers/${id}`, {
         method: "POST",
         headers: {
           "content-type": "application/json",
-          "x-cobo-timestamp": `${now}`,
+          "x-cobo-timestamp": `${timestamp}`,
           "x-cobo-signature": `sha256=${signature}`,
         },
         body,
       });
+    };
     const hook = (route: string, payload: object) =>
       app.request(`/api/internal/agent/${route}`, {
         method: "POST",
@@ -159,6 +162,22 @@ test("production relay uses only the hook secret, then requires a bound executio
       expect(req.url.includes(relay) || req.url.includes(external)).toBeFalse();
       expect(await req.json()).toEqual({ eventId });
     }
+    setSystemTime(now * 1000 + 29_999);
+    expect((await post(signedAt + 30)).status).toBe(202);
+    expect(relays.length).toBe(2);
+    setSystemTime(now * 1000 + 30_000);
+    expect((await post()).status).toBe(202);
+    expect((await post(signedAt - 1)).status).toBe(202);
+    expect(relays.length).toBe(2);
+    expect((await post(signedAt + 30)).status).toBe(202);
+    expect(relays.length).toBe(3);
+    setSystemTime(now * 1000 + 59_999);
+    expect((await post(signedAt + 60)).status).toBe(202);
+    expect(relays.length).toBe(3);
+    setSystemTime(now * 1000 + 60_000);
+    expect((await post(signedAt + 30)).status).toBe(202);
+    expect((await post(signedAt + 29)).status).toBe(202);
+    expect(relays.length).toBe(3);
     expect(commands).toBeEmpty();
     const data = { eventType: "webhook", webhookName: name, hookPath, body: { eventId } };
     expect((await hook("webhook", { ...data, webhookName: "other" })).status).toBe(403);
@@ -188,8 +207,11 @@ test("production relay uses only the hook secret, then requires a bound executio
     expect(commands).toHaveLength(1);
     expect(authorized).toBeTrue();
     expect((await post()).status).toBe(202);
-    expect(relays).toHaveLength(2);
+    expect((await post(signedAt + 60)).status).toBe(202);
+    expect(relays.length).toBe(3);
+    expect(commands).toHaveLength(1);
   } finally {
+    setSystemTime();
     await close();
     await upstream.stop(true);
   }

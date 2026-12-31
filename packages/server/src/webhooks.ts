@@ -1,7 +1,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { ProductId } from "@cobo/protocol";
 import { createCohubClient } from "@neta-art/cohub";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { assistants, hookDeliveries, loops, users } from "./db";
 import { delivered, deliveryId } from "./delivery";
@@ -124,6 +124,8 @@ export async function acceptWebhook(service: Service, request: Request, id: stri
   const name = `trigger-${id}`;
   const key = deliveryId("webhook", [id, eventId]);
   const deliveryKey = `relay:${key}`;
+  const signatureKey = `relay-signed:${key}`;
+  const signedAt = timestamp * 1000;
   async function forward(feed?: Feed, offline?: Workspace) {
     checkTime(timestamp);
     const current = lookup();
@@ -144,12 +146,14 @@ export async function acceptWebhook(service: Service, request: Request, id: stri
       return;
     }
     // Acceptance is not submission. A lost hook may be redelivered with the same business ID.
+    const receivedAt = Date.now();
     const receipt = delivered(db, userId, spaceId, [deliveryKey]);
-    if (
-      receipt &&
-      (Date.now() - receipt.receivedAt < retryAfter || timestamp * 1000 <= receipt.receivedAt)
-    )
-      return;
+    if (receipt) {
+      if (receivedAt - receipt.receivedAt < retryAfter) return;
+      // Older receipts stored the later of the two clocks, a safe upper bound on signed time.
+      const previous = delivered(db, userId, spaceId, [signatureKey]);
+      if (signedAt <= (previous?.receivedAt ?? receipt.receivedAt)) return;
+    }
     const hookPath = `.cohub/hooks/${name}.yml`;
     try {
       if (offline) {
@@ -169,12 +173,14 @@ export async function acceptWebhook(service: Service, request: Request, id: stri
       fail("unavailable");
     }
     db.transaction(() => {
-      const receivedAt = Math.max(Date.now(), timestamp * 1000);
       db.insert(hookDeliveries)
-        .values({ userId, cohubSpaceId: spaceId, deliveryKey, receivedAt })
+        .values([
+          { userId, cohubSpaceId: spaceId, deliveryKey, receivedAt },
+          { userId, cohubSpaceId: spaceId, deliveryKey: signatureKey, receivedAt: signedAt },
+        ])
         .onConflictDoUpdate({
           target: [hookDeliveries.userId, hookDeliveries.cohubSpaceId, hookDeliveries.deliveryKey],
-          set: { receivedAt },
+          set: { receivedAt: sql`excluded.received_at` },
         })
         .run();
       recordRun(db, id, "received");
