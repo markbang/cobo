@@ -39,7 +39,7 @@ async function post(route: Route, payload: object, ...identity: unknown[]) {
   const response = await fetch(`${origin}/api/internal/agent/${route}`, {
     method: "POST",
     redirect: "error",
-    signal: AbortSignal.timeout(10_000),
+    signal: AbortSignal.timeout(route === "artifact" ? 90_000 : 10_000),
     headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
     body: JSON.stringify({ deliveryKey, payload }),
   }).catch(() => {
