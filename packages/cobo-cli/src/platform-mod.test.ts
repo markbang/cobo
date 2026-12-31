@@ -21,6 +21,7 @@ test("the platform Mod distributes only regular UTF-8 instruction and skill file
   }
   for (const path of [system, "AGENTS.md", skillPath("cobo-delivery")]) {
     expect(read(path)).toContain("cobo-delivery-v1");
+    expect(read(path)).toContain("cobo-delivery-v2");
   }
 });
 
@@ -34,14 +35,43 @@ test("every routed native skill has matching YAML discovery metadata and instruc
   }
 });
 
-test("the decision skill example renders an actionable card with a Markdown fallback", () => {
-  const parser = new InteractionParser("zh-CN");
-  const example = read(skillPath("cobo-decision")).split("\n[answer]\n")[1].split("\n\n")[0];
-  expect([...parser.push(example), ...parser.finish()]).toMatchObject([
-    { type: "markdown" },
-    {
-      type: "interaction",
-      spec: { fallback: expect.stringMatching(/\S/), component: { kind: "decision" } },
-    },
-  ]);
+test("chat and card replies need no marker; only legacy chat uses the escape prefix", () => {
+  expect(read("AGENTS.md")).toContain("no prefix or attachment");
+  const chatSkills = skills.filter((name) => name !== "cobo-delivery");
+  for (const path of [system, "AGENTS.md", ...chatSkills.map(skillPath)]) {
+    expect(read(path)).not.toMatch(/\[(answer|file)\]/);
+  }
+  const [current, legacy] = read(skillPath("cobo-delivery")).split("cobo-delivery-v1");
+  expect(current).not.toMatch(/\[answer\]|deliveryPath/);
+  expect(legacy).toContain("`deliveryPath` without `outputDir`");
+  expect(legacy).toContain("`[answer]` alone on the first line");
+  expect(legacy).not.toContain("[file]");
+});
+
+test("standalone delivery uses this turn's directory, native write and read, then the file marker", () => {
+  const delivery = read(skillPath("cobo-delivery")).split("cobo-delivery-v1")[0];
+  expect(delivery).toMatch(/`outputDir`.*`write`.*`read`.*`\[file\]` alone on one line/s);
+  const formats = delivery.match(/`\.[a-z]+`/g)?.sort();
+  expect(formats).toEqual(["`.csv`", "`.html`", "`.json`", "`.md`", "`.txt`"]);
+});
+
+test("decision and options examples render actionable cards with complete fallbacks", () => {
+  const examples = read(skillPath("cobo-decision"))
+    .split("\n\n")
+    .filter((paragraph) => paragraph.includes("<interaction-json>"));
+  expect(examples).toHaveLength(2);
+  for (const [index, kind] of ["decision", "options"].entries()) {
+    const parser = new InteractionParser(index === 0 ? "zh-CN" : "en");
+    const parts = [...parser.push(examples[index]), ...parser.finish()];
+    expect(parts).toMatchObject([
+      { type: "markdown", text: expect.stringMatching(/\S/) },
+      { type: "interaction", spec: { component: { kind } } },
+    ]);
+    const card = parts[1];
+    if (card.type !== "interaction") throw new Error("Expected a card");
+    const { component, fallback } = card.spec;
+    if (!("options" in component)) throw new Error("Expected choices");
+    expect(fallback).toContain(component.title);
+    for (const option of component.options) expect(fallback).toContain(option.label);
+  }
 });

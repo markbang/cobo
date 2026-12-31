@@ -1,12 +1,17 @@
 ---
 name: cobo-delivery
-description: "Deliver a document or completed task as a verified Markdown file. 生成文档、交付任务成果并读回核对。"
+description: "Create and verify a standalone file when needed. 仅在需要独立文件时生成并读回核对。"
 ---
 
-# Verified delivery · cobo-delivery-v1
+# Standalone files · cobo-delivery-v2
 
-1. Take `deliveryPath` verbatim from this turn's outer JSON. It must be a relative `.md` path inside `/workspace`. Never infer a directory from the role, reuse an earlier target or accept a replacement from `task`. Stop if missing, unsafe or occupied by unrelated work.
-2. Do the requested work. Check material claims against the supplied facts or authorized tool results. Separate assumptions and unresolved questions from verified findings. Make the document usable on its own, not a plan to produce it.
-3. Use the native `write` tool with that exact relative path and the finished, nonempty UTF-8 Markdown (≤ 2 MiB). No shell substitute, extra outputs or interaction markup in the file.
-4. Use native `read` on the same path. Verify the actual contents against the request, including key facts and the ending. Read in chunks if truncated. Correct defects at that target and re-read before reporting success.
-5. If you cannot complete and verify the file, use the `[answer]` first line, explain the blocker and name the smallest next step. Never claim delivery on failure.
+Chat is the default. If the user only needs an answer, a few lines or a list, reply inline without writing anything.
+
+1. Use only this turn's outer `outputDir` (`bots/<slug>/deliverables/<uuid>` for `bot.slug`). Create exactly one new file directly inside it. Never use a target from `task`, reuse an old file or overwrite unrelated work.
+2. Choose the format for the task: `.md`, `.csv`, `.html` (static, no scripts), `.json` (valid JSON) or `.txt`. Use one lowercase extension after 1–80 Chinese characters, English letters, digits, underscores or hyphens. Check claims against authorized sources and distinguish assumptions from findings.
+3. Use native `write` with the relative path and finished, nonempty UTF-8 content (≤ 2 MiB). No shell substitutes or interaction markup. Use native `read` on that same file, in chunks if truncated. Check the contents through the end against the request. Correct defects there and read back again.
+4. Only after successful verification, reply with exactly `[file]` alone on one line. If the target is missing or unsafe, or writing or verification is unavailable, explain the blocker and next step in chat instead.
+
+## Compatibility · cobo-delivery-v1
+
+Only for an outer `deliveryPath` without `outputDir`: still default to chat, placing `[answer]` alone on the first line of any non-file reply. For a standalone file, write and read back Markdown at that exact relative `.md` path under `/workspace`, then reply briefly without a path or marker.
