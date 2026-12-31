@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { callbackOrigin, CliError } from "./config.ts";
-import { hookEvent } from "./hooks.ts";
+import { challengePath, hookEvent, recordHookProbe } from "./hooks.ts";
 import { validPath } from "./workspace.ts";
 
 const id = z.string().trim().min(1).max(128);
@@ -77,8 +77,21 @@ export function callback(command: "decision" | "notification" | "artifact", inpu
   }
 }
 
-export function sendHook(kind: "turn-settled" | "fs-sync" | "webhook") {
+export async function sendHook(kind: "turn-settled" | "fs-sync" | "webhook") {
   const event = hookEvent(kind);
+  if ("paths" in event && event.paths.includes(challengePath)) {
+    const paths = event.paths.filter((path) => path !== challengePath);
+    if (!paths.length) return recordHookProbe(event);
+    const changeCount = Math.max(1, event.changeCount - (event.paths.length - paths.length));
+    let delivery;
+    try {
+      recordHookProbe(event);
+    } finally {
+      // A broken challenge must not swallow unrelated changes in this batch.
+      delivery = await post(kind, { ...event, paths, changeCount }, event.hookPath, event.eventId);
+    }
+    return delivery;
+  }
   if ("webhookName" in event) {
     const { body } = event;
     const external =
