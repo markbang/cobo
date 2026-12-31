@@ -1,10 +1,13 @@
 import {
   ArtifactOpen,
+  BotId,
+  CreateBot,
   CreateLoop,
   InteractionAction,
   ProductId,
   SaveMemory,
   SendMessage,
+  UpdateBot,
   UpdateLoop,
   UpdatePreferences,
   WebhookConfig,
@@ -25,6 +28,9 @@ export function createCoboClient(options: ClientOptions = {}) {
   const origin = options.origin ? new URL(options.origin).origin : "";
   const request = createRequest(origin, options.fetch ?? globalThis.fetch.bind(globalThis));
   const id = (value: string) => validate(ProductId, value);
+  const botPath = (slug: BotId) => `/bots/${validate(BotId, slug)}`;
+  const memoryPath = (botId?: BotId) =>
+    botId === undefined ? "/memory" : `${botPath(botId)}/memory`;
   function artifactPath(input: ArtifactOpen, preview = false) {
     const { messageId, blockId, artifactId } = validate(ArtifactOpen, input);
     const params = new URLSearchParams({ messageId, blockId });
@@ -52,6 +58,12 @@ export function createCoboClient(options: ClientOptions = {}) {
     watch(initial: WorkbenchSnapshot, signal: AbortSignal) {
       return watch(request, initial, signal, options.retryMs ?? 1000);
     },
+    async createBot(input: CreateBot) {
+      return mutate("POST", "/bots", validate(CreateBot, input));
+    },
+    async updateBot(slug: BotId, patch: UpdateBot) {
+      return mutate("PATCH", botPath(slug), validate(UpdateBot, patch));
+    },
     async sendMessage(input: SendMessage) {
       return mutate("POST", "/messages", validate(SendMessage, input));
     },
@@ -73,14 +85,14 @@ export function createCoboClient(options: ClientOptions = {}) {
     async markRead(notificationId: string) {
       return mutate("POST", `/notifications/${id(notificationId)}/read`);
     },
-    async addMemory(input: SaveMemory) {
-      return mutate("POST", "/memory", validate(SaveMemory, input));
+    async addMemory(input: SaveMemory, botId?: BotId) {
+      return mutate("POST", memoryPath(botId), validate(SaveMemory, input));
     },
-    async editMemory(entryId: string, input: SaveMemory) {
-      return mutate("PUT", `/memory/${id(entryId)}`, validate(SaveMemory, input));
+    async editMemory(entryId: string, input: SaveMemory, botId?: BotId) {
+      return mutate("PUT", `${memoryPath(botId)}/${id(entryId)}`, validate(SaveMemory, input));
     },
-    async forgetMemory(entryId: string) {
-      return mutate("DELETE", `/memory/${id(entryId)}`);
+    async forgetMemory(entryId: string, botId?: BotId) {
+      return mutate("DELETE", `${memoryPath(botId)}/${id(entryId)}`);
     },
     async createLoop(input: CreateLoop) {
       return mutate("POST", "/loops", validate(CreateLoop, input));
