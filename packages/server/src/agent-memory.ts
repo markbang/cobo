@@ -93,7 +93,10 @@ async function load(ctx: Workspace, initialize: boolean): Promise<MemoryEntry[]>
           if (result.status === "unchanged" && result.value !== null)
             return project(parseState(result.value), scope);
         }
-        const file = await files.read(path, ctx.signal);
+        // An SDK batch outlives an individual abort. Drain scheduled reads before
+        // disposing the adapter, and don't start another batch during shutdown.
+        ctx.signal.throwIfAborted();
+        const file = await files.read(path);
         if (!file) fail("unavailable");
         return project(parseState(file.content), scope);
       }),
@@ -166,7 +169,8 @@ export function changeAgentMemory(
       }
     });
     if (result.status === "conflict") fail("conflict");
-    const file = await files.read(path, ctx.signal);
+    ctx.signal.throwIfAborted();
+    const file = await files.read(path);
     if (!file) fail("unavailable");
     const saved = parseState(file.content);
     forgotten.get(ctx.feed)?.set(scope, saved.forgotten);
