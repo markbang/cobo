@@ -79,7 +79,9 @@ test("a weekday briefing streams to both screens and resolves once", async ({
   const sockets: string[] = [];
   for (const screen of [page, mobile]) {
     screen.on("websocket", (socket) => sockets.push(socket.url()));
-    await login(screen);
+    const [stream] = await Promise.all([screen.waitForResponse("/api/events"), login(screen)]);
+    expect(stream.status()).toBe(200);
+    expect(stream.headers()["content-type"]).toContain("text/event-stream");
     await expect(screen.getByRole("heading", { name: "今天想一起做点什么？" })).toBeVisible();
     await expect(screen.getByRole("status")).toHaveText("随时待命");
     await expect(button(screen, "发送")).toBeDisabled();
@@ -94,7 +96,9 @@ test("a weekday briefing streams to both screens and resolves once", async ({
   await page.getByRole("textbox", { name: "消息" }).fill(message);
   await button(page, "发送").click();
   for (const screen of [page, mobile]) {
-    await expect(screen.getByText(message, { exact: true })).toBeInViewport({ ratio: 1 });
+    const conversation = screen.getByRole("region", { name: "对话" });
+    await expect(conversation.getByText(message, { exact: true })).toBeInViewport({ ratio: 1 });
+    await expect(screen.getByRole("textbox", { name: "消息" })).toHaveValue("");
     await expect(screen.getByRole("status")).toHaveText("等你拍板");
     await expect(button(screen, "待拍板 1")).toBeVisible();
     await expect(button(screen, "08:00")).toBeInViewport();
@@ -137,17 +141,23 @@ test("a weekday briefing streams to both screens and resolves once", async ({
 test("a silent update appears only in the inbox and can be marked read", async ({ page }) => {
   await login(page);
   await expect(page.getByText("晨报偏好已保存")).not.toBeVisible();
-  await button(page, "动态 1").click();
+  const inbox = page
+    .getByRole("navigation", { name: "工作台" })
+    .getByRole("button", { name: /^(动态|待拍板)/ });
+  await expect(inbox).toHaveAccessibleName(/^(动态 1|待拍板 [1-9]\d*)$/);
+  await inbox.click();
   const notice = page
-    .getByRole("dialog")
+    .getByRole("dialog", { name: "动态" })
     .getByRole("article")
     .filter({ hasText: "晨报偏好已保存" });
   await expect(notice).toContainText("静默");
-  await button(page, "标为已读").click();
-  await expect(button(page, "标为已读")).toHaveCount(0);
+  const markRead = notice.getByRole("button", { name: "标为已读" });
+  await markRead.click();
+  await expect(markRead).toHaveCount(0);
   await expect(notice).toContainText("已读");
   await button(page, "关闭").click();
-  await expect(button(page, "动态")).toBeVisible();
+  await expect(inbox).toBeVisible();
+  await expect(inbox).toHaveAccessibleName(/^(动态|待拍板 [1-9]\d*)$/);
 });
 
 test("memory edits and confirmed removal survive a refresh", async ({ page }) => {
