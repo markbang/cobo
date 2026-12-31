@@ -9,7 +9,7 @@ import {
 } from "@cobo/protocol";
 import { and, eq } from "drizzle-orm";
 import { Hono, type Context } from "hono";
-import { download } from "./artifacts";
+import { openArtifact } from "./artifacts";
 import { updatePreferences } from "./auth";
 import { callback } from "./callbacks";
 import { notifications } from "./db";
@@ -83,7 +83,11 @@ export function createApiRuntime(env: Environment = process.env) {
   );
   app.get(
     "/artifacts/:id",
-    product((ctx, c) => download(ctx, id(c), c.req.query())),
+    product((ctx, c) => openArtifact(ctx, id(c), c.req.raw)),
+  );
+  app.get(
+    "/artifacts/:id/preview",
+    product((ctx, c) => openArtifact(ctx, id(c), c.req.raw, true)),
   );
   app.patch(
     "/preferences",

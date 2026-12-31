@@ -44,7 +44,7 @@ export interface AssistantSpace {
   submit(input: Prompt): Promise<string>;
   promptCache(sessionId: string): Promise<PromptCache | null>;
   settled(sessionId: string, turnId: string): Promise<{ prompt: string; text: string } | null>;
-  readBytes(path: string): Promise<Uint8Array | null>;
+  openFile(path: string, signal: AbortSignal): Promise<ReadableStream<Uint8Array> | null>;
   listMods(): Promise<Mount[]>;
   mountMod(modSpaceId: string): Promise<void>;
   removeMod(id: string): Promise<void>;
