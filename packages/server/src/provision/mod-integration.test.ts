@@ -13,6 +13,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { InteractionParser } from "@cobo/protocol";
 import { createCohubClient } from "@neta-art/cohub";
 import { parse } from "yaml";
 import { SdkCohubAdapter } from "../cohub";
@@ -210,7 +211,17 @@ test("M0 upgrade requires a matching fs-sync receipt from the packaged read-only
     });
     const manifest = JSON.parse(read(".cohub/cobo/install.json"));
     expect(manifest.version).toBe(1);
-    for (const path of ["bin/cobo", "lib/cobo.mjs", "AGENTS.md"]) {
+    const delivery = ".agents/skills/cobo-delivery/SKILL.md";
+    expect(read(".cohub/cobo/AGENTS.md")).toContain(`/mods/cobo/${delivery}`);
+    const parser = new InteractionParser("en");
+    const parts = [...parser.push(read(`.cohub/cobo/${delivery}`)), ...parser.finish()];
+    expect(parts.filter((part) => part.type === "interaction")).toMatchObject(
+      ["decision", "options", "comparison", "multi", "brief"].map((kind, i) => ({
+        blockId: `b${i + 1}`,
+        spec: { version: 1, fallback: expect.stringMatching(/\S/), component: { kind } },
+      })),
+    );
+    for (const path of ["bin/cobo", "lib/cobo.mjs", "AGENTS.md", delivery]) {
       const actual = createHash("sha256")
         .update(read(`.cohub/cobo/${path}`))
         .digest("hex");

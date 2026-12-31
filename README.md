@@ -71,13 +71,13 @@ Set the proxy’s upstream read timeout for `GET /api/workbench` above Bun’s 1
 
 ### Readiness and recovery
 
-The first authenticated workspace request provisions a new assistant or upgrades an M0 binding (setup version 1). It reuses saved workspace and session IDs, checks that the main and memory sessions are distinct, runs setup and compares the installed CLI to the mount. Missing `AGENTS.md`, `memory/entries.json`, `goals/` and `deliverables/` are initialized without replacing existing user content.
+The first authenticated workspace request provisions a new assistant or upgrades an M0 or M1 binding (setup version 1 or 2). It reuses saved workspace and session IDs, checks that the main and memory sessions are distinct, refreshes the managed CLI and skills, and compares the installed CLI to the mount. Missing `AGENTS.md`, `memory/entries.json`, `goals/` and `deliverables/` are initialized without replacing existing user content.
 
 1. The server writes and reads back `.cohub/hooks/00-turn-settled.yml` and `10-fs-sync.yml`, checks their bytes in the sandbox and runs `/mods/cobo/bin/cobo probe`. A fresh `.cohub/cobo/probe.json` must report success and the pinned origin.
 2. The server writes a fresh nonce to the reserved `goals/cobo-probe.json` and waits up to 15 seconds for `.cohub/cobo/hook-probe.json`. Only the base `fs-sync` event records the nonce, event ID, hook path, origin, timestamp and SHA-256 of both YAML files. A probe-only event needs no HTTP callback. This checks file event delivery, not live callback authorization.
 3. `cronJobs.list` must match each stored scheduled job, including paused jobs, by ID, session, expression, time zone and enabled state. Setup creates no test schedules.
 
-Only then does SQLite record `ready` and `SETUP_VERSION = 2`. Manifest and probe **formats** remain version 1. Current ready bindings skip setup, including after restart. A callback cannot provision or upgrade. After failure, check mount contents, pinned origin, conflicting managed edits, hook events and job bindings. Preserve personal edits before reconciling conflicts. Reopen the workbench to retry from the saved binding with a new challenge; do not fabricate receipts or manually mark it ready.
+Only then does SQLite record `ready` and `SETUP_VERSION = 3`. Manifest and probe **formats** remain version 1. Current ready bindings skip setup, including after restart. A callback cannot provision or upgrade. After failure, check mount contents, pinned origin, conflicting managed edits, hook events and job bindings. Preserve personal edits before reconciling conflicts. Reopen the workbench to retry from the saved binding with a new challenge; do not fabricate receipts or manually mark it ready.
 
 ### Memory pass
 

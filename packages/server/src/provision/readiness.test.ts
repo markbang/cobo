@@ -84,6 +84,27 @@ test("concurrent requests share one binding and a warm M0 binding upgrades exact
   expect(await space.files.read("memory/entries.json")).toEqual(memory);
 });
 
+test("M1 refreshes the managed Mod once on sign-in, keeping personal instructions and sessions", async () => {
+  const { prepare, db, binding } = fixture();
+  const first = await prepare();
+  const { files } = first.space;
+  const seeded = (await files.read("AGENTS.md"))!.content;
+  expect(seeded).toContain("/mods/cobo/.agents/skills/cobo-delivery/SKILL.md");
+  await updateSpaceText(files, "AGENTS.md", () => `${seeded}\nPrefer short replies.`);
+  const personal = await files.read("AGENTS.md");
+  const before = await files.read(challenge);
+  db.update(assistants).set({ setupVersion: 2 }).run();
+  await expect(prepare(true)).rejects.toThrow("unavailable");
+  expect(await files.read(challenge)).toEqual(before);
+  expect(await prepare()).toEqual(first);
+  expect(binding()).toMatchObject({ spaceState: "ready", setupVersion: SETUP_VERSION });
+  expect(await files.read("AGENTS.md")).toEqual(personal);
+  const after = await files.read(challenge);
+  expect(after?.content).not.toBe(before?.content);
+  await prepare();
+  expect(await files.read(challenge)).toEqual(after);
+});
+
 test("setup retries resume partial checkpoints; callbacks cannot provision and a ready binding needs no in-memory feed", async () => {
   const { adapter, prepare, binding } = fixture();
   const createSpace = adapter.createSpace.bind(adapter);
