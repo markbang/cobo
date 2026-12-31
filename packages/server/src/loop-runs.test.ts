@@ -4,8 +4,12 @@ import type { HookTriggerSpec, WorkbenchSnapshot } from "@cobo/protocol";
 import { parse } from "yaml";
 import { createCoboClient } from "../../sdk/src";
 import { hookDeliveries, notifications } from "./db";
-import { tickOffline } from "./demo-loops";
+import { filesChanged, tickOffline } from "./demo-loops";
 import { createApiRuntime } from "./index";
+import { runLoop, runTrigger, settleLoop } from "./loop-runs";
+import { createLoop, findLoop, loopPrompt, updateLoop, webhookConfig } from "./loops";
+import { forBot } from "./team";
+import { addMessage } from "./thread";
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -50,10 +54,174 @@ async function fixture() {
   const initial = await client.workbench();
   const owner = await service.auth.readPrincipal(new Request(origin, { headers: { cookie } }));
   const ctx = await service.run(owner!, (ctx) => ctx);
-  const create = async (trigger: HookTriggerSpec, title: string = trigger.kind) =>
-    (await client.createLoop({ title, trigger })).loops.find((loop) => loop.title === title)!;
+  const create = async (trigger: HookTriggerSpec, title: string = trigger.kind, botId?: string) =>
+    (await client.createLoop({ title, trigger, botId })).loops.find(
+      (loop) => loop.title === title,
+    )!;
   return { app, client, service, ctx, initial, create };
 }
+
+test("cron and run-now use the owning Bot, including after toggling from the global workbench", async () => {
+  const { ctx, initial, service, client, create } = await fixture();
+  const pm = forBot(ctx, "pm");
+  const cosLoop = await create(schedule, "Morning");
+  const pmLoop = await create(schedule, "Milestones", "pm");
+  expect(pmLoop.botId).toBe("pm");
+  await expect(
+    createLoop(ctx, { botId: "pm", trigger: schedule, title: "Wrong" }),
+  ).rejects.toMatchObject({ code: "forbidden" });
+  await expect(runLoop(ctx, pmLoop.id)).rejects.toMatchObject({ code: "not_found" });
+  await expect(runLoop({ ...ctx, botId: "pm" }, pmLoop.id)).rejects.toMatchObject({
+    code: "forbidden",
+  });
+  await expect(updateLoop(pm, cosLoop.id, false)).rejects.toMatchObject({ code: "not_found" });
+  await client.updateLoop(cosLoop.id, { enabled: false });
+  expect(await ctx.space.listCronJobs()).toMatchObject([
+    { sessionId: ctx.mainSessionId, enabled: false },
+    { sessionId: pm.mainSessionId, enabled: true },
+  ]);
+  const calls: string[] = [];
+  const submit = ctx.space.submit;
+  ctx.space.submit = (input) => {
+    calls.push(input.sessionId);
+    return submit(input);
+  };
+  const eight = Date.UTC(new Date().getUTCFullYear() + 1, 0, 1);
+  await tickOffline(service, eight);
+  await tickOffline(service, eight);
+  const result = await client.runLoop(pmLoop.id);
+  expect(calls).toEqual([pm.mainSessionId, pm.mainSessionId]);
+  expect(result.notifications).toHaveLength(initial.notifications.length + 1);
+  expect(result.notifications[0]).toMatchObject({
+    botId: "pm",
+    title: "Milestones：已检查，没有待处理事项。",
+  });
+  expect(result.thread).toEqual(initial.thread);
+  expect(JSON.stringify(result)).not.toMatch(/cobo-loop|bots\/pm\/|Internal automation/);
+  await client.updateLoop(pmLoop.id, { enabled: false });
+  await client.updateLoop(cosLoop.id, { enabled: true });
+  await tickOffline(service, eight + 86400000);
+  expect(calls).toEqual([pm.mainSessionId, pm.mainSessionId, ctx.mainSessionId]);
+  expect((await client.workbench()).notifications[0].botId).toBe("cos");
+});
+
+test("only the Bot's own scheduled automation settles; M2 primary cron prompts still work", async () => {
+  const { ctx, create } = await fixture();
+  const pm = forBot(ctx, "pm");
+  const primary = await create(schedule, "Daily");
+  const specialist = await create(schedule, "Plan", "pm");
+  const legacy = ({ id, title }: typeof primary) =>
+    `[cobo-loop:${id}]\n${title}\nReturn a concise update in the user's language. Do not repeat the internal routing marker.`;
+  settleLoop(ctx, "old", { prompt: legacy(primary), text: "Morning" })!();
+  expect(findLoop(ctx, primary.id).runJson?.summary).toBe("Morning");
+  expect(settleLoop(pm, "wrong", { prompt: legacy(specialist), text: "Wrong" })).toBeUndefined();
+  const prompt = loopPrompt(findLoop(pm, specialist.id));
+  expect(prompt).toContain("bots/pm/AGENTS.md");
+  expect(() => settleLoop(ctx, "other", { prompt, text: "Wrong" })).toThrow("not_found");
+  addMessage(pm, "user", [{ type: "markdown", text: prompt }], "chat");
+  expect(settleLoop(pm, "chat", { prompt, text: "Wrong" })).toBeUndefined();
+  settleLoop(pm, "echo", { prompt, text: prompt })!();
+  expect(findLoop(pm, specialist.id).runJson).toMatchObject({ status: "completed", summary: null });
+  expect(ctx.feed.snapshot().notifications[0].title).toBe("Morning");
+  const text = `<interaction-json>{"version":1,"fallback":"Plan: bots\\u002fpm/deliverables/spec.md","component":{"kind":"artifact","artifactId":"unknown","title":"Plan"}}</interaction-json>`;
+  settleLoop(pm, "result", { prompt, text })!();
+  expect(ctx.feed.snapshot().notifications[0]).toMatchObject({
+    botId: "pm",
+    title: "Plan: [private]",
+  });
+});
+
+test("dynamic file hooks and offline edits agree on scoped paths, shared memory and primary legacy files", async () => {
+  const { ctx, client, create } = await fixture();
+  const pm = forBot(ctx, "pm");
+  const files = { kind: "change", source: "deliverables" } as const;
+  const personal = await create(change, "CoS memory");
+  const project = await create(change, "PM memory", "pm");
+  const cosFiles = await create(files, "CoS files");
+  const pmFiles = await create(files, "PM files", "pm");
+  const path = (id: string) => `.cohub/hooks/trigger-${id}.yml`;
+  for (const [loop, expected] of [
+    [personal, ["memory/**", "bots/cos/memory/**"]],
+    [project, ["memory/**", "bots/pm/memory/**"]],
+    [cosFiles, ["deliverables/**", "bots/cos/deliverables/**"]],
+    [pmFiles, ["bots/pm/deliverables/**"]],
+  ] as const) {
+    const file = await ctx.space.files.read(path(loop.id));
+    expect(parse(file!.content).on.paths).toEqual(expected);
+  }
+  const calls: string[] = [];
+  const submit = ctx.space.submit;
+  ctx.space.submit = (input) => {
+    calls.push(input.sessionId);
+    return submit(input);
+  };
+  await client.addMemory({ text: "PM only" }, "pm");
+  await client.addMemory({ text: "Primary only" }, "cos");
+  expect(calls.splice(0)).toEqual([pm.mainSessionId, ctx.mainSessionId]);
+  await client.addMemory({ text: "Shared" });
+  expect(calls.splice(0).sort()).toEqual([ctx.mainSessionId, pm.mainSessionId].sort());
+  await filesChanged(ctx, ["bots/pm/deliverables/spec.md"]);
+  await filesChanged(pm, ["bots/cos/deliverables/brief.md"]);
+  await filesChanged(pm, ["deliverables/brief.md"]);
+  expect(calls.splice(0)).toEqual([pm.mainSessionId, ctx.mainSessionId, ctx.mainSessionId]);
+  const fire = (file: string) =>
+    runTrigger(
+      ctx,
+      {
+        eventType: "space.fs.changed",
+        eventId: "same",
+        hookPath: path(pmFiles.id),
+        paths: [file],
+      },
+      "same",
+      true,
+    );
+  for (const file of [
+    "deliverables/plan.md",
+    "bots/cos/deliverables/a.md",
+    "bots/pm/memory/entries.json",
+    "bots/pm/deliverables/../private",
+  ]) {
+    await expect(fire(file)).rejects.toMatchObject({ code: "forbidden" });
+  }
+  await fire("bots/pm/deliverables/spec.md.flock");
+  await fire("bots/pm/deliverables/spec.md");
+  await fire("bots/pm/deliverables/spec.md");
+  expect(calls).toEqual([pm.mainSessionId]);
+});
+
+test("signed sibling webhooks settle in their own Bot even on a retry from the primary workspace", async () => {
+  const { app, ctx, create, client } = await fixture();
+  const pm = forBot(ctx, "pm");
+  const pmLoop = await create(webhook, "PM release", "pm");
+  const cosLoop = await create(webhook, "CoS release");
+  await expect(webhookConfig(ctx, pmLoop.id)).rejects.toMatchObject({ code: "not_found" });
+  const one = await client.webhookConfig(pmLoop.id);
+  const two = await client.webhookConfig(cosLoop.id);
+  const post = async ({ endpoint, secret }: typeof one) =>
+    (await app.request(endpoint, sign(secret, '{"eventId":"same"}'))).status;
+  expect(await post({ ...one, secret: two.secret })).toBe(401);
+  const calls: string[] = [];
+  const submit = ctx.space.submit;
+  ctx.space.submit = (input) => {
+    calls.push(input.sessionId);
+    return submit(input);
+  };
+  const settled = ctx.space.settled;
+  ctx.space.settled = async () => {
+    throw new Error("deferred");
+  };
+  expect(await post(one)).toBe(503);
+  ctx.space.settled = settled;
+  expect(await post(one)).toBe(202);
+  expect(await post(one)).toBe(202);
+  expect(await post(two)).toBe(202);
+  expect(calls).toEqual([pm.mainSessionId, ctx.mainSessionId]);
+  expect((await client.workbench()).notifications.slice(0, 2)).toMatchObject([
+    { botId: "cos", title: "CoS release：已检查，没有待处理事项。" },
+    { botId: "pm", title: "PM release：已检查，没有待处理事项。" },
+  ]);
+});
 
 test("all three types run immediately, respect pause/resume and only a completed turn notifies", async () => {
   const { client, create, ctx, initial } = await fixture();
