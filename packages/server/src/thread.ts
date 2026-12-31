@@ -8,13 +8,14 @@ import {
   type MessagePart,
 } from "@cobo/protocol";
 import { and, eq } from "drizzle-orm";
+import { registerArtifact } from "./artifacts";
 import { readViewer } from "./auth";
 import type { Prompt } from "./cohub";
 import { outputFilter } from "./cohub/output";
 import { decisions, messages } from "./db";
 import { fail } from "./errors";
 import type { Workspace } from "./service";
-import { botPrompt, chatSystem, forBot } from "./team";
+import { agentTask, botPrompt, chatSystem, forBot } from "./team";
 
 type Card = Extract<MessagePart, { type: "interaction" }>;
 type Choice = Exclude<InteractionSpec["component"], { kind: "options" | "artifact" }>;
@@ -231,13 +232,15 @@ export function send(ctx: Workspace, input: string | InteractionAction) {
     const text = typeof input === "string" ? input : select(ctx, input);
     const user = addMessage(ctx, "user", [{ type: "markdown", text: protect(ctx, "", text) }]);
     const reply = addMessage(ctx, "assistant", []);
+    const task =
+      ctx.feed.integration === "agent"
+        ? agentTask(ctx, text)
+        : ctx.feed.integration === "direct"
+          ? { text, chatSystem: chatSystem(ctx) }
+          : { text: ctx.offline ? text : botPrompt(ctx, `[cobo-user] ${JSON.stringify(text)}`) };
     return {
       prompt: {
-        text:
-          ctx.offline || ctx.feed.chatOnly
-            ? text
-            : botPrompt(ctx, `[cobo-user] ${JSON.stringify(text)}`),
-        ...(ctx.feed.chatOnly && { chatSystem: chatSystem(ctx) }),
+        ...task,
         clientMessageId: user.id,
         ...(simulate && { simulate: (turnId: string) => simulate(ctx, turnId, input, text) }),
         sessionId: ctx.mainSessionId,
@@ -315,6 +318,7 @@ async function stream(ctx: Workspace, item: ThreadItem, prompt: Prompt) {
     const id = turnId;
     if (!parts.length || !id) return;
     draft = appendParts(draft, parts);
+    if (prompt.deliveryPath) return;
     // Until the final reply is committed a rewrite can invalidate any earlier block.
     const visible = parts.map((part): MessagePart => ({
       type: "markdown",
@@ -331,6 +335,15 @@ async function stream(ctx: Workspace, item: ThreadItem, prompt: Prompt) {
       ...prompt,
       onAccepted: (id) => {
         // Record the correlation before waiting for a first text chunk: hooks can arrive first.
+        if (
+          prompt.deliveryPath &&
+          ctx.db
+            .select({ id: messages.id })
+            .from(messages)
+            .where(and(eq(messages.userId, ctx.userId), eq(messages.cohubTurnId, id)))
+            .get()
+        )
+          fail("conflict");
         turnId = id;
         ctx.db
           .update(messages)
@@ -351,6 +364,8 @@ async function stream(ctx: Workspace, item: ThreadItem, prompt: Prompt) {
       turnId = reply.turnId;
       filter ??= outputFilter(ctx.db, ctx.userId, turnId);
       const text = filter(reply.text, !reply.done);
+      if (prompt.deliveryPath && (!reply.done || reply.delivered === undefined))
+        fail("unavailable");
       if (!text.startsWith(previous)) {
         parse = parser(ctx);
         previous = "";
@@ -363,7 +378,14 @@ async function stream(ctx: Workspace, item: ThreadItem, prompt: Prompt) {
       previous = text;
       if (reply.done) {
         append(parse.finish());
-        ctx.db.transaction(() => finish(ctx, { ...item, parts: draft }, reply.turnId));
+        const register =
+          prompt.deliveryPath && reply.delivered
+            ? await registerArtifact(ctx, reply.turnId, prompt.deliveryPath, "text/markdown")
+            : undefined;
+        ctx.db.transaction(() => {
+          finish(ctx, { ...item, parts: draft }, reply.turnId);
+          register?.();
+        });
         ctx.feed.publish();
         return;
       }

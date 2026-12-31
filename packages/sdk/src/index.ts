@@ -36,13 +36,19 @@ export function createCoboClient(options: ClientOptions = {}) {
     const params = new URLSearchParams({ messageId, blockId });
     return `/artifacts/${artifactId}${preview ? "/preview" : ""}?${params}`;
   }
-  const mutate = async (method: string, path: string, body?: unknown) =>
+  const mutate = async (method: string, path: string, body?: unknown, allowAgentFor?: string) =>
     snapshot(
       await request(path, {
         method,
         ...(body === undefined
           ? {}
-          : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
+          : {
+              headers: {
+                "Content-Type": "application/json",
+                ...(allowAgentFor && { "X-Cobo-Allow-Agent": validate(ProductId, allowAgentFor) }),
+              },
+              body: JSON.stringify(body),
+            }),
       }),
     );
 
@@ -64,11 +70,11 @@ export function createCoboClient(options: ClientOptions = {}) {
     async updateBot(slug: BotId, patch: UpdateBot) {
       return mutate("PATCH", botPath(slug), validate(UpdateBot, patch));
     },
-    async sendMessage(input: SendMessage) {
-      return mutate("POST", "/messages", validate(SendMessage, input));
+    async sendMessage(input: SendMessage, allowAgentFor?: string) {
+      return mutate("POST", "/messages", validate(SendMessage, input), allowAgentFor);
     },
-    async interact(input: InteractionAction) {
-      return mutate("POST", "/interactions", validate(InteractionAction, input));
+    async interact(input: InteractionAction, allowAgentFor?: string) {
+      return mutate("POST", "/interactions", validate(InteractionAction, input), allowAgentFor);
     },
     artifactUrl(input: ArtifactOpen) {
       return `${origin}/api${artifactPath(input)}`;

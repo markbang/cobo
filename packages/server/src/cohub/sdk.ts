@@ -6,6 +6,7 @@ import {
   SETTLED_TURN_STATUSES,
   type CohubClient,
 } from "@neta-art/cohub";
+import { prepareAgent } from "./agent";
 import { readPromptCache } from "./prompt-cache";
 import { streamReply, textOf } from "./stream";
 import type { AssistantSpace, CohubAdapter, SpaceFiles } from "./types";
@@ -51,7 +52,7 @@ function conversationText(prompt: string) {
   return text;
 }
 
-function bind(client: CohubClient, space: Space): AssistantSpace {
+function bind(client: CohubClient, space: Space, user: string): AssistantSpace {
   const listCronJobs = async () => {
     const { jobs } = await client.cronJobs.list(space.id);
     return jobs
@@ -82,7 +83,9 @@ function bind(client: CohubClient, space: Space): AssistantSpace {
       if (session.id !== id || session.spaceId !== space.id)
         throw new Error("Unexpected session owner");
     },
-    stream: (input) => streamReply(space, input),
+    prepareAgent: (sessionId, modSpaceId, busy) =>
+      prepareAgent(client, space, user, sessionId, modSpaceId, busy),
+    stream: (input) => streamReply(space, input, user),
     async submit({ sessionId, clientMessageId, compactFirst, text }) {
       const result = await space.prompt({
         sessionId,
@@ -223,7 +226,7 @@ export class SdkCohubAdapter implements CohubAdapter {
   private forOwner(space: { id: string; userUuid: string }) {
     if (!space.id || space.userUuid !== this.cohubUserId)
       throw new Error("Unexpected workspace owner");
-    return bind(this.client, this.client.space(space.id));
+    return bind(this.client, this.client.space(space.id), this.cohubUserId);
   }
 
   async close() {

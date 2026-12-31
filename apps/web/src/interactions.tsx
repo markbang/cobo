@@ -11,7 +11,7 @@ import { decisionResult } from "./decision-result";
 type Choices = Pick<DecisionCard, "messageId" | "blockId" | "options">;
 
 function Options({ choices, decision = false }: { choices: Choices; decision?: boolean }) {
-  const { api, run, busy, error } = useAction();
+  const { interact, run, busy, error } = useAction();
   const { messageId, blockId, options } = choices;
   return (
     <>
@@ -23,7 +23,7 @@ function Options({ choices, decision = false }: { choices: Choices; decision?: b
             disabled={busy}
             onClick={() =>
               run(() =>
-                api.interact({
+                interact({
                   type: decision ? "decision.resolve" : "option.send",
                   messageId,
                   blockId,

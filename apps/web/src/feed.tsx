@@ -129,7 +129,7 @@ export function Feed() {
         ) : (
           <p className="empty">
             <Bell />
-            {snapshot!.chatOnly
+            {snapshot!.chatOnly || snapshot!.agent
               ? t("暂无提醒。", "No updates yet.")
               : t(
                   "暂无提醒。盯办有进展时，可以来这里查看。",
@@ -143,7 +143,7 @@ export function Feed() {
 }
 
 export function Settings() {
-  const { snapshot, t } = useCobo();
+  const { snapshot, t, agentAllowed, revokeAgent } = useCobo();
   const { api, run, busy, error } = useAction();
   const { displayName, preferences } = snapshot!.viewer;
   const change = (patch: Partial<Preferences>) => run(() => api.updatePreferences(patch));
@@ -177,7 +177,21 @@ export function Settings() {
           <option value="dark">{t("深色", "Dark")}</option>
         </select>
       </label>
-      {snapshot!.chatOnly ? (
+      {snapshot!.agent ? (
+        <>
+          <p className="muted">
+            {t(
+              "成员共用你的专属工作区。只处理你发起的任务，不会自动盯办、转派或维护长期记忆。",
+              "Teammates share your dedicated workspace. They only handle tasks you start, without automatic follow-ups, delegation or long-term memory.",
+            )}
+          </p>
+          {agentAllowed && (
+            <Button tone="soft" onClick={revokeAgent}>
+              {t("撤销此浏览器的执行授权", "Revoke task access in this browser")}
+            </Button>
+          )}
+        </>
+      ) : snapshot!.chatOnly ? (
         <p className="muted">
           {t(
             "直聊模式：请分别联系各位成员。暂不支持自动盯办、外部触发或成员间派活。",

@@ -7,7 +7,7 @@ Cobo gives you a personal team. Start with **CoS** or talk to a specialist direc
 - **CoS · Chief of Staff** prepares briefs, weighs priorities and summarizes delegated work. CoS leaves detailed product specs, milestones and sprint tracking to PM. You make the final call.
 - **PM · Product & Project Manager** trims scope, writes requirements and acceptance checks, and tracks project risks. PM refers personal schedules and competing priorities across projects back to CoS.
 
-**Deployment modes.** Use [direct chat](#direct-chat) for user-initiated model conversations. The offline demo uses deterministic rules. Full integration assumes a compatible platform issuer and Mod; local tests do not verify live credentials or callback delivery.
+**Deployment modes.** Use [Agent tasks](#agent-tasks) to work with real tools and files. [Direct chat](#direct-chat) is a separate, read-only rollback option. The offline demo uses deterministic rules. Delegation and Loops require full integration with a compatible issuer and Mod. Local tests do not verify live credentials or delivery.
 
 ## Run locally without credentials
 
@@ -72,6 +72,16 @@ To repeat just the M1 integration checks, run `bun test packages/server/src/prov
 For focused M2 coverage, run `bun test packages/server/src/{cards,artifacts,loop-runs,webhooks,db/loop-upgrade}.test.ts` in Bash. The full browser suite shares one offline user across file previews, decisions and Loops. The signed relay test uses a loopback SDK endpoint; acceptance in this fixture does not verify a live issuer or hook.
 
 For focused M3 checks in Bash, run `bun test packages/server/src/{db/team-upgrade,team,handoffs,provision/scoped-hooks}.test.ts packages/cobo-cli/src/index.test.ts`. These cover migration and reopening, per-teammate routing, signed handoffs, file watches and the CLI. They do not verify live callback delivery.
+
+## Agent tasks
+
+Use the Logto registration, build and service-only secrets from [Direct chat](#direct-chat). Set `COBO_INTEGRATION=agent`, `COHUB_SPACE_ID` to the actual deployment workspace ID (excluded from execution), and `COBO_PLATFORM_MOD_SPACE_ID` to a **different** workspace publishing a Save of `packages/cobo-cli/platform-mod/`. Never use the full callback CLI package. Grant each intended user read access to the Mod and its latest Save. Their own dedicated workspace requires session view and full-access prompting, file reads, Mod management, command execution and task status access. Never forward host credentials.
+
+To upgrade, stop the single process after tasks finish, back up the database and keep the same origin, app, cookie secret and direct database (`COBO_DB_PATH`, default `cobo-direct.sqlite`). Users retain their workspaces, teammate sessions, decisions and history. Never use the full database. To roll back, switch to `direct` and restart. This disables execution and file access in Cobo without deleting files, bindings or the mount. Reload open tabs after switching modes.
+
+On first send or card choice, approve command execution and file access for all teammates in your dedicated workspace. This browser remembers the choice per account; revoke it in Settings. Every submission requires a matching viewer and origin. Sign-in alone does not install anything. The first authorized task checks for active work, then mounts the shared read-only extension at `/mods/cobo`, briefly restarting the workspace. Conflicting mounts are not replaced. If blocked, wait for running work, check source access and the configured Save, then retry. Cobo checks the mount and probes the system instructions, agent guide and delivery skill before each task, including for new teammates.
+
+Try PM’s starter and open the resulting file in **Deliverables**. The native Agent receives the current profile, task and one random output target (`mode: agent`, `accessMode: full_access`), never a chat fallback. Only a completed matching turn with tool evidence and a native write to that exact target can issue a file card. Cobo reads back one nonempty UTF-8 Markdown file up to 2 MiB and rechecks its hash on preview and download. Missing evidence or changed bytes fail closed. Questions and decisions may have no file. No callbacks, delegation, webhooks, Loops or long-term memory. Run `bun test packages/server/src/agent.test.ts` for local HTTP fixtures, not a live Agent test.
 
 ## Direct chat
 

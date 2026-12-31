@@ -344,6 +344,11 @@ nav button:last-child {
   color: var(--muted);
   opacity: 1;
 }
+.agent-access {
+  text-align: center;
+  margin-block-start: 8px;
+  font-size: 0.875rem;
+}
 .starters {
   display: grid;
   inline-size: fit-content;

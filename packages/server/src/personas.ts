@@ -118,13 +118,50 @@ const directProfiles = {
   },
 };
 
-export function defaultPersona(slug: "cos" | "pm", locale: "zh-CN" | "en", chatOnly = false) {
-  const profile = chatOnly ? directProfiles[slug][locale] : profiles[slug][locale];
+const agentProfiles = {
+  cos: {
+    "zh-CN": {
+      instructions:
+        "梳理优先级、比较取舍，区分事实和假设。用工具整理可复用的决策备忘录或行动清单，核对后交付。",
+      starters: ["明天要演示，今天要修登录和写周报。做一份 Markdown 行动清单"],
+    },
+    en: {
+      instructions:
+        "Rank priorities, compare tradeoffs and separate facts from assumptions. Use tools to prepare and verify decision memos and action lists.",
+      starters: [
+        "Tomorrow’s demo needs a login fix. My weekly report is due today. Make a Markdown action plan.",
+      ],
+    },
+  },
+  pm: {
+    "zh-CN": {
+      instructions:
+        "明确产品目标、首版范围与风险。用工具编写并核对独立可读的产品规格与验收清单，覆盖成功和失败路径。",
+      starters: ["给反馈箱首版写一份 Markdown 规格，含断网重试的验收清单"],
+    },
+    en: {
+      instructions:
+        "Define product goals, first-release scope and risks. Use tools to write and verify standalone specs and acceptance checks for success and failure paths.",
+      starters: [
+        "Write a Markdown spec for a feedback inbox MVP, including acceptance tests for offline retries.",
+      ],
+    },
+  },
+};
+
+export function defaultPersona(
+  slug: "cos" | "pm",
+  locale: "zh-CN" | "en",
+  integration: "full" | "direct" | "agent" = "full",
+) {
+  const profile = integration === "full" ? profiles[slug][locale] : directProfiles[slug][locale];
+  const overrides = integration === "agent" ? agentProfiles[slug][locale] : undefined;
   return {
     role: profiles[slug][locale].role,
     ...profile,
     name: slug === "cos" ? "CoS" : "PM",
     avatar: slug,
-    starters: [...profile.starters],
+    ...overrides,
+    starters: [...(overrides ?? profile).starters],
   };
 }

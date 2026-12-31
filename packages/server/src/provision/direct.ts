@@ -3,7 +3,7 @@ import type { AssistantSpace, SdkCohubAdapter } from "../cohub";
 import { assistants, bots, type CoboDatabase } from "../db";
 import { fail } from "../errors";
 
-// Full setup versions start at zero. Never upgrade a chat-only binding in place.
+// Callback-free bindings never upgrade to full setup (versions >= 0).
 const DIRECT_VERSION = -1;
 
 export function checkIntegration(db: CoboDatabase, direct: boolean) {
@@ -34,6 +34,7 @@ export async function provisionDirect(
   userId: string,
   adapter: SdkCohubAdapter,
   hostSpaceId?: string,
+  modSpaceId?: string,
 ) {
   const owner = eq(assistants.userId, userId);
   const row = db.select().from(assistants).where(owner).get();
@@ -48,7 +49,7 @@ export async function provisionDirect(
   const space = row?.cohubSpaceId
     ? await adapter.getSpace(row.cohubSpaceId)
     : await adapter.createDirectSpace();
-  if (space.id === hostSpaceId) fail("forbidden");
+  if (space.id === hostSpaceId || space.id === modSpaceId) fail("forbidden");
   if (!row) {
     db.insert(assistants)
       .values({ userId, cohubSpaceId: space.id, setupVersion: DIRECT_VERSION })

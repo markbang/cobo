@@ -315,6 +315,7 @@ export const ArtifactRef = z.strictObject({
 export type ArtifactRef = z.infer<typeof ArtifactRef>;
 
 export const WorkbenchSnapshot = z.strictObject({
+  agent: z.literal(true).optional(),
   chatOnly: z.literal(true).optional(),
   cursor: Cursor,
   viewer: AuthViewer,

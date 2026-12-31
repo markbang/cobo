@@ -16,6 +16,7 @@ export type Prompt = {
   text: string;
   clientMessageId?: string;
   chatSystem?: string;
+  deliveryPath?: string;
   onAccepted?: (turnId: string) => void;
   compactFirst?: boolean;
   signal?: AbortSignal;
@@ -23,7 +24,7 @@ export type Prompt = {
 
 export type SettledTurn = { prompt: string; text: string; failed?: boolean };
 // Full snapshots, not deltas: a new model round can replace earlier text.
-export type Reply = { turnId: string; text: string; done: boolean };
+export type Reply = { turnId: string; text: string; done: boolean; delivered?: boolean };
 export type Mount = { id: string; modSpaceId: string; mountSlug: string; enabled: boolean };
 export type CronSpec = {
   sessionId: string;
@@ -42,6 +43,7 @@ export interface AssistantSpace {
   readonly files: SpaceFiles;
   createSession(role: "main" | "memory"): Promise<string>;
   checkSession(sessionId: string): Promise<void>;
+  prepareAgent?(sessionId: string, modSpaceId: string, busy: boolean): Promise<void>;
   stream(input: Prompt): AsyncIterable<Reply>;
   submit(input: Prompt): Promise<string>;
   promptCache(sessionId: string): Promise<PromptCache | null>;

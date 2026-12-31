@@ -36,10 +36,18 @@ function fileType(mime: string) {
 }
 
 function Unavailable() {
-  const { t } = useCobo();
+  const { t, snapshot } = useCobo();
   return (
     <p className="muted" role="status">
-      {t("无法预览，请下载原文件查看。", "Preview unavailable. Download the original to view it.")}
+      {snapshot!.agent
+        ? t(
+            "文件可能已更改或无法读取。请让成员重新交付。",
+            "The file may have changed or become unavailable. Ask the teammate for a fresh copy.",
+          )
+        : t(
+            "无法预览，请下载原文件查看。",
+            "Preview unavailable. Download the original to view it.",
+          )}
     </p>
   );
 }

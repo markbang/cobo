@@ -1,0 +1,81 @@
+import type { CohubClient } from "@neta-art/cohub";
+import { fail } from "../errors";
+
+type Space = ReturnType<CohubClient["space"]>;
+
+async function mounted(space: Space, modSpaceId: string) {
+  const { items } = await space.mods.list();
+  const matches = items.filter(
+    (item) =>
+      item.mountSlug === "cobo" ||
+      item.mountPath === "/mods/cobo" ||
+      item.modSpaceId === modSpaceId,
+  );
+  if (!matches.length) return false;
+  const [mount] = matches;
+  if (
+    matches.length !== 1 ||
+    mount.spaceId !== space.id ||
+    !mount.enabled ||
+    mount.mountSlug !== "cobo" ||
+    mount.mountPath !== "/mods/cobo" ||
+    mount.modSpaceId !== modSpaceId
+  )
+    fail("conflict");
+  return true;
+}
+
+async function idle(client: CohubClient, space: Space) {
+  const { runs } = await client.tasks.list({ spaceId: space.id, status: "active", limit: 1 });
+  if (runs.length) fail("conflict");
+  let cursor: string | null = null;
+  do {
+    const { sessions, pageInfo } = await space.sessions.list({ cursor });
+    if (sessions.some((item) => item.spaceId !== space.id || item.activeTurn)) fail("conflict");
+    if (!pageInfo?.hasMore) break;
+    if (!pageInfo.nextCursor || pageInfo.nextCursor === cursor) fail("unavailable");
+    cursor = pageInfo.nextCursor;
+  } while (cursor);
+}
+
+export async function prepareAgent(
+  client: CohubClient,
+  space: Space,
+  user: string,
+  sessionId: string,
+  modSpaceId: string,
+  busy: boolean,
+) {
+  const { session } = await space.session(sessionId).get();
+  if (session.id !== sessionId || session.spaceId !== space.id || session.userUuid !== user)
+    fail("forbidden");
+  if (session.activeTurn || session.archivedAt) fail("conflict");
+  if (!(await mounted(space, modSpaceId))) {
+    if (busy) fail("conflict");
+    // Reject an old callback package before mounting anything in the user's workspace.
+    const guide = await client.space(modSpaceId).checkpoints.latest().files.get("AGENTS.md");
+    if (!guide || !(await guide.text()).includes("cobo-delivery-v1")) fail("forbidden");
+    await idle(client, space);
+    await space.mods.create({ mountSlug: "cobo", modSpaceId });
+    if (!(await mounted(space, modSpaceId))) fail("unavailable");
+  }
+  const { taskRunId } = await space.runCommand({
+    command: [
+      "test ! -e /mods/cobo/bin/cobo",
+      "grep -Fq cobo-delivery-v1 /mods/cobo/AGENTS.md",
+      "grep -Fq cobo-delivery-v1 /mods/cobo/.cohub/APPEND_SYSTEM.md",
+      "grep -Fq cobo-delivery-v1 /mods/cobo/.agents/skills/cobo-delivery/SKILL.md",
+    ].join(" && "),
+  });
+  const run = await client.tasks.wait(taskRunId, { timeoutMs: 60_000 });
+  if (
+    run.id !== taskRunId ||
+    run.spaceId !== space.id ||
+    run.status !== "completed" ||
+    (run.result &&
+      typeof run.result === "object" &&
+      "exitCode" in run.result &&
+      run.result.exitCode !== 0)
+  )
+    fail("unavailable");
+}

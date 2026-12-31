@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { open, unlink, type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { outputFilter } from "./cohub/output";
 import { fail } from "./errors";
 import type { Workspace } from "./service";
 
@@ -19,6 +20,7 @@ async function ingest(
   signal: AbortSignal,
   file?: FileHandle,
   limit = maxBytes,
+  chunks?: Buffer[],
 ) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(60_000)]);
   deadline.throwIfAborted();
@@ -33,6 +35,7 @@ async function ingest(
         if (size + chunk.byteLength > limit) fail("invalid_request");
         if (size < prefix.length) prefix.set(chunk.subarray(0, prefix.length - size), size);
         hash.update(chunk);
+        chunks?.push(Buffer.from(chunk));
         if (file) {
           let offset = 0;
           while (offset < chunk.byteLength) {
@@ -56,10 +59,20 @@ async function ingest(
   return { hash: hash.digest("hex"), size, prefix };
 }
 
-export async function artifactHash(ctx: Workspace, path: string) {
+export async function artifactHash(ctx: Workspace, path: string, turnId?: string) {
   reserve();
   try {
-    return (await ingest(ctx, path, ctx.signal)).hash;
+    if (ctx.feed.integration !== "agent") return (await ingest(ctx, path, ctx.signal)).hash;
+    const chunks: Buffer[] = [];
+    const { hash } = await ingest(ctx, path, ctx.signal, undefined, 2 * 1024 * 1024, chunks);
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks));
+    if (
+      !text.trim() ||
+      text.includes("\0") ||
+      outputFilter(ctx.db, ctx.userId, turnId)(text) !== text
+    )
+      fail("invalid_request");
+    return hash;
   } finally {
     active--;
   }

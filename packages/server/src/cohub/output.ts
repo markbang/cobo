@@ -6,7 +6,7 @@ const privateEnvelope =
 const privatePath =
   /(?:\b(?:https?:\/\/)?(?:api\.)?cohub\.live\b|\/(?:workspace|mods|configs)\b|(?<![\w./-])\/(?:tmp|home|root)\/|\/api\/(?:spaces|sessions|turns|mods|internal\/agent)\b|\.(?:cohub|agents)\b|(?<!\/api\/)bots\/|(?<!\/api\/bots\/[a-z0-9-]{2,32}\/)memory\/|(?:goals|deliverables)\/)[^\s"<>]*|\b(?:AGENTS\.md|bot\.json|memory\/entries\.json)\b/gi;
 const privateField =
-  /\b(?:CO(?:BO|HUB)_\w+|(?:(?:cohub|main|memory|source|target|report|mod)[_-]?)?(?:space|session|turn|cohub[_-]?user|cohub[_-]?cron[_-]?job)[_ -]?ids?|deliveryKey|worktree[_-]?(?:Path|Dir))\b(?:[=:： ]+(?:"[^"\n]*"?|[^\s"<>]*))?/gi;
+  /\b(?:CO(?:BO|HUB)_\w+|(?:(?:cohub|main|memory|source|target|report|mod)[_-]?)?(?:space|session|turn|cohub[_-]?user|cohub[_-]?cron[_-]?job)[_ -]?ids?|deliveryKey|deliveryPath|cobo-delivery-v1|worktree[_-]?(?:Path|Dir))\b(?:[=:： ]+(?:"[^"\n]*"?|[^\s"<>]*))?/gi;
 const platformHierarchy =
   /\b(?:Space|Session|Turn|Mod)(?:\s*[/→|]\s*(?:Space|Session|Turn|Mod)\b)+/g;
 

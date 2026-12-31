@@ -27,7 +27,7 @@ import { createLoop, updateLoop, webhookConfig } from "./loops";
 import { Service, type Environment, type Workspace } from "./service";
 import { memoryPath, updateMemory } from "./space-fs";
 import { createBot, ensureTeam, forBot, updateBot } from "./team";
-import { addMessage, send } from "./thread";
+import { addMessage, cardFor, send } from "./thread";
 import { acceptWebhook } from "./webhooks";
 
 const rawMessage = SendMessage.extend({ text: z.string() });
@@ -44,11 +44,6 @@ function owner(
     .get();
   if (!row) fail("not_found");
   return forBot(ctx, row.botId);
-}
-
-async function chat(ctx: Workspace, input: string | InteractionAction) {
-  if (ctx.feed.chatOnly) await ctx.space.checkSession(ctx.mainSessionId);
-  return send(ctx, input);
 }
 
 function publicFields(ctx: Workspace, values: object) {
@@ -109,6 +104,29 @@ export function createApiRuntime(env: Environment = process.env) {
       return value instanceof Response ? value : c.json(value);
     };
   }
+  async function submit(ctx: Workspace, c: Context, input: string | InteractionAction) {
+    const consent = c.req.header("x-cobo-allow-agent");
+    if (auth.integration === "agent") {
+      if (
+        consent !== ctx.userId ||
+        c.req.header("origin") !== auth.origin ||
+        !ctx.space.prepareAgent
+      )
+        fail("forbidden");
+      if (typeof input !== "string") cardFor(ctx, input.messageId, input.blockId);
+      const active = ctx.feed.snapshot().thread.filter((item) => item.status === "streaming");
+      if (active.some((item) => item.botId === ctx.botId)) fail("conflict");
+      await ctx.space.prepareAgent(
+        ctx.mainSessionId,
+        env.COBO_PLATFORM_MOD_SPACE_ID!.trim(),
+        !!active.length,
+      );
+    } else {
+      if (consent !== undefined) fail("conflict");
+      if (auth.direct) await ctx.space.checkSession(ctx.mainSessionId);
+    }
+    return send(ctx, input);
+  }
   const id = (c: Context) => parse(ProductId, c.req.param("id"));
   const slug = (c: Context) => parse(BotId, c.req.param("slug"));
   app.get(
@@ -151,14 +169,14 @@ export function createApiRuntime(env: Environment = process.env) {
         await demoArtifacts(ctx, readViewer(ctx.db, ctx.userId).preferences.locale);
         return ctx.feed.snapshot();
       }
-      return chat(ctx, text);
+      return submit(ctx, c, text);
     }),
   );
   app.post(
     "/interactions",
     product(async (ctx, c) => {
       const action = await body(c.req.raw, InteractionAction);
-      return chat(owner(ctx, messages, action.messageId), action);
+      return submit(owner(ctx, messages, action.messageId), c, action);
     }),
   );
   app.patch(
@@ -184,15 +202,7 @@ export function createApiRuntime(env: Environment = process.env) {
     }),
   );
   const runtime = { app, service, close: () => service.close() };
-  if (auth.direct) return runtime;
-
-  app.post("/webhooks/triggers/:triggerId", async (c) => {
-    await acceptWebhook(service, c.req.raw, parse(ProductId, c.req.param("triggerId")));
-    return c.json({ ok: true }, 202);
-  });
-  app.post("/internal/agent/:route", async (c) =>
-    c.json(await callback(service, c.req.raw, c.req.param("route"))),
-  );
+  if (auth.integration === "direct") return runtime;
   app.get(
     "/artifacts/:id",
     product((ctx, c) => openArtifact(owner(ctx, artifacts, id(c)), id(c), c.req.raw)),
@@ -200,6 +210,14 @@ export function createApiRuntime(env: Environment = process.env) {
   app.get(
     "/artifacts/:id/preview",
     product((ctx, c) => openArtifact(owner(ctx, artifacts, id(c)), id(c), c.req.raw, true)),
+  );
+  if (auth.direct) return runtime;
+  app.post("/webhooks/triggers/:triggerId", async (c) => {
+    await acceptWebhook(service, c.req.raw, parse(ProductId, c.req.param("triggerId")));
+    return c.json({ ok: true }, 202);
+  });
+  app.post("/internal/agent/:route", async (c) =>
+    c.json(await callback(service, c.req.raw, c.req.param("route"))),
   );
   for (const path of ["/memory", "/bots/:slug/memory"]) {
     const scope = (c: Context) => (path === "/memory" ? undefined : slug(c));

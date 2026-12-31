@@ -91,6 +91,12 @@ export async function serverOptions(
       if (path === "/api" || path.startsWith("/api/")) {
         if (request.method === "GET" && path === "/api/events") server.timeout(request, 0);
         if (request.method === "GET" && path === "/api/workbench") server.timeout(request, 180);
+        if (
+          request.method === "POST" &&
+          env.COBO_INTEGRATION === "agent" &&
+          (path === "/api/messages" || path === "/api/interactions")
+        )
+          server.timeout(request, 180);
         if (request.method === "POST" && path === "/api/internal/agent/artifact")
           server.timeout(request, 90);
         if (

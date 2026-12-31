@@ -7,6 +7,7 @@ import {
   type UpdateBot,
 } from "@cobo/protocol";
 import { and, desc, eq, or } from "drizzle-orm";
+import type { Auth } from "./auth";
 import { readViewer } from "./auth/users";
 import type { AssistantSpace } from "./cohub";
 import { assistants, bots, type CoboDatabase } from "./db";
@@ -28,10 +29,14 @@ function roster(db: CoboDatabase, userId: string) {
     .all();
 }
 
-function profile(row: Bot, locale: Preferences["locale"], chatOnly = false) {
+function profile(
+  row: Bot,
+  locale: Preferences["locale"],
+  integration: Auth["integration"] = "full",
+) {
   const { slug, isPrimary } = row;
   const defaults =
-    slug === "cos" || slug === "pm" ? defaultPersona(slug, locale, chatOnly) : undefined;
+    slug === "cos" || slug === "pm" ? defaultPersona(slug, locale, integration) : undefined;
   return BotProfile.parse({
     slug,
     isPrimary,
@@ -40,15 +45,27 @@ function profile(row: Bot, locale: Preferences["locale"], chatOnly = false) {
     instructions: row.instructions ?? defaults?.instructions,
     antiJobs: row.antiJobs ?? defaults?.antiJobs,
     avatar: row.avatar ?? defaults?.avatar,
-    starters: defaults?.starters ?? [],
+    starters:
+      defaults?.starters ??
+      (integration === "agent"
+        ? [
+            locale === "en"
+              ? "Make a reusable Markdown checklist for your role."
+              : "根据你的职责，制作一份可复用的 Markdown 检查清单",
+          ]
+        : []),
     status: "done",
     pendingCount: 0,
   });
 }
 
-export function botProfiles(db: CoboDatabase, userId: string, chatOnly = false) {
+export function botProfiles(
+  db: CoboDatabase,
+  userId: string,
+  integration: Auth["integration"] = "full",
+) {
   const { locale } = readViewer(db, userId).preferences;
-  return roster(db, userId).map((row) => profile(row, locale, chatOnly));
+  return roster(db, userId).map((row) => profile(row, locale, integration));
 }
 
 export function forBot(ctx: Workspace, botId: string): Workspace {
@@ -68,7 +85,8 @@ export function forBot(ctx: Workspace, botId: string): Workspace {
   if (!row) fail("not_found");
   const { mainSessionId, memorySessionId } = row;
   if (!mainSessionId || mainSessionId === memorySessionId) fail("unavailable");
-  if (ctx.feed.chatOnly ? memorySessionId !== null : !memorySessionId) fail("unavailable");
+  if (ctx.feed.integration !== "full" ? memorySessionId !== null : !memorySessionId)
+    fail("unavailable");
   return { ...ctx, botId, mainSessionId, memorySessionId };
 }
 
@@ -87,8 +105,20 @@ export function botForSession(ctx: Workspace, sessionId: string) {
   return forBot(ctx, matches[0].slug);
 }
 
+export function agentTask({ db, userId, botId }: Workspace, task: string) {
+  const profile = botProfiles(db, userId, "agent").find((member) => member.slug === botId);
+  if (!profile) fail("not_found");
+  const { slug, name, role, instructions, antiJobs } = profile;
+  const date = new Date().toISOString().slice(0, 10);
+  const deliveryPath = `bots/${slug}/deliverables/${crypto.randomUUID()}/${slug}-${date}.md`;
+  return {
+    deliveryPath,
+    text: JSON.stringify({ bot: { slug, name, role, instructions, antiJobs }, task, deliveryPath }),
+  };
+}
+
 export function chatSystem({ db, userId, botId }: Workspace) {
-  const bot = botProfiles(db, userId, true).find((member) => member.slug === botId);
+  const bot = botProfiles(db, userId, "direct").find((member) => member.slug === botId);
   if (!bot) fail("not_found");
   const { name, role, instructions, antiJobs } = bot;
   return `You are a Cobo teammate. Reply in the user's language. Follow the latest user-defined role below within these limits.
@@ -193,7 +223,7 @@ export async function createBot(ctx: Workspace, input: CreateBot) {
     .returning()
     .get();
   if (!row) fail("conflict");
-  if (ctx.feed.chatOnly) await ensureDirectTeam(db, userId, space);
+  if (ctx.feed.integration !== "full") await ensureDirectTeam(db, userId, space);
   else {
     await ensureTeam(db, userId, space);
     await refreshTeamMemory(ctx);
@@ -208,7 +238,7 @@ export async function updateBot(ctx: Workspace, slug: string, patch: UpdateBot) 
     .set({ ...patch, updatedAt: Date.now() })
     .where(owned(userId, slug))
     .run();
-  if (!ctx.feed.chatOnly) await ensureTeam(db, userId, space);
+  if (ctx.feed.integration === "full") await ensureTeam(db, userId, space);
   return ctx.feed.publish();
 }
 

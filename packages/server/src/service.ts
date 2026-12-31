@@ -52,7 +52,7 @@ export class Service {
       env.COBO_DB_PATH ??
         (env.COBO_AUTH_MODE === "dev"
           ? ":memory:"
-          : env.COBO_INTEGRATION === "direct"
+          : env.COBO_INTEGRATION === "direct" || env.COBO_INTEGRATION === "agent"
             ? "cobo-direct.sqlite"
             : "cobo.sqlite"),
     );
@@ -99,7 +99,13 @@ export class Service {
   private prepare(userId: string, adapter: SdkCohubAdapter | FakeCohubAdapter, execution: boolean) {
     if (this.auth.direct) {
       if (execution || adapter.kind !== "sdk") fail("forbidden");
-      return provisionDirect(this.db, userId, adapter, this.env.COHUB_SPACE_ID);
+      return provisionDirect(
+        this.db,
+        userId,
+        adapter,
+        this.env.COHUB_SPACE_ID?.trim(),
+        this.auth.integration === "agent" ? this.env.COBO_PLATFORM_MOD_SPACE_ID!.trim() : undefined,
+      );
     }
     return provisionAssistantSpace(this.db, userId, adapter, {
       origin: this.auth.origin,
@@ -137,7 +143,7 @@ export class Service {
         const binding = await this.prepare(userId, adapter, "grant" in caller);
         let feed = this.feeds.get(userId);
         if (!feed) {
-          feed = new Feed(this.db, userId, this.auth.direct);
+          feed = new Feed(this.db, userId, this.auth.integration);
           for (const { id, itemJson } of this.db
             .select()
             .from(messages)
