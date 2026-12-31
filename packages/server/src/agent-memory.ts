@@ -51,10 +51,11 @@ function decode(source: string | null): MemoryState | null {
 }
 
 type Scope = string | undefined;
+type ScopeSnapshot = { entries: MemoryEntry[]; forgotten: string[] };
 const forgotten = new WeakMap<Feed, Map<Scope, string[]>>();
 
 export function memorySnapshot({ feed, botId }: Workspace) {
-  const snapshot = new Map<Scope, { entries: MemoryEntry[]; forgotten: string[] }>();
+  const snapshot = new Map<Scope, ScopeSnapshot>();
   for (const scope of [undefined, botId]) {
     const hashes = forgotten.get(feed)?.get(scope);
     if (!hashes) continue;
@@ -145,12 +146,13 @@ export function changeAgentMemory(
   scope: string | undefined,
   op: MemoryOp,
   explicit: boolean,
-  guard?: (entries: MemoryEntry[], forgotten: string[]) => boolean,
+  expected?: ScopeSnapshot,
 ): Promise<void> {
   return ordered(ctx.feed, async () => {
     if (!scopes(ctx).includes(scope) || (scope !== undefined && scope !== ctx.botId))
       fail("forbidden");
-    if (!explicit && (op.action === "edit" || op.action === "forget")) fail("forbidden");
+    if (!explicit && op.action === "forget") fail("forbidden");
+    if (!explicit && op.action === "edit" && (!expected || scope !== ctx.botId)) fail("forbidden");
     const clean = outputFilter(ctx.db, ctx.userId);
     if (op.id !== undefined && clean(op.id, "product-id") !== op.id) fail("invalid_request");
     if (op.text !== undefined && (!safeMemoryText(op.text) || clean(op.text) !== op.text))
@@ -169,7 +171,17 @@ export function changeAgentMemory(
     // Validate the raw file on every MVCC attempt, before re-encoding can hide an oversized file.
     const result = await updateSpaceText(files, path, (file) => {
       const current = checked(file?.content ?? null);
-      if (guard && !guard(visible(current, scope, clean), current.forgotten)) return null;
+      if (expected) {
+        // Recheck every MVCC attempt. Only additions tolerate a concurrent append.
+        const entries = visible(current, scope, clean);
+        const compare =
+          op.action === "remember" ? entries.slice(0, expected.entries.length) : entries;
+        if (
+          !isDeepStrictEqual(expected.entries, compare) ||
+          !isDeepStrictEqual(expected.forgotten, current.forgotten)
+        )
+          return null;
+      }
       if (op.action === "edit" || op.action === "forget") {
         const target = visible(current, scope, clean).find((entry) => entry.id === op.id);
         if (!target) fail("not_found");

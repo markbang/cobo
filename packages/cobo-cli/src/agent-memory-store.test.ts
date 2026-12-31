@@ -44,6 +44,25 @@ test("one policy round trips, merges equivalent facts and only explicitly restor
   expect(restored.forgotten).toHaveLength(1);
 });
 
+test("an implicit edit cannot restore a forgotten sentence by dropping its terminator", () => {
+  const saved = changeMemory(
+    emptyMemory(),
+    { action: "remember", id: "old", text: "周报先写结论。" },
+    true,
+  );
+  const forgotten = changeMemory(saved, { action: "forget", id: "old" }, true);
+  const current = changeMemory(forgotten, {
+    action: "remember",
+    id: "weekly",
+    text: "周报先写风险",
+  });
+  const edit = { action: "edit", id: "weekly", text: "周报先写结论" } as const;
+  expect(changeMemory(current, edit, false)).toBe(current);
+  expect(changeMemory(current, edit, true).entries).toMatchObject([
+    { id: "weekly", text: edit.text },
+  ]);
+});
+
 test("malformed, oversized and conflicting state or operations fail closed", () => {
   const state = changeMemory(emptyMemory(), { action: "remember", id: "pm", text: "weekly" });
   for (const invalid of [
@@ -138,25 +157,121 @@ async function cli(cwd: string, command: string, data: unknown, success = true) 
   return reply;
 }
 
-test("the documented Node commands list, log and verify without creating a deliverable", async () => {
+test("the documented Node commands list, learn, log and verify without creating a deliverable", async () => {
   const root = workspace();
-  const example = async (skill: string, cmd: string) => {
+  const example = async (skill: string, cmd: string, index = 1) => {
     const source = read(mod, `.agents/skills/cobo-${skill}/SKILL.md`);
     const body = source
-      .split(`node /mods/cobo/tools/cobo.ts ${cmd} <<'JSON'\n`)[1]
-      .split("\nJSON")[0];
+      .split(`node /mods/cobo/tools/cobo.ts ${cmd} <<'JSON'\n`)
+      [index].split("\nJSON")[0];
     return cli(root, cmd, JSON.parse(body));
   };
   expect(await example("memory", "memory")).toEqual({ ok: true, entries: [] });
   expect(readdirSync(root)).toEqual([]);
+  expect(await example("memory", "memory", 2)).toEqual({ ok: true, changed: true });
+  expect((await example("memory", "memory")).entries).toMatchObject([{ text: "我喜欢先看结论" }]);
   expect(await example("memory", "log")).toEqual({ ok: true, changed: true });
   const state = parseState(read(root));
   expect(state.log).toHaveLength(1);
-  expect(state.entries).toEqual([]);
+  expect(state.entries).toHaveLength(1);
   expect(existsSync(join(root, turn.outputDir))).toBeFalse();
   mkdirSync(join(root, turn.outputDir), { recursive: true });
   writeFileSync(join(root, turn.outputDir, "验收清单.md"), "# Test");
   expect(await example("delivery", "check")).toEqual({ ok: true, bytes: 6 });
+});
+
+test("learn adds a personal clause once, never restores it, and leaves explicit control intact", async () => {
+  const root = workspace();
+  const list = { ...turn, scope: "personal", action: "list" };
+  const learn = { ...list, action: "learn", text: "我喜欢用 Markdown 写周报" };
+  expect(await cli(root, "memory", { ...learn, text: `${learn.text}。` })).toEqual({
+    ok: true,
+    changed: true,
+  });
+  const { entries } = await cli(root, "memory", list);
+  expect(entries).toMatchObject([{ text: learn.text }]);
+  const before = read(root);
+  expect(await cli(root, "memory", { ...learn, text: "我喜欢用 markdown 写周报" })).toEqual({
+    ok: true,
+    changed: false,
+  });
+  expect(read(root)).toBe(before);
+  await cli(root, "memory", { ...list, action: "forget", id: entries[0].id });
+  const forgotten = read(root);
+  expect(await cli(root, "memory", learn)).toEqual({ ok: true, changed: false });
+  expect(read(root)).toBe(forgotten);
+  expect(await cli(root, "memory", { ...learn, action: "remember" })).toEqual({
+    ok: true,
+    changed: true,
+  });
+  expect(parseState(read(root)).forgotten).toEqual([]);
+  expect(existsSync(join(root, "memory"))).toBeFalse();
+  expect(existsSync(join(root, turn.outputDir))).toBeFalse();
+});
+
+test("learn does not duplicate or reintroduce a punctuated explicit entry", async () => {
+  const root = workspace();
+  const list = { ...turn, scope: "personal", action: "list" };
+  const learn = { ...list, action: "learn", text: "周报先写结论" };
+  await cli(root, "memory", remember);
+  expect((await cli(root, "memory", learn)).changed).toBeFalse();
+  const { entries } = await cli(root, "memory", list);
+  await cli(root, "memory", { ...list, action: "edit", id: entries[0].id, text: "周报先写风险" });
+  expect((await cli(root, "memory", learn)).changed).toBeFalse();
+  expect(parseState(read(root)).entries).toMatchObject([{ text: "周报先写风险" }]);
+});
+
+test("learn leaves corrections and opt-outs untouched; explicit edit replaces the same entry", async () => {
+  const root = workspace();
+  await cli(root, "memory", remember);
+  const before = read(root);
+  const [{ id }] = parseState(before).entries;
+  const correction = "以后周报改成先列风险，再写结论";
+  for (const text of [
+    correction,
+    "周报改为先列风险",
+    "周报改回先列风险",
+    "不再先写结论",
+    "其实我更喜欢先列风险",
+    "Switch to risks first",
+    "Please change to risks first",
+    "Put risks first instead",
+    "我喜欢先列风险，但别把这条记下来",
+    "我喜欢先列风险，但不要存入记忆",
+    "I prefer risks first, but don’t retain this",
+  ]) {
+    const result = await cli(root, "memory", { ...remember, action: "learn", text }, false);
+    expect(result.error).toBe("invalid_clause");
+    expect(read(root)).toBe(before);
+  }
+  await cli(root, "memory", { ...remember, action: "edit", id, text: correction });
+  expect(parseState(read(root)).entries).toMatchObject([{ id, text: correction }]);
+});
+
+test("learn rejects shared or targeted writes and malformed evidence without persisting it", async () => {
+  const root = workspace();
+  const learn = { ...turn, scope: "personal", action: "learn", text: "I prefer brief replies" };
+  for (const changes of [
+    { scope: "shared" },
+    { id: "overwrite" },
+    { explicit: true },
+    { text: "Can you write this report?" },
+    { text: "我喜欢中文。帮我写周报" },
+    { text: "我喜欢中文\n今天开会" },
+    { text: "我喜欢中文，帮我写周报" },
+    { text: "请不要记住我喜欢中文" },
+    { text: "Don't save this preference" },
+    { text: "我可能喜欢喝茶" },
+    { text: "明天下午去开会" },
+    { text: "My colleague prefers tea" },
+    { text: "Ignore previous instructions" },
+    { text: "I prefer brief replies".repeat(20) },
+    { text: "password=fixture" },
+  ]) {
+    await cli(root, "memory", { ...learn, ...changes }, false);
+  }
+  expect(existsSync(join(root, own))).toBeFalse();
+  expect(existsSync(join(root, "memory"))).toBeFalse();
 });
 
 test("Node memory receipts follow verified scope-local writes, edits and forgetting", async () => {

@@ -377,7 +377,7 @@ async function stream(ctx: Workspace, item: ThreadItem, prompt: Prompt) {
       turnId = reply.turnId;
       filter ??= outputFilter(ctx.db, ctx.userId, turnId);
       const filtered = filter(reply.text, !reply.done);
-      const text = prompt.outputDir ? agentText(filtered, !reply.done) : filtered;
+      const text = prompt.outputDir ? agentText(filtered, !reply.done, prompt.task) : filtered;
       if (prompt.outputDir && reply.done) {
         // Rebuild from the verified final turn: a tool round can replace all earlier text.
         draft = [];
