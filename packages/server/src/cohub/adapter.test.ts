@@ -153,7 +153,11 @@ function offlineSdk(foreign?: "mount" | "session" | "setup") {
           return Response.json({ mode: "repeat", cronJobId: "job" });
         }
         expect(body.clientMessageId).toBe("product-id");
-        return Response.json({ mode: "immediate", turn: { ...turn, status: "running" } });
+        return Response.json({
+          mode: "immediate",
+          session: { id: sessionId, spaceId },
+          turn: { ...turn, status: "running" },
+        });
       }
       case "GET /api/cron-jobs":
         if (!jobs.length) observed.cronChecks++;

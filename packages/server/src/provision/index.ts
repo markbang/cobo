@@ -1,12 +1,14 @@
 import { HttpError } from "@neta-art/cohub";
 import { eq } from "drizzle-orm";
-import type { AssistantSpace, CohubAdapter, CronJob, CronSpec } from "../cohub";
-import { assistants, loops, type CoboDatabase } from "../db";
+import type { AssistantSpace, CohubAdapter, CronJob, CronSpec, FakeCohubAdapter } from "../cohub";
+import { assistants, bots, loops, type CoboDatabase } from "../db";
 import { fail, unwrap } from "../errors";
 import { notify } from "../feed";
+import { changePaths } from "../loop-paths";
 import { parseMemory, updateMemory, updateSpaceText } from "../space-fs";
+import { ensureTeam } from "../team";
 import { verifyHookDelivery } from "./delivery";
-import { installHooks, trustedOrigin } from "./hooks";
+import { installHooks, trustedOrigin, type HookTrigger } from "./hooks";
 
 export { generateHooks, installHooks, type HookTrigger } from "./hooks";
 
@@ -15,11 +17,13 @@ export type AssistantBinding = {
   mainSessionId?: string | null;
   memorySessionId?: string | null;
 };
+type Schedule = Omit<CronJob, "sessionId"> & { sessionId: string };
 export type ProvisionOptions = {
   origin: string;
   modSpaceId?: string;
   binding?: AssistantBinding;
-  schedules?: Omit<CronJob, "sessionId">[];
+  schedules?: (Omit<CronJob, "sessionId"> & { sessionId?: string })[];
+  triggers?: HookTrigger[];
   saveBinding?: (binding: AssistantBinding) => void | Promise<void>;
 };
 
@@ -43,9 +47,11 @@ export async function ensureCoboModMounted(space: AssistantSpace, modSpaceId: st
     throw new Error("Cobo mount verification failed");
 }
 
-const instructions = `You are Cobo, one personal assistant. Reply in the user's language.
-Keep internal workspace details private. Use memory/entries.json for durable preferences,
-goals/ for ongoing tasks, and deliverables/ for finished work. Follow the Cobo CLI instructions
+const instructions = `You are a member of the user's Cobo team. Reply in the user's language.
+Read your assigned bots/<slug>/AGENTS.md for your role and anti-jobs. Keep internal details private.
+Use shared memory/entries.json for common preferences and your own bots/<slug>/ subtree
+for specialist memory, goals and deliverables. Only cos may use legacy root goals/ and deliverables/.
+Follow the Cobo CLI instructions
 for controlled writes and callbacks. Never expose credentials or claim unverified results.
 Before asking for choices or delivering files, read /mods/cobo/.agents/skills/cobo-delivery/SKILL.md.
 Use one localized v1 interaction-json block with Markdown fallback per question, not a second CLI
@@ -84,11 +90,16 @@ export async function provisionAssistant(adapter: CohubAdapter, options: Provisi
     if (!file) throw new Error("Workspace initialization readback failed");
     if (path === "memory/entries.json") parseMemory(file.content);
   }
-  await installHooks(space, origin);
+  await installHooks(space, origin, options.triggers);
   await verifyHookDelivery(space.files, origin);
   const jobs = await space.listCronJobs();
   for (const schedule of options.schedules ?? []) {
-    checkCron(jobs, schedule.id, { ...schedule, sessionId: mainSessionId }, schedule.enabled);
+    checkCron(
+      jobs,
+      schedule.id,
+      { ...schedule, sessionId: schedule.sessionId ?? mainSessionId },
+      schedule.enabled,
+    );
   }
   return { space, spaceId, mainSessionId, memorySessionId };
 }
@@ -126,18 +137,61 @@ export async function createVerifiedCron(
   return verifyCron(space, id, spec);
 }
 
-export const SETUP_VERSION = 3;
+export const SETUP_VERSION = 4;
 
-function expectedSchedules(db: CoboDatabase, userId: string) {
-  const schedules: Omit<CronJob, "sessionId">[] = [];
+function expectedLoops(db: CoboDatabase, userId: string) {
+  const sessions = new Map(
+    db
+      .select()
+      .from(bots)
+      .where(eq(bots.userId, userId))
+      .all()
+      .map((bot) => [bot.slug, bot.mainSessionId]),
+  );
+  const schedules: Schedule[] = [];
+  const triggers: HookTrigger[] = [];
   for (const loop of db.select().from(loops).where(eq(loops.userId, userId)).all()) {
     const { cohubCronJobId: id, triggerJson: trigger, scheduleCron, timezone, enabled } = loop;
+    if (trigger.kind === "change" && enabled) {
+      if (loop.hookName !== `trigger-${loop.id}`) fail("conflict");
+      triggers.push({
+        id: loop.id,
+        event: "space.fs.changed",
+        paths: changePaths(loop.botId, trigger.source),
+      });
+    }
     if (trigger.kind !== "schedule") continue;
-    if (!id || scheduleCron !== trigger.cron || timezone !== trigger.timezone)
+    const sessionId = sessions.get(loop.botId);
+    if (!id || !sessionId || scheduleCron !== trigger.cron || timezone !== trigger.timezone)
       throw new Error("Invalid cron binding");
-    schedules.push({ id, cronExpression: scheduleCron, timezone, enabled });
+    schedules.push({ id, sessionId, cronExpression: scheduleCron, timezone, enabled });
   }
-  return schedules;
+  return { schedules, triggers };
+}
+
+// Offline files and turns are ephemeral. Restore only handles backed by durable product rows.
+export function reopenOffline(
+  db: CoboDatabase,
+  userId: string,
+  adapter: FakeCohubAdapter,
+  origin: string,
+) {
+  const owner = eq(assistants.userId, userId);
+  const row = db.select().from(assistants).where(owner).get();
+  if (!row?.cohubSpaceId || row.spaceState === "migrating" || row.setupVersion > SETUP_VERSION)
+    return;
+  const sessions = db
+    .select()
+    .from(bots)
+    .where(eq(bots.userId, userId))
+    .all()
+    .flatMap((bot) => [bot.mainSessionId, bot.memorySessionId])
+    .filter((id): id is string => !!id);
+  adapter.restore(row.cohubSpaceId, origin, {
+    sessions,
+    jobs: expectedLoops(db, userId).schedules,
+  });
+  db.update(assistants).set({ spaceState: "provisioning" }).where(owner).run();
 }
 
 type SetupOptions = Pick<ProvisionOptions, "origin" | "modSpaceId"> & { execution: boolean };
@@ -163,8 +217,11 @@ export async function provisionAssistantSpace(
     row.memorySessionId &&
     row.mainSessionId !== row.memorySessionId
   ) {
+    const space = await adapter.getSpace(row.cohubSpaceId);
+    if (!options.execution) await ensureTeam(db, userId, space);
     return {
-      space: await adapter.getSpace(row.cohubSpaceId),
+      space,
+      spaceId: space.id,
       mainSessionId: row.mainSessionId,
       memorySessionId: row.memorySessionId,
     };
@@ -197,7 +254,7 @@ async function configure(
   const result = await provisionAssistant(adapter, {
     origin: options.origin,
     modSpaceId: options.modSpaceId,
-    schedules: expectedSchedules(db, userId),
+    ...expectedLoops(db, userId),
     binding: row?.cohubSpaceId
       ? {
           spaceId: row.cohubSpaceId,
@@ -212,7 +269,8 @@ async function configure(
         .run();
     },
   });
-  if (adapter.kind === "fake" && !row?.setupVersion) {
+  await ensureTeam(db, userId, result.space, true);
+  if (adapter.kind === "fake" && !row?.cohubSpaceId && !row?.setupVersion) {
     unwrap(
       await updateMemory(result.space.files, (current) =>
         current.length

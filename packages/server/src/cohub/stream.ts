@@ -35,7 +35,13 @@ export async function* streamReply(space: Space, input: Prompt): AsyncGenerator<
     compactFirst,
     content: [{ type: "text", text: input.text }],
   });
-  if (result.mode !== "immediate" || result.turn.sessionId !== sessionId) {
+  if (
+    result.mode !== "immediate" ||
+    !result.turn.id ||
+    result.turn.sessionId !== sessionId ||
+    result.session.id !== sessionId ||
+    result.session.spaceId !== space.id
+  ) {
     throw new Error("Assistant prompt was not accepted in the requested session");
   }
   const turnId = result.turn.id;
