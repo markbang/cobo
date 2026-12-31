@@ -1,0 +1,123 @@
+.panel-owner,
+.panel-scope label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.875rem;
+  font-weight: 550;
+}
+.panel-scope {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  padding: 4px;
+  border-radius: calc(var(--radius) + 4px);
+  background: var(--soft);
+}
+.panel-scope label {
+  position: relative;
+  justify-content: center;
+  min-block-size: 44px;
+  padding: 6px 10px;
+  border-radius: var(--radius);
+  color: var(--muted);
+  cursor: pointer;
+}
+.panel-scope bdi {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.panel-scope .panel-owner > span {
+  flex: none;
+}
+.panel-scope input[type="radio"] {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  inline-size: 100%;
+  block-size: 100%;
+  min-block-size: 44px;
+  opacity: 0;
+  cursor: inherit;
+}
+.panel-scope label:has(:checked) {
+  color: var(--accent);
+  background: var(--surface);
+}
+.panel-scope label:has(:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+@media (forced-colors: active) {
+  .panel-scope label:has(:checked) {
+    border: 2px solid Highlight;
+  }
+}
+
+.panel-decision .decision {
+  padding: 16px;
+  border-radius: calc(var(--radius) + 16px);
+}
+.panel-update {
+  margin-block-start: 20px;
+}
+.panel-update .row {
+  min-block-size: 44px;
+  gap: 2px;
+  flex-wrap: wrap;
+}
+.panel-update > .panel-owner,
+.panel-loop > .panel-owner,
+.panel-file > .row,
+.panel-decision > .panel-owner {
+  margin-block-end: 10px;
+}
+.panel-file > .row {
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+.panel-file .artifact {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+.panel-file .artifact > button {
+  padding: 10px 12px;
+  gap: 10px;
+  text-align: start;
+}
+.panel-file .artifact > button[aria-expanded="true"] > svg:last-child {
+  rotate: 180deg;
+}
+.panel-file .artifact-inline {
+  block-size: min(22rem, 42dvh);
+  margin: 4px 12px 12px;
+}
+.panel-notes:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  gap: inherit;
+}
+.panel-notes > button {
+  align-self: start;
+}
+.panel-notes .note + .row {
+  margin-block-start: 4px;
+}
+.panel-notes:has(> form) .empty {
+  display: none;
+}
+
+dialog:has(.panel-scope, .panel-updates, .panel-settings) button {
+  min-block-size: 44px !important;
+  min-inline-size: 44px !important;
+}
+:is(.panel-settings, .panel-loop) .toggle {
+  width: 64px;
+  margin-inline-end: -8px;
+  border: 8px solid transparent;
+  border-radius: 32px;
+  background-clip: padding-box;
+}
+:is(.panel-settings, .panel-loop) .toggle::after {
+  content: none;
+}

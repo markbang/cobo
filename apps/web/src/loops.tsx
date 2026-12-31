@@ -3,12 +3,13 @@ import { Button, Toggle } from "@cobo/ui";
 import { CalendarClock, Play, Plus } from "lucide-react";
 import { useId, useState } from "react";
 import { useAction, useCobo } from "./connection";
+import { Owner, PanelScope, useEditorTrigger, type Scope } from "./feed";
 import { LatestRun } from "./loop-run";
 import { WebhookSetup } from "./loop-webhook";
 import { schedule, scheduleLabel, type schedules } from "./model";
 import "./loops.css";
 
-function Loop({ loop }: { loop: LoopSpec }) {
+function Loop({ loop, team }: { loop: LoopSpec; team: boolean }) {
   const { t, locale } = useCobo();
   const { api, busy, run, error } = useAction();
   const heading = useId();
@@ -20,7 +21,8 @@ function Loop({ loop }: { loop: LoopSpec }) {
         ? t("交付物变更时", "When deliverables change")
         : scheduleLabel(trigger, locale);
   return (
-    <article className="loop" aria-labelledby={heading}>
+    <article className="loop panel-loop" aria-labelledby={heading}>
+      {team && <Owner botId={loop.botId} />}
       <div className="row">
         <div>
           <h2 id={heading}>{loop.title}</h2>
@@ -54,7 +56,7 @@ function Loop({ loop }: { loop: LoopSpec }) {
 }
 
 function NewLoop({ close }: { close: () => void }) {
-  const { t } = useCobo();
+  const { t, botId } = useCobo();
   const { api, busy, run, error } = useAction();
   const [kind, setKind] = useState<HookTriggerSpec["kind"]>("schedule");
   const [title, setTitle] = useState("");
@@ -77,7 +79,7 @@ function NewLoop({ close }: { close: () => void }) {
         } else if (kind === "change") {
           trigger = { kind, source: data.get("source") === "memory" ? "memory" : "deliverables" };
         } else trigger = { kind };
-        if (await run(() => api.createLoop({ title, trigger }))) close();
+        if (await run(() => api.createLoop({ title, trigger, botId }))) close();
       }}
     >
       <label>
@@ -156,15 +158,27 @@ function NewLoop({ close }: { close: () => void }) {
 }
 
 export function Loops() {
-  const { t, snapshot } = useCobo();
+  const { botId } = useCobo();
+  return <BotLoops key={botId} />;
+}
+
+function BotLoops() {
+  const { t, snapshot, botId } = useCobo();
+  const [scope, setScope] = useState<Scope>("bot");
+  const team = scope === "team";
   const [adding, setAdding] = useState(false);
-  const loops = snapshot!.loops;
+  const opener = useEditorTrigger(adding);
+  const loops = snapshot!.loops.filter((loop) => team || (loop.botId ?? "cos") === botId);
   return (
     <>
+      <PanelScope value={scope} onChange={setScope} />
       {adding ? (
-        <NewLoop close={() => setAdding(false)} />
+        <>
+          {team && <Owner botId={botId} />}
+          <NewLoop close={() => setAdding(false)} />
+        </>
       ) : (
-        <Button tone="soft" onClick={() => setAdding(true)}>
+        <Button ref={opener} tone="soft" onClick={() => setAdding(true)}>
           <Plus size={18} />
           {t("新建盯办", "New loop")}
         </Button>
@@ -179,7 +193,7 @@ export function Loops() {
         </p>
       )}
       {loops.map((loop) => (
-        <Loop key={loop.id} loop={loop} />
+        <Loop key={loop.id} loop={loop} team={team} />
       ))}
     </>
   );
