@@ -7,8 +7,18 @@ import {
 } from "@cobo/protocol";
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { readViewer } from "./auth";
-import { artifacts, decisions, loops, messages, notifications, type CoboDatabase } from "./db";
+import { outputFilter } from "./cohub/output";
+import {
+  artifacts,
+  decisions,
+  handoffs,
+  loops,
+  messages,
+  notifications,
+  type CoboDatabase,
+} from "./db";
 import { fail } from "./errors";
+import { botProfiles } from "./team";
 
 export function notify(db: CoboDatabase, input: Omit<typeof notifications.$inferInsert, "id">) {
   const { userId, collapseKey } = input;
@@ -24,12 +34,60 @@ export function notify(db: CoboDatabase, input: Omit<typeof notifications.$infer
     .where(
       and(
         eq(notifications.userId, userId),
+        eq(notifications.botId, inserted.botId),
         eq(notifications.collapseKey, collapseKey),
         isNull(notifications.readAt),
         sql`${notifications.id} <> ${id}`,
       ),
     )
     .run();
+}
+
+function workload(state: WorkbenchSnapshot) {
+  const profiles = new Map(state.bots?.map((bot) => [bot.slug, bot]));
+  const last = new Map<string, number>();
+  function record(slug: string, at: number, failed: boolean, active?: "thinking" | "working") {
+    const bot = profiles.get(slug);
+    if (!bot || bot.status === "working") return;
+    if (active) bot.status = active;
+    else if (bot.status !== "thinking" && at >= (last.get(slug) ?? 0)) {
+      bot.status = failed ? "error" : "done";
+      last.set(slug, at);
+    }
+  }
+  for (const item of state.thread) {
+    if (item.role !== "assistant") continue;
+    const active =
+      item.status === "streaming" ? (item.parts.length ? "working" : "thinking") : undefined;
+    record(item.botId!, item.createdAt, item.status === "failed", active);
+  }
+  for (const transfer of state.handoffs ?? []) {
+    for (const slug of [transfer.fromBotId, transfer.toBotId])
+      record(
+        slug,
+        transfer.updatedAt,
+        transfer.status === "failed",
+        transfer.status === "running" ? "working" : undefined,
+      );
+  }
+  for (const loop of state.loops) {
+    const status = loop.lastRun?.status;
+    if (status)
+      record(
+        loop.botId!,
+        loop.lastTriggeredAt ?? 0,
+        status === "failed",
+        status === "received" || status === "submitted" ? "working" : undefined,
+      );
+  }
+  for (const decision of state.decisions) {
+    const bot = profiles.get(decision.botId!);
+    if (bot && decision.status === "pending") {
+      bot.pendingCount++;
+      if (bot.status === "done") bot.status = "waiting";
+    }
+  }
+  return state;
 }
 
 type Frame = { id: number; bytes: Uint8Array };
@@ -40,6 +98,7 @@ function frame(id: number, event: WorkbenchEvent): Frame {
 
 export class Feed {
   private cursor = Date.now() * 1000;
+  memoryLoaded = false;
   private memory: MemoryEntry[] = [];
   private history: Frame[] = [];
   private size = 0;
@@ -53,9 +112,26 @@ export class Feed {
   snapshot(cursor = this.cursor) {
     const { db, userId } = this;
     const viewer = readViewer(db, userId);
-    return WorkbenchSnapshot.parse({
+    const state = WorkbenchSnapshot.parse({
       cursor,
       viewer,
+      bots: botProfiles(db, userId),
+      handoffs: db
+        .select({
+          id: handoffs.id,
+          fromBotId: handoffs.fromBotId,
+          toBotId: handoffs.toBotId,
+          goal: handoffs.goal,
+          status: handoffs.status,
+          report: handoffs.report,
+          artifactIds: handoffs.artifactIds,
+          createdAt: handoffs.createdAt,
+          updatedAt: handoffs.updatedAt,
+        })
+        .from(handoffs)
+        .where(eq(handoffs.userId, userId))
+        .orderBy(handoffs.createdAt, sql`rowid`)
+        .all(),
       memory: this.memory,
       thread: db
         .select()
@@ -63,33 +139,36 @@ export class Feed {
         .where(eq(messages.userId, userId))
         .orderBy(messages.createdAt, sql`rowid`)
         .all()
-        .map((row) => row.itemJson),
+        .map(({ itemJson, id, botId }) => ({ ...itemJson, id, botId })),
       decisions: db
         .select()
         .from(decisions)
         .where(eq(decisions.userId, userId))
         .orderBy(desc(decisions.createdAt))
         .all()
-        .map(({ id, messageId, blockId, kind, title, optionsJson, status, resolutionJson }) => {
-          const card = { id, messageId, blockId, title, status, optionId: null };
-          if (!Array.isArray(optionsJson))
-            return { ...card, kind, ...optionsJson, options: [], confirmation: resolutionJson };
-          return {
-            ...card,
-            ...(kind === "decision" ? {} : { kind }),
-            options: optionsJson,
-            ...(kind === "multi" ? { optionIds: null } : {}),
-            ...resolutionJson,
-          };
-        }),
+        .map(
+          ({ id, botId, messageId, blockId, kind, title, optionsJson, status, resolutionJson }) => {
+            const card = { id, botId, messageId, blockId, title, status, optionId: null };
+            if (!Array.isArray(optionsJson))
+              return { ...card, kind, ...optionsJson, options: [], confirmation: resolutionJson };
+            return {
+              ...card,
+              ...(kind === "decision" ? {} : { kind }),
+              options: optionsJson,
+              ...(kind === "multi" ? { optionIds: null } : {}),
+              ...resolutionJson,
+            };
+          },
+        ),
       notifications: db
         .select()
         .from(notifications)
         .where(eq(notifications.userId, userId))
         .orderBy(desc(notifications.createdAt), sql`rowid desc`)
         .all()
-        .map(({ id, title, delivery, createdAt, readAt }) => ({
+        .map(({ id, botId, title, delivery, createdAt, readAt }) => ({
           id,
+          botId,
           title,
           delivery: viewer.preferences.notifications ? delivery : "silent",
           createdAt,
@@ -101,8 +180,9 @@ export class Feed {
         .where(eq(loops.userId, userId))
         .orderBy(desc(loops.createdAt), sql`rowid desc`)
         .all()
-        .map(({ id, title, enabled, triggerJson, lastTriggeredAt, runJson }) => ({
+        .map(({ id, botId, title, enabled, triggerJson, lastTriggeredAt, runJson }) => ({
           id,
+          botId,
           title,
           enabled,
           trigger: triggerJson,
@@ -114,13 +194,32 @@ export class Feed {
         .from(artifacts)
         .where(eq(artifacts.userId, userId))
         .all()
-        .map(({ id, path, mime }) => ({ id, name: path.split("/").at(-1), mime })),
+        .map(({ id, botId, path, mime }) => ({ id, botId, name: path.split("/").at(-1), mime })),
     });
+    return workload(state);
+  }
+
+  setMemoryScope(botId: string | undefined, entries: MemoryEntry[]) {
+    const scopes = [undefined, ...botProfiles(this.db, this.userId).map((bot) => bot.slug)];
+    this.setMemory(
+      scopes.flatMap((scope) =>
+        scope === botId
+          ? botId
+            ? entries.map((entry) => ({ ...entry, botId }))
+            : entries
+          : this.memory.filter((entry) => entry.botId === scope),
+      ),
+    );
   }
 
   setMemory(entries: MemoryEntry[]) {
-    if (JSON.stringify(entries) === JSON.stringify(this.memory)) return;
-    this.memory = entries;
+    this.memoryLoaded = true;
+    const clean = outputFilter(this.db, this.userId);
+    const visible = entries
+      .filter((entry) => clean(entry.id) === entry.id)
+      .map((entry) => ({ ...entry, text: clean(entry.text).slice(0, 8192) }));
+    if (JSON.stringify(visible) === JSON.stringify(this.memory)) return;
+    this.memory = visible;
     this.publish();
   }
 

@@ -5,10 +5,10 @@ import { FakeCohubAdapter, SdkCohubAdapter, type AssistantSpace, type CohubAdapt
 import { messages, openDatabase, type CoboDatabase } from "./db";
 import { demoCards } from "./demo-cards";
 import { tickOffline } from "./demo-loops";
-import { unwrap } from "./errors";
+import { fail } from "./errors";
 import { Feed } from "./feed";
-import { provisionAssistantSpace } from "./provision";
-import { readMemory } from "./space-fs";
+import { provisionAssistantSpace, reopenOffline } from "./provision";
+import { refreshTeamMemory } from "./team";
 import { createRelay, webhookKeys } from "./webhooks";
 
 export type Environment = Record<string, string | undefined>;
@@ -16,6 +16,7 @@ type Execution = NonNullable<ReturnType<Auth["readExecution"]>>;
 export type Workspace = {
   db: CoboDatabase;
   userId: string;
+  botId: string;
   feed: Feed;
   space: AssistantSpace;
   origin: string;
@@ -108,6 +109,8 @@ export class Service {
       fake = new FakeCohubAdapter(caller.cohubUserId, ({ text }) =>
         demo(text, readViewer(this.db, userId).preferences.locale),
       );
+      if ("grant" in caller) fail("unavailable");
+      reopenOffline(this.db, userId, fake, this.auth.origin);
       this.fakes.set(userId, fake);
     }
     return fake;
@@ -140,6 +143,7 @@ export class Service {
   async run<T>(
     caller: Principal | Execution,
     work: (workspace: Workspace) => Promise<T> | T,
+    refreshMemory = false,
   ): Promise<T> {
     const { userId } = caller;
     const run = async () => {
@@ -164,9 +168,9 @@ export class Service {
           }
           this.feeds.set(userId, feed);
         }
-        if (!("grant" in caller)) feed.setMemory(unwrap(await readMemory(binding.space.files)));
-        return await work({
+        const ctx: Workspace = {
           ...binding,
+          botId: "cos",
           userId,
           feed,
           db: this.db,
@@ -181,7 +185,10 @@ export class Service {
             this.jobs.add(job);
             void job.catch(() => {}).finally(() => this.jobs.delete(job));
           },
-        });
+        };
+        if (!("grant" in caller) && (!feed.memoryLoaded || refreshMemory))
+          await refreshTeamMemory(ctx);
+        return await work(ctx);
       } finally {
         if (!deferred) await adapter.close();
       }

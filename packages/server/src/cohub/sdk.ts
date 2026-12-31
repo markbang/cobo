@@ -43,6 +43,14 @@ async function probe(client: CohubClient, space: Space, hooks: ReadonlyMap<strin
   await runChecks(client, space, checks);
 }
 
+function conversationText(prompt: string) {
+  const match = /^\[cobo-runtime:[a-z0-9-]+\] [^\n]+\n\[cobo-user\] (.+)$/s.exec(prompt);
+  if (!match) return prompt;
+  const text: unknown = JSON.parse(match[1]);
+  if (typeof text !== "string") throw new Error("Invalid user turn");
+  return text;
+}
+
 function bind(client: CohubClient, space: Space): AssistantSpace {
   const listCronJobs = async () => {
     const { jobs } = await client.cronJobs.list(space.id);
@@ -106,7 +114,7 @@ function bind(client: CohubClient, space: Space): AssistantSpace {
       if (!SETTLED_TURN_STATUSES.some((status) => status === turn.status))
         throw new Error("Turn not settled yet");
       if (!isAgentTurn(turn) || turn.intent === "compact") return null;
-      const prompt = turn.userText ?? textOf(turn.userContent);
+      const prompt = conversationText(turn.userText ?? textOf(turn.userContent));
       if (turn.status !== "completed") return { prompt, text: "", failed: true };
       return {
         prompt,

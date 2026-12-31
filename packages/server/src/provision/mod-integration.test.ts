@@ -17,7 +17,7 @@ import { InteractionParser } from "@cobo/protocol";
 import { createCohubClient } from "@neta-art/cohub";
 import { parse } from "yaml";
 import { SdkCohubAdapter } from "../cohub";
-import { assistants, openDatabase, users } from "../db";
+import { assistants, bots, openDatabase, userPreferences, users } from "../db";
 import { verifyHookDelivery } from "./delivery";
 import { generateHooks, provisionAssistantSpace, SETUP_VERSION } from "./index";
 
@@ -96,6 +96,10 @@ function localSandbox(temp: string) {
             },
           ],
         });
+      case "POST /api/spaces/space/sessions":
+        return Response.json({
+          session: { id: body.title === "Cobo" ? "pm-main" : "pm-memory", spaceId },
+        });
       case "GET /api/sessions/main":
       case "GET /api/sessions/memory":
         return Response.json({ session: { id: pathname.split("/").at(-1), spaceId } });
@@ -165,6 +169,7 @@ test("M0 upgrade requires a matching fs-sync receipt from the packaged read-only
     db.insert(users)
       .values({ id: binding.userId, cohubUserId: "owner", logtoSub: "sub", displayName: "Alex" })
       .run();
+    db.insert(userPreferences).values({ userId: binding.userId }).run();
     db.insert(assistants)
       .values({ ...binding, spaceState: "ready", setupVersion: 1 })
       .run();
@@ -192,6 +197,11 @@ test("M0 upgrade requires a matching fs-sync receipt from the packaged read-only
     event.enabled = true;
     await prepare();
     expect(row()).toMatchObject({ ...binding, spaceState: "ready", setupVersion: SETUP_VERSION });
+    expect(db.select().from(bots).orderBy(bots.slug).all()).toMatchObject([
+      { slug: "cos", mainSessionId: "main", memorySessionId: "memory" },
+      { slug: "pm", mainSessionId: "pm-main", memorySessionId: "pm-memory" },
+    ]);
+    expect(read("bots/pm/AGENTS.md")).toContain("产品与项目经理");
     const { nonce } = JSON.parse(read(challenge));
     expect(nonces.size).toBe(3);
     expect(nonces.has(nonce)).toBeFalse();
