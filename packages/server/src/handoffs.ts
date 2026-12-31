@@ -226,10 +226,19 @@ export function settleHandoff(ctx: Workspace, turnId: string, turn: SettledTurn 
   bindRoute(forBot(ctx, row.fromBotId), forBot(ctx, row.toBotId), row.id, true);
   return () => {
     if (row.status === "failed") return;
-    if (!turn || turn.failed || !row.reportTurnId) return failedHandoff(ctx, row, synthesis);
+    if (!turn || turn.failed || !row.reportTurnId) {
+      if (row.status === "running") failedHandoff(ctx, row, synthesis);
+      return;
+    }
     const { text } = turn;
-    if (text.trim() && !/\[cobo-|"(?:context|handoffId)"\s*:/i.test(text))
-      importReply(ctx, turnId, text);
+    if (
+      /\[cobo-|"(?:context|handoffId)"\s*:/i.test(text) ||
+      !protect(ctx, turnId, text).replaceAll("[private]", "").trim()
+    ) {
+      if (synthesis) failedHandoff(ctx, row, true);
+      return;
+    }
+    importReply(ctx, turnId, text);
     if (synthesis) outcome(ctx, row.id, { status: "completed" });
   };
 }

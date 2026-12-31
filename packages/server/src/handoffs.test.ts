@@ -343,6 +343,82 @@ test("two signed concurrent deliveries wake once, report once and stream only pu
   expect(states.at(-1)).toBe("completed");
 });
 
+for (const kind of ["blank", "echoed prompt", "redacted command"]) {
+  test(`${kind} synthesis fails once without discarding the signed report or its file`, async () => {
+    const { ctx, pm, client, initial, space, post, settle, submissions, row } = await fixture();
+    expect((await post("bot-tell", task)).status).toBe(200);
+    const { id: handoffId, targetTurnId } = row();
+    const grant = { sessionId: pm.mainSessionId, turnId: targetTurnId };
+    const file = { path: "bots/pm/deliverables/spec.md", mime: "text/markdown" };
+    await space.files.write({ path: file.path, encoding: "utf-8", content: "# Requirements" });
+    const { artifactId } = (await (await post("artifact", file, grant)).json()) as {
+      artifactId: string;
+    };
+    expect(artifactId).toBeTruthy();
+    const data = { handoffId, report: "Scope is ready.", artifactIds: [artifactId] };
+    expect((await post("bot-report", data, grant)).status).toBe(200);
+    expect((await settle(pm.mainSessionId, targetTurnId!)).status).toBe(200);
+    expect((await client.workbench()).handoffs![0].status).toBe("running");
+    const read = space.settled;
+    space.settled = async (sessionId, turnId) => {
+      const turn = (await read(sessionId, turnId))!;
+      const text =
+        kind === "blank"
+          ? "  \n"
+          : kind === "echoed prompt"
+            ? turn.prompt
+            : "/mods/cobo/bin/cobo bot report";
+      return { ...turn, text };
+    };
+    for (const key of ["retry", "rekeyed"]) {
+      expect((await settle(ctx.mainSessionId, row().reportTurnId!)).status).toBe(200);
+      expect((await post("bot-report", data, grant, key)).status).toBe(200);
+      expect((await post("bot-tell", task, {}, key)).status).toBe(200);
+    }
+    expect(submissions).toHaveLength(2);
+    const state = await client.workbench();
+    expect(state.handoffs).toMatchObject([
+      { id: handoffId, status: "failed", report: data.report, artifactIds: [artifactId] },
+    ]);
+    expect(state.artifacts).toMatchObject([{ id: artifactId, botId: "pm" }]);
+    expect(state.thread.map((item) => item.botId)).toEqual(["pm"]);
+    expect(state.notifications).toHaveLength(initial.notifications.length + 1);
+    expect(state.notifications[0]).toMatchObject({
+      botId: "cos",
+      title: "汇报已收到，但整理失败。请查看交接记录。",
+    });
+  });
+}
+
+test("a late failed target hook cannot undo a completed synthesis", async () => {
+  const { ctx, pm, space, post, settle, row, submissions, client, initial } = await fixture();
+  expect((await post("bot-tell", task)).status).toBe(200);
+  const { id: handoffId, targetTurnId } = row();
+  const grant = { sessionId: pm.mainSessionId, turnId: targetTurnId };
+  expect((await post("bot-report", { handoffId, report: "Scope is ready." }, grant)).status).toBe(
+    200,
+  );
+  const read = space.settled;
+  space.settled = async (sessionId, turnId) => ({
+    ...(await read(sessionId, turnId))!,
+    failed: turnId === targetTurnId,
+    text: turnId === targetTurnId ? "" : "Review scope first.",
+  });
+  expect((await settle(ctx.mainSessionId, row().reportTurnId!)).status).toBe(200);
+  const completed = await client.workbench();
+  expect(completed.handoffs![0].status).toBe("completed");
+  expect(completed.thread).toMatchObject([
+    { botId: "cos", parts: [{ text: "Review scope first." }] },
+  ]);
+  expect((await settle(pm.mainSessionId, targetTurnId!)).status).toBe(200);
+  expect((await settle(pm.mainSessionId, targetTurnId!)).status).toBe(200);
+  const final = await client.workbench();
+  expect(final.handoffs).toEqual(completed.handoffs);
+  expect(final.thread).toEqual(completed.thread);
+  expect(final.notifications).toEqual(initial.notifications);
+  expect(submissions).toHaveLength(2);
+});
+
 test("a different account or a rebound session cannot report, including on replay", async () => {
   const { ctx, pm, post, db, service, row, submissions } = await fixture();
   await post("bot-tell", task);
