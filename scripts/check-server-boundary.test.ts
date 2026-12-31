@@ -34,7 +34,40 @@ test("allows product imports, server/CLI platform calls and SSR assets", async (
   expect(checkBoundary(root, true)).toEqual([]);
 });
 
+test("keeps product routes, normal copy, keyboard events and framework syntax public", async () => {
+  const root = await fixture({
+    "packages/sdk/src/bots.ts": "const path = (slug: string) => `/bots/${slug}/memory`;",
+    "apps/web/src/routes.tsx": `
+      const load = (slug: string) => fetch(\`/api/bots/\${slug}/memory\`);
+      const shortcut = (event: KeyboardEvent) => event.code === "Space";
+      const copy = <p>Turn on notifications. Check free space. Session notes.</p>;
+    `,
+    "apps/web/src/styles.css": "p { white-space: pre-wrap; justify-content: space-between; }",
+    "apps/web/dist/client/main.js": `const attrs={space:"svg"}; if(e.code==="Space") fetch("/api/bots/pm");`,
+  });
+  expect(checkBoundary(root, true)).toEqual([]);
+});
+
 for (const [file, source] of [
+  ["apps/web/src/routes.tsx", `const title = <div>Cohub Space</div>`],
+  ["apps/web/src/routes.tsx", `const label = "Session ID: "`],
+  ["apps/web/src/routes.tsx", `const label = "Platform Mod"`],
+  ["apps/web/src/routes.tsx", `const label = "Space / Session / Turn / Mod"`],
+  ["packages/sdk/src/index.ts", `fetch("https://other.invalid/api/bots")`],
+  ["apps/web/src/index.ts", `globalThis.fetch("/external")`],
+  ["apps/web/src/index.ts", `new EventSource("/api/turns")`],
+  ["apps/web/src/index.ts", `new WebSocket("wss://other.invalid/ws")`],
+  ["packages/protocol/src/index.ts", `type Status = { worktreePath: string }`],
+  ["apps/web/src/home.ts", "const path = `bots/${slug}/notes.md`"],
+  ["apps/web/src/home.ts", `const path = "memory/entries.json"`],
+  ["apps/web/public/raw.json", `{"file":"/workspace/notes.md"}`],
+  ["apps/web/public/raw.json", `{"file":"/mods/team/README.md"}`],
+  ["apps/web/dist/client/bots.js", `show("bots/pm/goals/check.md")`],
+  ["apps/web/dist/client/remote.js", `fetch("https://other.invalid/api/bots")`],
+  ["apps/web/dist/client/bots.js", `show("AGENTS.md")`],
+  ["apps/web/dist/client/copy.js", `show("[cobo-handoff:pm] internal")`],
+  ["apps/web/dist/client/copy.js", `show("bot tell pm")`],
+  ["apps/web/dist/client/copy.js", `show("session.turn.finalized")`],
   ["server.ts", `const f = () => import("@neta-art/cohub")`],
   ["scripts/tasks.cts", `const f = 1; require("@neta-art/cohub/subpath")`],
   ["apps/web/src/view.tsx", `export {x} from "@cobo/server"`],
