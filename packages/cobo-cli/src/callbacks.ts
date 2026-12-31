@@ -1,11 +1,9 @@
-import { createHash } from "node:crypto";
 import { z } from "zod";
-import { callbackOrigin, CliError } from "./config.ts";
+import { productId, request, turnId } from "./agent.ts";
 import { challengePath, hookEvent, recordHookProbe } from "./hooks.ts";
-import { validPath } from "./workspace.ts";
+import { verifyDeliverable } from "./workspace.ts";
 
 const id = z.string().trim().min(1).max(128);
-const productId = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
 const title = z.string().trim().min(1).max(256);
 const decision = z.strictObject({
   title,
@@ -23,48 +21,27 @@ const notification = z.strictObject({
   collapseKey: id.optional(),
 });
 const artifact = z.strictObject({
-  path: z.string().refine((path) => validPath(path, ["deliverables"])),
-  mime: z.string().regex(/^[\w.+-]+\/[\w.+-]+$/),
+  path: z.string(),
+  mime: z
+    .string()
+    .max(256)
+    .regex(/^[\w.+-]+\/[\w.+-]+$/),
 });
+const receipt = z.object({ ok: z.literal(true).optional(), error: z.never().optional() });
 
-type Route = "decision" | "notification" | "artifact" | "turn-settled" | "fs-sync" | "webhook";
-
-async function post(route: Route, payload: object, ...identity: unknown[]) {
-  const origin = callbackOrigin();
-  const token = process.env.COHUB_EXECUTION_TOKEN;
-  if (!token) throw new CliError("missing_execution_token");
-  const deliveryKey = createHash("sha256")
-    .update(JSON.stringify([route, ...identity]))
-    .digest("hex");
-  const response = await fetch(`${origin}/api/internal/agent/${route}`, {
-    method: "POST",
-    redirect: "error",
-    signal: AbortSignal.timeout(route === "artifact" ? 90_000 : 10_000),
-    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-    body: JSON.stringify({ deliveryKey, payload }),
-  }).catch(() => {
-    throw new CliError("callback_failed");
-  });
-  if (!response.ok) throw new CliError(`callback_http_${response.status}`);
-  const result = await response.json().catch(() => null);
-  if (
-    !result ||
-    typeof result !== "object" ||
-    Array.isArray(result) ||
-    "error" in result ||
-    ("ok" in result && result.ok !== true)
-  ) {
-    throw new CliError("invalid_callback_response");
-  }
-  return { deliveryKey };
+function post(
+  route: "decision" | "notification" | "turn-settled" | "fs-sync" | "webhook",
+  payload: object,
+  ...identity: unknown[]
+) {
+  return request(route, payload, receipt, ...identity);
 }
 
-export function callback(command: "decision" | "notification" | "artifact", input: unknown) {
+export async function callback(command: "decision" | "notification" | "artifact", input: unknown) {
   switch (command) {
     case "decision": {
       const payload = decision.parse(input);
-      if (!process.env.COHUB_TURN_ID) throw new CliError("missing_turn_id");
-      return post(command, payload, process.env.COHUB_TURN_ID, payload.blockId);
+      return post(command, payload, turnId(), payload.blockId);
     }
     case "notification": {
       const payload = notification.parse(input);
@@ -72,7 +49,11 @@ export function callback(command: "decision" | "notification" | "artifact", inpu
     }
     case "artifact": {
       const payload = artifact.parse(input);
-      return post(command, payload, process.env.COHUB_TURN_ID, payload.path, payload.mime);
+      await verifyDeliverable(payload.path);
+      const response = receipt
+        .extend({ artifactId: productId.optional() })
+        .refine((reply) => !payload.path.startsWith("bots/") || (reply.ok && reply.artifactId));
+      return request(command, payload, response, turnId(), payload.path, payload.mime);
     }
   }
 }
