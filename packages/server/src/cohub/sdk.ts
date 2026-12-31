@@ -209,6 +209,11 @@ export class SdkCohubAdapter implements CohubAdapter {
     return this.forOwner(space);
   }
 
+  async createDirectSpace() {
+    const { space } = await this.client.spaces.create({ name: "Cobo", mods: [] });
+    return this.forOwner(space);
+  }
+
   async getSpace(id: string) {
     const space = await this.client.space(id).get();
     if (space.id !== id) throw new Error("Unexpected workspace");
@@ -216,7 +221,8 @@ export class SdkCohubAdapter implements CohubAdapter {
   }
 
   private forOwner(space: { id: string; userUuid: string }) {
-    if (space.userUuid !== this.cohubUserId) throw new Error("Unexpected workspace owner");
+    if (!space.id || space.userUuid !== this.cohubUserId)
+      throw new Error("Unexpected workspace owner");
     return bind(this.client, this.client.space(space.id));
   }
 

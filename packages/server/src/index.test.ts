@@ -554,6 +554,7 @@ test("settled turn fetches canonical text, runs one memory pass and never recurs
     { ...data, sessionId: memorySessionId, turnId: "pass", eventId: "memory" },
     hook,
   );
+  if (!memorySessionId) throw new Error("Missing memory session");
   expect(calls).toEqual([memorySessionId]);
   expect(db.select().from(messages).get()?.cohubTurnId).toBe(turnId);
   expect((await client.workbench()).thread).toMatchObject([

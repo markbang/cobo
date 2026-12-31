@@ -202,6 +202,7 @@ test("shared delivery keys do not collapse sibling callbacks, and hooks refresh 
     (await settle(pm.mainSessionId, id, {}, { ...hook, sessionId: pm.mainSessionId, turnId: id }))
       .status,
   ).toBe(200);
+  if (!pm.memorySessionId) throw new Error("Missing PM memory session");
   expect((await settle(pm.memorySessionId, "memory-turn")).status).toBe(200);
   expect(
     (await post("bot-tell", { toBotId: "cos", goal }, { sessionId: pm.mainSessionId, turnId: id }))

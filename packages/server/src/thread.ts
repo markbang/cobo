@@ -14,7 +14,7 @@ import { outputFilter } from "./cohub/output";
 import { decisions, messages } from "./db";
 import { fail } from "./errors";
 import type { Workspace } from "./service";
-import { botPrompt, forBot } from "./team";
+import { botPrompt, chatSystem, forBot } from "./team";
 
 type Card = Extract<MessagePart, { type: "interaction" }>;
 type Choice = Exclude<InteractionSpec["component"], { kind: "options" | "artifact" }>;
@@ -233,7 +233,11 @@ export function send(ctx: Workspace, input: string | InteractionAction) {
     const reply = addMessage(ctx, "assistant", []);
     return {
       prompt: {
-        text: ctx.offline ? text : botPrompt(ctx, `[cobo-user] ${JSON.stringify(text)}`),
+        text:
+          ctx.offline || ctx.feed.chatOnly
+            ? text
+            : botPrompt(ctx, `[cobo-user] ${JSON.stringify(text)}`),
+        ...(ctx.feed.chatOnly && { chatSystem: chatSystem(ctx) }),
         clientMessageId: user.id,
         ...(simulate && { simulate: (turnId: string) => simulate(ctx, turnId, input, text) }),
         sessionId: ctx.mainSessionId,

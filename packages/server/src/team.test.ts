@@ -75,6 +75,7 @@ test("profile edits and locale updates refresh only managed sections, even after
   expect(
     new Set([ctx.mainSessionId, ctx.memorySessionId, pm.mainSessionId, pm.memorySessionId]).size,
   ).toBe(4);
+  if (!pm.memorySessionId) throw new Error("Missing PM memory session");
   expect(botForSession(ctx, pm.memorySessionId).botId).toBe("pm");
   expect(botForSession(pm, ctx.mainSessionId).botId).toBe("cos");
   expect(() => botForSession(ctx, "unknown")).toThrow("forbidden");

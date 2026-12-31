@@ -74,13 +74,15 @@ function Desk() {
     viewer.preferences.notifications && unread.find((item) => item.delivery === "banner");
   const panels = {
     feed: { title: t("动态", "Inbox"), icon: pending ? ListChecks : Bell, content: <Feed /> },
-    loops: { title: t("盯办", "Loops"), icon: Repeat2, content: <Loops /> },
-    deliverables: {
-      title: t("交付物", "Deliverables"),
-      icon: FolderOpen,
-      content: <Deliverables />,
-    },
-    memory: { title: t("记忆", "Memory"), icon: BookOpen, content: <Memory /> },
+    ...(!snapshot!.chatOnly && {
+      loops: { title: t("盯办", "Loops"), icon: Repeat2, content: <Loops /> },
+      deliverables: {
+        title: t("交付物", "Deliverables"),
+        icon: FolderOpen,
+        content: <Deliverables />,
+      },
+      memory: { title: t("记忆", "Memory"), icon: BookOpen, content: <Memory /> },
+    }),
     settings: { title: t("设置", "Settings"), icon: null, content: <Settings /> },
   };
   return (

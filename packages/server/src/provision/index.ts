@@ -208,7 +208,11 @@ export async function provisionAssistantSpace(
   if (pending && !options.execution) await pending;
   const owner = eq(assistants.userId, userId);
   const row = db.select().from(assistants).where(owner).get();
-  if (row && (row.spaceState === "migrating" || row.setupVersion > SETUP_VERSION)) fail("conflict");
+  if (
+    row &&
+    (row.spaceState === "migrating" || row.setupVersion < 0 || row.setupVersion > SETUP_VERSION)
+  )
+    fail("conflict");
   if (
     row?.spaceState === "ready" &&
     row.setupVersion === SETUP_VERSION &&

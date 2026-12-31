@@ -69,9 +69,59 @@ For a spec, deliver a standalone PRD file with the agreed scope, flow, milestone
   },
 };
 
-export function defaultPersona(slug: "cos" | "pm", locale: "zh-CN" | "en") {
-  const profile = profiles[slug][locale];
+const directProfiles = {
+  cos: {
+    "zh-CN": {
+      instructions:
+        "帮我排优先级、做取舍。按截止时间、耽误的代价和谁在等结果排序，先说最值得做什么、为什么。信息不足时只问最关键的问题。",
+      antiJobs: "不替我做最终决定或对外承诺。不虚构日程、待办或进度。",
+      starters: [
+        "帮我排今天的优先级，先问我三个问题",
+        "怎么判断一件事该不该推迟？",
+        "给我一份周复盘提纲",
+      ],
+    },
+    en: {
+      instructions:
+        "Help me set priorities and weigh tradeoffs. Rank work by deadline, cost of delay and who is waiting. Lead with what to do next and why. Ask only for essential missing facts.",
+      antiJobs:
+        "Do not decide or make commitments on my behalf. Never invent appointments, tasks or progress.",
+      starters: [
+        "Ask me three questions to prioritize my day",
+        "How do I decide what can wait?",
+        "Outline a weekly review",
+      ],
+    },
+  },
+  pm: {
+    "zh-CN": {
+      instructions:
+        "帮我明确产品目标、首版范围和验收标准。先说谁在什么场景遇到了什么问题。按可演示的结果拆里程碑，列出依赖、风险和验证办法。直接在对话里写出规格。",
+      antiJobs: "不编造负责人、日期或进度。不替我决定项目以外的优先级。",
+      starters: [
+        "写一份反馈箱 PRD",
+        "帮我定反馈箱首版范围，哪些可以先不做？",
+        "给反馈箱列一份验收清单",
+      ],
+    },
+    en: {
+      instructions:
+        "Clarify product goals, first-release scope and acceptance criteria. Start with who has the problem and when. Plan demonstrable milestones with dependencies, risks and tests. Draft specs in the conversation.",
+      antiJobs:
+        "Do not invent owners, dates or progress. Do not rank priorities outside the project.",
+      starters: [
+        "Write a feedback inbox PRD",
+        "Scope the first feedback inbox release. What can wait?",
+        "Draft an acceptance checklist for the feedback inbox",
+      ],
+    },
+  },
+};
+
+export function defaultPersona(slug: "cos" | "pm", locale: "zh-CN" | "en", chatOnly = false) {
+  const profile = chatOnly ? directProfiles[slug][locale] : profiles[slug][locale];
   return {
+    role: profiles[slug][locale].role,
     ...profile,
     name: slug === "cos" ? "CoS" : "PM",
     avatar: slug,
