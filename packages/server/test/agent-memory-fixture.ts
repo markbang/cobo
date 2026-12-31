@@ -1,0 +1,240 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import type { SessionFileRecord } from "@neta-art/cohub";
+import { eq } from "drizzle-orm";
+import { assistants, bots, messages, type CoboDatabase } from "../src/db";
+
+function legacy(db: CoboDatabase, userId: string, cohubSpaceId: string, sessions: Set<string>) {
+  db.insert(assistants)
+    .values({
+      userId,
+      cohubSpaceId,
+      setupVersion: -1,
+      spaceState: "ready",
+      mainSessionId: "old-cos",
+    })
+    .run();
+  db.update(bots).set({ mainSessionId: "old-pm" }).where(eq(bots.slug, "pm")).run();
+  db.insert(bots)
+    .values({
+      userId,
+      slug: "editor",
+      name: "校对员",
+      role: "校对文案",
+      instructions: "检查错别字。",
+      antiJobs: "不翻译。",
+      avatar: "plum",
+    })
+    .run();
+  for (const [botId, text] of [
+    ["cos", "旧会话的周报已核对。"],
+    ["pm", "旧项目的验收已完成。"],
+  ]) {
+    const cohubSessionId = `old-${botId}`;
+    sessions.add(cohubSessionId);
+    const id = crypto.randomUUID();
+    db.insert(messages)
+      .values({
+        userId,
+        id,
+        botId,
+        cohubSessionId,
+        cohubTurnId: crypto.randomUUID(),
+        itemJson: {
+          id,
+          botId,
+          role: "assistant",
+          status: "complete",
+          createdAt: Date.now(),
+          parts: [{ type: "markdown", text }],
+        },
+      })
+      .run();
+  }
+}
+
+function memoryFiles(workspace: string) {
+  function target(path: string) {
+    assert.match(path, /^(?:bots\/[a-z0-9-]+\/)?memory\/cobo\.json$/);
+    return join(workspace, path);
+  }
+  function read(path: string) {
+    const disk = target(path);
+    const stat = statSync(disk, { throwIfNoEntry: false });
+    if (!stat) return { path, status: 404, code: "path_not_found", message: "Missing memory" };
+    const { size, mtimeMs } = stat;
+    return { path, size, mtimeMs, content: readFileSync(disk, "utf8"), encoding: "utf-8" };
+  }
+  return async (req: Request, batch: boolean) => {
+    if (batch) {
+      const results = (await req.json()).paths.map(read) as ReturnType<typeof read>[];
+      return Response.json({
+        files: results.filter((r) => !r.status),
+        errors: results.filter((r) => r.status),
+      });
+    }
+    if (req.method === "GET") {
+      const result = read(new URL(req.url).searchParams.get("path")!);
+      return Response.json(result, { status: result.status ?? 200 });
+    }
+    assert.equal(req.method, "PUT");
+    const { path, expected, content, encoding } = await req.json();
+    assert.equal(encoding, "utf-8");
+    const disk = target(path);
+    const stat = statSync(disk, { throwIfNoEntry: false });
+    if (stat ? expected?.mtimeMs !== stat.mtimeMs || expected?.size !== stat.size : expected)
+      return Response.json({ code: "conflict" }, { status: 409 });
+    mkdirSync(dirname(disk), { recursive: true });
+    writeFileSync(disk, content);
+    return Response.json({ ok: true });
+  };
+}
+
+export type MemoryStep = {
+  task: string;
+  tool?: { action: "remember" | "forget"; text: string };
+  pass?: string[];
+  core?: { shared: string[]; personal: string[] };
+};
+
+type MainTurn = {
+  id: string;
+  sequence: number;
+  sessionId: string;
+  userText: string;
+  intermediateSummary?: { toolCallCount: number };
+};
+
+function runTool(
+  workspace: string,
+  turn: MainTurn,
+  { action, text }: NonNullable<MemoryStep["tool"]>,
+) {
+  const { bot, outputDir } = JSON.parse(turn.userText);
+  const cli = join(import.meta.dir, "../../cobo-cli/platform-mod/tools/cobo.ts");
+  function call(op: object) {
+    const input = JSON.stringify({ bot: bot.slug, outputDir, scope: "shared", ...op });
+    return JSON.parse(
+      execFileSync("node", [cli, "memory"], { cwd: workspace, input, encoding: "utf8" }),
+    );
+  }
+  if (action === "forget") {
+    const entry = call({ action: "list" }).entries.find(
+      (item: { text: string }) => item.text === text,
+    );
+    assert.ok(entry);
+    assert.equal(call({ action, id: entry.id }).changed, true);
+  } else assert.equal(call({ action, text }).changed, true);
+  turn.intermediateSummary = { toolCallCount: action === "forget" ? 2 : 1 };
+  const timestamp = new Date().toISOString();
+  return {
+    path: "memory/cobo.json",
+    kinds: ["write"],
+    lastKind: "write",
+    changeCount: 1,
+    firstChangedAt: timestamp,
+    lastChangedAt: timestamp,
+    lastTurnId: turn.id,
+    lastTurnSequence: turn.sequence,
+  } satisfies SessionFileRecord;
+}
+
+export function agentMemoryFixture({
+  workspace,
+  space,
+  sessions,
+  files,
+  script,
+}: {
+  workspace: string;
+  space: { id: string; userUuid: string };
+  sessions: Set<string>;
+  files: SessionFileRecord[];
+  script: MemoryStep[];
+}) {
+  const { id: spaceId, userUuid } = space;
+  const root = `/api/spaces/${spaceId}`;
+  const fs = memoryFiles(workspace);
+  const upgraded = !!process.argv[4];
+  const firstPass = Promise.withResolvers<void>();
+  const turns = new Map<string, { id: string; sessionId: string; sequence: number }>();
+  let db: CoboDatabase;
+
+  return {
+    release: firstPass.resolve,
+    seed(database: CoboDatabase, userId: string) {
+      db = database;
+      if (upgraded) legacy(db, userId, space.id, sessions);
+    },
+    main(turn: MainTurn) {
+      if (!upgraded) return;
+      assert.equal(turn.sessionId, "old-cos");
+      const { core, tool } = script[turn.sequence - 1];
+      if (core) {
+        const { memory } = JSON.parse(turn.userText);
+        assert.deepEqual(memory.shared.sort(), [...core.shared].sort());
+        assert.deepEqual(memory.personal.sort(), [...core.personal].sort());
+      }
+      if (tool) files.push(runTool(workspace, turn, tool));
+    },
+    async handle(req: Request) {
+      const { pathname } = new URL(req.url);
+      if (pathname === `${root}/fs/file` || pathname === `${root}/fs/files`)
+        return fs(req, pathname.endsWith("/files"));
+      if (pathname === `${root}/prompt`) {
+        const { accessMode, mode, harness, sessionId, content, thinkingLevel } = await req
+          .clone()
+          .json();
+        if (accessMode === "full_access") return;
+        assert.deepEqual(
+          [mode, harness, accessMode, thinkingLevel],
+          ["agent", "cohub", "read_only", "low"],
+        );
+        assert.equal(sessionId, db.select().from(assistants).get()!.memorySessionId);
+        assert.ok(sessionId && sessions.has(sessionId));
+        const userText = content[0].text;
+        assert.match(userText, /^Memory pass:/);
+        const step = script[turns.size];
+        if (step.pass) assert.ok(userText.includes(step.task));
+        const session = { id: sessionId, spaceId, userUuid };
+        const turn = {
+          id: crypto.randomUUID(),
+          sessionId,
+          userUuid,
+          userText,
+          sequence: turns.size + 1,
+          status: "completed",
+          executionKind: "agent",
+          completedAt: new Date().toISOString(),
+          intermediateSummary: { toolCallCount: 0 },
+          assistantText: JSON.stringify({
+            ops: (step.pass ?? []).map((text) => ({ scope: "shared", text })),
+          }),
+        };
+        turns.set(turn.id, turn);
+        return Response.json({
+          mode: "immediate",
+          session,
+          turn: { ...turn, status: "running", assistantText: undefined },
+        });
+      }
+      const [, sessionId, turnId] =
+        /^\/api\/sessions\/([^/]+)\/turns\/([^/]+)$/.exec(pathname) ?? [];
+      if (!sessions.has(sessionId)) return;
+      const session = { id: sessionId, spaceId, userUuid };
+      if (turnId === "index")
+        return Response.json({
+          session,
+          turns: [...turns.values()].filter((t) => t.sessionId === sessionId),
+        });
+      const turn = turns.get(turnId);
+      if (turn) {
+        assert.equal(turn.sessionId, sessionId);
+        if (upgraded && turn.sequence === 1) await firstPass.promise;
+        return Response.json({ session, turn });
+      }
+    },
+  };
+}
