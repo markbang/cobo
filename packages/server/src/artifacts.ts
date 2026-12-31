@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { ArtifactOpen } from "@cobo/protocol";
+import { ArtifactOpen, type MessagePart } from "@cobo/protocol";
 import { and, eq, inArray, type SQL } from "drizzle-orm";
 import { artifactHash, verifiedArtifact } from "./artifact-stream";
 import { artifacts, messages } from "./db";
@@ -51,7 +51,13 @@ function imageMatches(mime: string, prefix: Buffer) {
   }
 }
 
-export async function registerArtifact(ctx: Workspace, turnId: string, path: string, mime: string) {
+export async function registerArtifact(
+  ctx: Workspace,
+  turnId: string,
+  path: string,
+  mime: string,
+  attach: (card: MessagePart) => void = (card) => addMessage(ctx, "assistant", [card], turnId),
+) {
   if (forBot(ctx, ctx.botId).mainSessionId !== ctx.mainSessionId) fail("forbidden");
   const title = path.split("/").at(-1)!;
   if (!isDeliverablePath(path, ctx.botId) || title.length > 256) fail("invalid_request");
@@ -72,22 +78,15 @@ export async function registerArtifact(ctx: Workspace, turnId: string, path: str
         hash,
       })
       .run();
-    addMessage(
-      ctx,
-      "assistant",
-      [
-        {
-          type: "interaction",
-          blockId: `file-${id}`,
-          spec: {
-            version: 1,
-            fallback: title,
-            component: { kind: "artifact", artifactId: id, title },
-          },
-        },
-      ],
-      turnId,
-    );
+    attach({
+      type: "interaction",
+      blockId: `file-${id}`,
+      spec: {
+        version: 1,
+        fallback: title,
+        component: { kind: "artifact", artifactId: id, title },
+      },
+    });
   };
 }
 

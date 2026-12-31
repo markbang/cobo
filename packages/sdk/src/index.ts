@@ -73,6 +73,9 @@ export function createCoboClient(options: ClientOptions = {}) {
     async sendMessage(input: SendMessage, allowAgentFor?: string) {
       return mutate("POST", "/messages", validate(SendMessage, input), allowAgentFor);
     },
+    async recheckFile(messageId: string) {
+      return mutate("POST", `/messages/${id(messageId)}/recheck`);
+    },
     async interact(input: InteractionAction, allowAgentFor?: string) {
       return mutate("POST", "/interactions", validate(InteractionAction, input), allowAgentFor);
     },

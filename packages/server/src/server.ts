@@ -94,7 +94,9 @@ export async function serverOptions(
         if (
           request.method === "POST" &&
           env.COBO_INTEGRATION === "agent" &&
-          (path === "/api/messages" || path === "/api/interactions")
+          (path === "/api/messages" ||
+            path === "/api/interactions" ||
+            /^\/api\/messages\/[\w-]+\/recheck$/.test(path))
         )
           server.timeout(request, 180);
         if (request.method === "POST" && path === "/api/internal/agent/artifact")

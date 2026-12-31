@@ -35,6 +35,7 @@ export async function provisionDirect(
   adapter: SdkCohubAdapter,
   hostSpaceId?: string,
   modSpaceId?: string,
+  existingOnly = false,
 ) {
   const owner = eq(assistants.userId, userId);
   const row = db.select().from(assistants).where(owner).get();
@@ -46,10 +47,15 @@ export async function provisionDirect(
       row.memorySessionId)
   )
     fail("conflict");
+  if (existingOnly && !row) fail("not_found");
   const space = row?.cohubSpaceId
     ? await adapter.getSpace(row.cohubSpaceId)
     : await adapter.createDirectSpace();
   if (space.id === hostSpaceId || space.id === modSpaceId) fail("forbidden");
+  if (existingOnly) {
+    if (!row?.mainSessionId || row.spaceState !== "ready") fail("not_found");
+    return { space, mainSessionId: row.mainSessionId, memorySessionId: null };
+  }
   if (!row) {
     db.insert(assistants)
       .values({ userId, cohubSpaceId: space.id, setupVersion: DIRECT_VERSION })

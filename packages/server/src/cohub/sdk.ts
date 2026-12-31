@@ -8,7 +8,7 @@ import {
 } from "@neta-art/cohub";
 import { prepareAgent } from "./agent";
 import { readPromptCache } from "./prompt-cache";
-import { streamReply, textOf } from "./stream";
+import { agentResult, streamReply, textOf } from "./stream";
 import type { AssistantSpace, CohubAdapter, SpaceFiles } from "./types";
 
 type Space = ReturnType<CohubClient["space"]>;
@@ -85,6 +85,11 @@ function bind(client: CohubClient, space: Space, user: string): AssistantSpace {
     },
     prepareAgent: (sessionId, modSpaceId, busy) =>
       prepareAgent(client, space, user, sessionId, modSpaceId, busy),
+    async recheckFile(turnId, input) {
+      const { deliveryPath } = await agentResult(space, input, user, turnId);
+      if (!deliveryPath) throw new Error("No file delivered");
+      return deliveryPath;
+    },
     stream: (input) => streamReply(space, input, user),
     async submit({ sessionId, clientMessageId, compactFirst, text }) {
       const result = await space.prompt({

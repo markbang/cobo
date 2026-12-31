@@ -142,7 +142,15 @@ export class Feed {
         .where(eq(messages.userId, userId))
         .orderBy(messages.createdAt, sql`rowid`)
         .all()
-        .map(({ itemJson, id, botId }) => ({ ...itemJson, id, botId })),
+        .map(({ itemJson, id, botId, cohubTurnId }) => ({
+          ...itemJson,
+          id,
+          botId,
+          ...(this.integration === "agent" &&
+            cohubTurnId &&
+            itemJson.role === "assistant" &&
+            itemJson.status === "failed" && { canRecheck: true }),
+        })),
       decisions: db
         .select()
         .from(decisions)

@@ -4,9 +4,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { WorkbenchSnapshot } from "@cobo/protocol";
+import { eq } from "drizzle-orm";
 import { createCoboClient, type CoboClient } from "../../sdk/src";
 import { findUser, registerUser } from "./auth/users";
-import { assistants, bots } from "./db";
+import { assistants, bots, messages } from "./db";
 import { createApiRuntime } from "./index";
 
 const env = {
@@ -30,6 +31,7 @@ const question =
 const fakeCard =
   '<interaction-json>{"version":1,"fallback":"No attachment","component":{"kind":"artifact","title":"Fake","artifactId":"untrusted"}}</interaction-json>';
 const document = "# Inbox\n\nRetry keeps one copy.\n";
+const brandGuide = "# Cohub\n\n使用 Cohub。Try Cohub.";
 const json = Response.json;
 
 type Prompt = { sessionId: string; content: { text: string }[] };
@@ -38,6 +40,7 @@ function fixture() {
   const dbPath = join(dir, "test.sqlite");
   const observed = {
     fault: "",
+    writes: [] as string[],
     sessions: 0,
     creates: [] as unknown[],
     mounts: [] as unknown[],
@@ -60,6 +63,7 @@ function fixture() {
         observed.unexpected.push(path);
         return new Response(null, { status: 401 });
       }
+      if (req.method !== "GET") observed.writes.push(path);
       const { fault } = observed;
       const spaceId = fault === "host" ? "deployment" : `personal-${userUuid}`;
       const space = { id: spaceId, userUuid: fault === "foreign" ? "elsewhere" : userUuid };
@@ -137,9 +141,10 @@ function fixture() {
           return json({
             path: target,
             type: fault === "link" ? "symlink" : "file",
-            size: content.length,
+            size: Buffer.byteLength(content),
           });
         observed.reads.push(target);
+        if (fault === "unreadable") return new Response(null, { status: 403 });
         return new Response(content);
       }
       const isPrompt = path === `${root}/prompt`;
@@ -174,7 +179,9 @@ function fixture() {
                   ? "a".repeat(2 * 1024 * 1024 + 1)
                   : fault === "private"
                     ? target
-                    : document,
+                    : fault === "brand" || fault === "unreadable"
+                      ? brandGuide
+                      : document,
             );
           return json({
             mode: "immediate",
@@ -194,6 +201,8 @@ function fixture() {
               id: fault === "other-turn" ? "stale" : id,
               status: fault === "unfinished" ? "running" : "completed",
               meta: fault === "end-chat" ? { mode: "chat" } : null,
+              userUuid: fault === "other-user" ? "bob" : userUuid,
+              executionKind: fault === "note" ? "note" : "agent",
               userText: fault === "mismatch" ? "unrelated" : userText,
               intermediateSummary: {
                 toolCallCount: fault === "no-tools" || fault === "answer" ? 0 : 2,
@@ -205,7 +214,9 @@ function fixture() {
                   text:
                     fault === "answer" || fault === "end-chat"
                       ? `[answer] ${question}`
-                      : `Saved! ${target} ${fakeCard}`,
+                      : fault === "brand"
+                        ? "Cohub 使用指南已完成。"
+                        : `Saved! ${target} ${fakeCard}${fault === "recheck" ? question : ""}`,
                 },
               ],
             },
@@ -216,8 +227,8 @@ function fixture() {
             files: [
               {
                 path: fault === "other-bot" ? target.replace("bots/pm/", "bots/cos/") : target,
-                kinds: ["write"],
-                lastTurnSequence: 1,
+                kinds: [fault === "read-only" ? "read" : "write"],
+                lastTurnSequence: fault === "wrong-sequence" ? 2 : 1,
                 lastTurnId: fault === "stale" ? "previous" : id,
               },
             ],
@@ -467,6 +478,150 @@ test("one read-only mount serves PM, CoS and later teammates; only verified byte
   ).toBeTrue();
 });
 
+test("a public brand survives the task, agent reply and verified Markdown", async () => {
+  const { start, observed } = fixture();
+  const { alice } = start();
+  const text = "介绍 Cohub。Write a Cohub guide.";
+  observed.fault = "brand";
+  const state = await finish(
+    alice,
+    await alice.sendMessage({ text }, (await alice.workbench()).viewer.id),
+  );
+  expect(state.thread[0].parts).toEqual([{ type: "markdown", text }]);
+  expect(state.thread[1].parts).toEqual([{ type: "markdown", text: "Cohub 使用指南已完成。" }]);
+  expect(state.artifacts).toHaveLength(1);
+});
+
+test("recheck recovers a historical file in place once, without running tasks or importing actions", async () => {
+  const { start, observed, files } = fixture();
+  const old = start();
+  const owner = (await old.alice.workbench()).viewer.id;
+  observed.fault = "unreadable";
+  const failed = await finish(
+    old.alice,
+    await old.alice.sendMessage({ text: "介绍 Cohub", botId: "pm" }, owner),
+  );
+  const [user, reply] = failed.thread;
+  expect(reply).toMatchObject({ status: "failed", canRecheck: true });
+  const original = { ...user, parts: [{ type: "markdown" as const, text: "介绍 [private]" }] };
+  old.db.update(messages).set({ itemJson: original }).where(eq(messages.id, user.id)).run();
+  await old.stop();
+  const { alice, bob, client, app, db } = start();
+  const writes = [...observed.writes];
+  const retry = () => alice.recheckFile(reply.id);
+  await expect(bob.recheckFile(reply.id)).rejects.toMatchObject({ status: 404 });
+  await expect(client("guest").recheckFile(reply.id)).rejects.toMatchObject({ status: 401 });
+  for (const origin of ["", "https://other.invalid"])
+    await expect(client("alice", origin).recheckFile(reply.id)).rejects.toMatchObject({
+      status: 403,
+    });
+  await expect(alice.recheckFile(user.id)).rejects.toMatchObject({ status: 404 });
+  const endpoint = `/api/messages/${reply.id}/recheck`;
+  for (const [url, body] of [
+    [`${endpoint}?path=other`, undefined],
+    [endpoint, '{"path":"other"}'],
+  ] as const) {
+    const response = await app.request(url, {
+      method: "POST",
+      headers: { cookie: "alice", origin: env.COBO_ORIGIN },
+      body,
+    });
+    expect(response.status).toBe(400);
+  }
+  const before = await alice.workbench();
+  expect(before.thread).toEqual([original, reply]);
+  const submitted = observed.prompts[0].content[0];
+  const envelope = JSON.parse(submitted.text);
+  const path = envelope.deliveryPath;
+  const content = files.get(path)!;
+  expect(content).toBe(brandGuide);
+  const origin = db.select().from(messages).where(eq(messages.id, user.id)).get()!;
+  db.update(messages).set({ cohubTurnId: null }).where(eq(messages.id, user.id)).run();
+  await expect(retry()).rejects.toMatchObject({ status: 409 });
+  db.update(messages)
+    .set({ cohubTurnId: origin.cohubTurnId })
+    .where(eq(messages.id, user.id))
+    .run();
+  for (const fault of [
+    "foreign",
+    "session",
+    "other-user",
+    "other-turn",
+    "unfinished",
+    "note",
+    "end-chat",
+    "answer",
+    "mismatch",
+    "no-tools",
+    "other-bot",
+    "stale",
+    "read-only",
+    "wrong-sequence",
+    "link",
+  ]) {
+    observed.fault = fault;
+    await expect(retry()).rejects.toThrow();
+  }
+  observed.fault = "recheck";
+  for (const patch of [
+    { bot: { ...envelope.bot, slug: "cos" } },
+    { task: "介绍 another" },
+    { extra: true },
+    { deliveryPath: path.replace("bots/pm/", "bots/cos/") },
+    { deliveryPath: path.replace(/\/[^/]+\/pm-/, "/../pm-") },
+    { deliveryPath: path.replace(/\/[^/]+\/pm-/, "/00000000-0000-0000-0000-000000000000/pm-") },
+    { deliveryPath: path.replace(/\d{4}-\d\d-\d\d/, "1990-01-01") },
+    { deliveryPath: `${path}.md` },
+  ]) {
+    submitted.text = JSON.stringify({ ...envelope, ...patch });
+    files.set(JSON.parse(submitted.text).deliveryPath, content);
+    await expect(retry()).rejects.toThrow();
+  }
+  submitted.text = JSON.stringify(envelope);
+  expect(observed.reads).toEqual([path]);
+  for (const unsafe of [
+    "Cohub Session",
+    "personal-alice",
+    "private-turn-1",
+    "COHUB_EXECUTION_TOKEN=hidden",
+    path,
+    " ",
+    "a".repeat(2 * 1024 * 1024 + 1),
+  ]) {
+    files.set(path, unsafe);
+    await expect(retry()).rejects.toThrow();
+  }
+  expect(await alice.workbench()).toEqual(before);
+  files.set(path, content);
+  const reads = observed.reads.length;
+  const [recovered, duplicate] = await Promise.all([retry(), retry()]);
+  expect(duplicate).toEqual(recovered);
+  expect(observed.reads).toHaveLength(reads + 1);
+  expect(recovered.thread).toHaveLength(2);
+  expect(recovered.thread[0]).toEqual(original);
+  const item = recovered.thread[1];
+  expect(item).toMatchObject({
+    id: reply.id,
+    botId: "pm",
+    createdAt: reply.createdAt,
+    status: "complete",
+  });
+  expect(item.canRecheck).toBeUndefined();
+  expect(item.parts).toHaveLength(1);
+  expect(recovered.artifacts).toHaveLength(1);
+  expect(recovered.decisions).toBeEmpty();
+  const input = {
+    type: "artifact.open",
+    messageId: reply.id,
+    blockId: `file-${recovered.artifacts[0].id}`,
+    artifactId: recovered.artifacts[0].id,
+  } as const;
+  expect(await (await alice.downloadArtifact(input)).text()).toBe(content);
+  files.set(path, "Changed");
+  await expect(alice.downloadArtifact(input)).rejects.toMatchObject({ status: 409 });
+  expect(observed.writes).toEqual(writes);
+});
+
 test("unverified turns, false success, missing write evidence and unsafe bytes never create a card", async () => {
   const { start, observed } = fixture();
   const { alice } = start();
@@ -493,6 +648,8 @@ test("unverified turns, false success, missing write evidence and unsafe bytes n
     const state = await submit();
     expect(state.artifacts, fault).toBeEmpty();
     expect(state.thread.at(-1), fault).toMatchObject({ status: "failed", parts: [] });
+    if (fault === "start-chat" || fault === "misrouted")
+      expect(state.thread.at(-1)?.canRecheck).toBeUndefined();
     if (fault === "stale") expect(observed.reads).toBeEmpty();
   }
   observed.fault = "answer";

@@ -4,7 +4,7 @@ import {
   type ContentBlock,
   type SessionTurnRecord,
 } from "@neta-art/cohub";
-import type { Prompt, Reply } from "./types";
+import type { FileRecheck, Prompt, Reply } from "./types";
 
 type Space = ReturnType<CohubClient["space"]>;
 
@@ -35,17 +35,16 @@ function nativeAgent(turn: SessionTurnRecord) {
   return isAgentTurn(turn) && turn.meta?.mode !== "chat" && turn.intent !== "compact";
 }
 
-async function agentResult(
+export async function agentResult(
   space: Space,
-  input: Prompt,
+  input: Prompt | FileRecheck,
   user: string,
   turnId: string,
-): Promise<Reply> {
-  const { sessionId, signal, deliveryPath } = input;
+): Promise<{ reply: Reply; deliveryPath?: string }> {
+  const { sessionId, signal } = input;
   const target = space.session(sessionId);
   const { session, turn } = await target.turns.get(turnId, { signal });
   if (
-    !deliveryPath ||
     session.id !== sessionId ||
     session.spaceId !== space.id ||
     session.userUuid !== user ||
@@ -53,13 +52,22 @@ async function agentResult(
     turn.sessionId !== sessionId ||
     turn.id !== turnId ||
     !nativeAgent(turn) ||
-    turn.status !== "completed" ||
-    (turn.userText ?? textOf(turn.userContent)) !== input.text
+    turn.status !== "completed"
   )
     throw new Error("Unverified agent turn");
+  let deliveryPath: string | undefined;
+  if ("pathFor" in input) {
+    if (turn.executionKind !== "agent" || !turn.userText) throw new Error("Missing source task");
+    deliveryPath = input.pathFor(turn.userText);
+  } else if ((turn.userText ?? textOf(turn.userContent)) === input.text) {
+    deliveryPath = input.deliveryPath;
+  }
+  if (!deliveryPath) throw new Error("Unverified delivery target");
   const reply = completed(turn)!;
   if (/^\[answer\]\s+\S/.test(reply.text))
-    return { ...reply, text: reply.text.replace(/^\[answer\]\s+/, ""), delivered: false };
+    return {
+      reply: { ...reply, text: reply.text.replace(/^\[answer\]\s+/, ""), delivered: false },
+    };
   const calls = turn.intermediateSummary?.toolCallCount;
   if (!calls || !Number.isSafeInteger(calls) || calls < 1) throw new Error("Missing tool evidence");
   // The SDK returns a bounded recent list, not a cursor. Never guess on a miss.
@@ -69,7 +77,9 @@ async function agentResult(
     changes.sessionId !== sessionId ||
     files.length !== 1 ||
     files[0].lastTurnId !== turnId ||
+    !Number.isSafeInteger(turn.sequence) ||
     files[0].lastTurnSequence !== turn.sequence ||
+    !Array.isArray(files[0].kinds) ||
     !files[0].kinds.includes("write")
   )
     throw new Error("Missing write evidence");
@@ -77,11 +87,12 @@ async function agentResult(
   if (
     entry?.type !== "file" ||
     entry.path !== deliveryPath ||
-    !entry.size ||
+    !Number.isSafeInteger(entry.size) ||
+    entry.size <= 0 ||
     entry.size > 2 * 1024 * 1024
   )
     throw new Error("Missing or invalid file");
-  return { ...reply, delivered: true };
+  return { reply: { ...reply, delivered: true }, deliveryPath };
 }
 
 export async function* streamReply(
@@ -127,7 +138,7 @@ export async function* streamReply(
   const session = space.session(sessionId);
   let final = completed(result.turn);
   if (final) {
-    yield deliveryPath ? await agentResult(space, input, user, turnId) : final;
+    yield deliveryPath ? (await agentResult(space, input, user, turnId)).reply : final;
     return;
   }
 
@@ -188,7 +199,7 @@ export async function* streamReply(
         });
       }
     }
-    yield deliveryPath ? await agentResult(space, input, user, turnId) : final;
+    yield deliveryPath ? (await agentResult(space, input, user, turnId)).reply : final;
   } finally {
     unsubscribe();
   }
