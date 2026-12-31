@@ -44,6 +44,25 @@ test("one policy round trips, merges equivalent facts and only explicitly restor
   expect(restored.forgotten).toHaveLength(1);
 });
 
+test("an implicit edit cannot restore a forgotten sentence by dropping its terminator", () => {
+  const saved = changeMemory(
+    emptyMemory(),
+    { action: "remember", id: "old", text: "周报先写结论。" },
+    true,
+  );
+  const forgotten = changeMemory(saved, { action: "forget", id: "old" }, true);
+  const current = changeMemory(forgotten, {
+    action: "remember",
+    id: "weekly",
+    text: "周报先写风险",
+  });
+  const edit = { action: "edit", id: "weekly", text: "周报先写结论" } as const;
+  expect(changeMemory(current, edit, false)).toBe(current);
+  expect(changeMemory(current, edit, true).entries).toMatchObject([
+    { id: "weekly", text: edit.text },
+  ]);
+});
+
 test("malformed, oversized and conflicting state or operations fail closed", () => {
   const state = changeMemory(emptyMemory(), { action: "remember", id: "pm", text: "weekly" });
   for (const invalid of [

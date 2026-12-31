@@ -140,7 +140,7 @@ export function changeMemory(current: MemoryState, op: MemoryOp, explicit = fals
       return validate({ ...current, log: [...log, note].slice(-maxLog) });
     }
     // Older explicit notes and their tombstones can retain the sentence terminator.
-    if (action === "remember" && !explicit) {
+    if (!explicit) {
       const variants = new Set(["。", ".", "!", ";"].map((end) => digest(note.text + end)));
       if (
         forgotten.some((key) => variants.has(key)) ||
