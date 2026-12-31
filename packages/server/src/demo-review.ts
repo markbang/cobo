@@ -16,6 +16,51 @@ const heading = (title: string, zh: boolean) =>
 const timezone = "Asia/Shanghai";
 const days = { friday: "5", monday: "1", weekdays: "1-5", daily: "*" };
 
+const frequencies: [keyof typeof days, RegExp][] = [
+  ["friday", /(?:每个?)?(?:周|星期|礼拜)五|\b(?:(?:every|each)\s+)?fridays?\b/i],
+  ["monday", /(?:每个?)?(?:周|星期|礼拜)一|\b(?:(?:every|each)\s+)?mondays?\b/i],
+  ["weekdays", /(?:每个?)?工作日|\b(?:(?:every|each)\s+)?weekdays?\b/i],
+  ["daily", /每天|每日|\b(?:daily|(?:every|each) day)\b/i],
+];
+const weekly = /每周一次|每周(?![一二两三四五六日天末])|\b(?:every|each) week\b/i;
+const recurring =
+  /定期|周期|盯办|持续|每|工作日|\b(every|each|daily|weekly|weekdays|mondays|fridays|recurring|regularly|loop)\b/i;
+const otherFrequency =
+  /每|隔|双周|(?:周|星期|礼拜)[一二三四五六日天末]|工作日|[、和或至到][一二三四五六日天]|\b(?:every|each|daily|(?:mon|tues|wednes|thurs|fri|satur|sun|week)days?|mon|tue|wed|thu|fri|sat|sun|weekends?|bi-?weekly|fortnightly|monthly|quarterly|yearly)\b/i;
+const specificDate =
+  /[下本这](?:周|星期|礼拜)[一二三四五六日天]|明天|后天|\d[月/-]\d|\b(?:tomorrow|(?:next|this) \w+day)\b/i;
+const clock =
+  /(?:\bat\s+)?(?:(上午|早上|凌晨|中午|下午|晚上)\s*)?(?<![-\d])(\d{1,2}|十[一二]?|[一二两三四五六七八九])(?::(\d{2})|\s*[点时](半|\d{1,2})?分?|(?=\s*[ap]\.?m\b))(?:\s*([ap])\.?m\b)?/i;
+const otherTime =
+  /\d|[一二两三四五六七八九十几][点时分刻]|上午|早上|凌晨|中午|下午|晚上|\b(?:at|noon|midnight|morning|afternoon|evening|utc|gmt)\b/i;
+const hours = "零 一 二 三 四 五 六 七 八 九 十 十一 十二".split(" ");
+
+function reviewTime(text: string) {
+  const first = clock.exec(text);
+  if (otherTime.test(text.replace(clock, " "))) return null;
+  if (!first) return "16:00";
+  const [, period, hour, minutes, spoken, meridiem] = first;
+  let h = /^\d/.test(hour) ? Number(hour) : hours.indexOf(hour.replace("两", "二"));
+  const m = spoken === "半" ? 30 : Number(minutes ?? spoken ?? 0);
+  if (h < 0 || h > 23 || m > 59 || (period && meridiem)) return null;
+  if (period || meridiem) {
+    if (h < 1 || h > 12) return null;
+    h = (h % 12) + (/中午|下午|晚上|p/i.test(period || meridiem) ? 12 : 0);
+  }
+  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+}
+
+function reviewSchedule(text: string) {
+  const request = text.normalize("NFKC");
+  const remaining = request.replace(weekly, " ");
+  const selected = frequencies.find(([, pattern]) => pattern.test(remaining));
+  const rest = selected ? remaining.replace(selected[1], " ") : remaining;
+  if (specificDate.test(request) || otherFrequency.test(rest)) return null;
+  if (!recurring.test(request)) return selected || clock.test(rest) ? null : undefined;
+  const time = reviewTime(rest);
+  return time ? { time, frequency: selected?.[0] ?? "friday" } : null;
+}
+
 function progress(db: CoboDatabase, userId: string, zh: boolean) {
   const files = db
     .select({ n: count() })
@@ -71,19 +116,14 @@ export function review(ctx: Workspace, text: string, inbox: boolean, zh: boolean
   const title = reviewTitles[inbox ? "feedback" : "project"][zh ? "zh-CN" : "en"];
   const goal = zh ? `复盘${title}` : `Review ${title}`;
   const summary = progress(ctx.db, ctx.userId, zh);
-  const recurring =
-    /定期|周期|每[日天周个]|工作日|盯办|持续|\b(daily|weekly|every|weekdays|recurring|regularly|fridays|mondays|loop)\b/i.test(
-      text,
-    );
-  const frequency = /工作日|weekdays?/i.test(text)
-    ? "weekdays"
-    : /每天|每日|daily|every day/i.test(text)
-      ? "daily"
-      : /周一|monday/i.test(text)
-        ? "monday"
-        : "friday";
-  const time = /\b(?:[01]\d|2[0-3]):[0-5]\d\b/.exec(text)?.[0] ?? "16:00";
-  const card: InteractionSpec | undefined = recurring
+  const schedule = reviewSchedule(text);
+  if (schedule === null) {
+    const ask = zh
+      ? `尚未开启盯办。请选择每周五、每周一、工作日或每天，并给出一个时间（上海时间）。例如「每周一 09:30 ${goal}」。`
+      : `Tracking hasn’t started. Choose every Friday, every Monday, weekdays or daily, and specify one time (Shanghai time). For example: “${goal} every Monday at 09:30.”`;
+    return { goal, intro: ask, report: ask, synthesis: ask, files: [] };
+  }
+  const card: InteractionSpec | undefined = schedule
     ? {
         version: 1,
         fallback: zh
@@ -92,12 +132,12 @@ export function review(ctx: Workspace, text: string, inbox: boolean, zh: boolean
         component: {
           kind: "brief",
           title: heading(title, zh),
-          time,
+          time: schedule.time,
           parameters: [
             {
               id: "pm-review",
               label: zh ? "频率" : "Frequency",
-              optionId: frequency,
+              optionId: schedule.frequency,
               options: [
                 { id: "friday", label: zh ? "每周五" : "Every Friday" },
                 { id: "monday", label: zh ? "每周一" : "Every Monday" },
@@ -109,12 +149,12 @@ export function review(ctx: Workspace, text: string, inbox: boolean, zh: boolean
         },
       }
     : undefined;
-  const intro = recurring
+  const intro = schedule
     ? zh
       ? "确认后，我会定期核对 PM 的交付记录和待拍板事项。没有验收结果，不把交付当作完成。"
       : "Confirm to start checking PM files and open decisions. I won’t count a delivery as completion without test results."
     : summary;
-  const report = recurring
+  const report = schedule
     ? zh
       ? "复盘安排已拟好，确认前不会启动。"
       : "The review schedule is ready but will not start without confirmation."

@@ -178,6 +178,115 @@ for (const locale of ["zh-CN", "en"] as const) {
     expect(outside.state.artifacts).toEqual(prd.state.artifacts);
   });
 
+  test(`${locale}: PM proposes the requested wall clock without starting a review`, async () => {
+    const { send } = await fixture(locale);
+    const examples = zh
+      ? [
+          ["每周五下午3点复盘项目", "friday", "15:00"],
+          ["工作日9:30复盘项目", "weekdays", "09:30"],
+          ["每日早上8点半复盘项目", "daily", "08:30"],
+          ["每周一下午三点复盘项目重点", "monday", "15:00"],
+          ["定期复盘项目", "friday", "16:00"],
+          ["每周一次复盘项目", "friday", "16:00"],
+          ["每周五下午 3 点复盘项目", "friday", "15:00"],
+        ]
+      : [
+          ["Review project progress every Monday 9:30", "monday", "09:30"],
+          ["Track project progress on weekdays at 3 PM", "weekdays", "15:00"],
+          ["Review project progress daily at 12:05am", "daily", "00:05"],
+          ["Review project progress every Friday at 3:15 p.m.", "friday", "15:15"],
+          ["Review project progress weekly", "friday", "16:00"],
+          ["Review project progress every week at 12 PM", "friday", "12:00"],
+        ];
+    for (const [i, [text, optionId, time]] of examples.entries()) {
+      const { state } = await send(text, "pm");
+      expect(state.decisions).toHaveLength(i + 1);
+      expect(state.decisions[0]).toMatchObject({
+        botId: "pm",
+        status: "pending",
+        kind: "brief",
+        time,
+        parameters: [{ id: "pm-review", optionId }],
+      });
+      expect(state.loops).toBeEmpty();
+    }
+  });
+
+  test(`${locale}: an unsupported delegated review comes back to CoS with a next step, not a decision`, async () => {
+    const { send, ctx } = await fixture(locale);
+    const { state, reply } = await send(
+      zh ? "每周三9:30复盘项目进度" : "Review project progress every Wednesday",
+    );
+    expect(state.decisions).toBeEmpty();
+    expect(state.loops).toBeEmpty();
+    expect(await ctx.space.listCronJobs()).toBeEmpty();
+    expect(state.handoffs).toMatchObject([{ toBotId: "pm", status: "completed", artifactIds: [] }]);
+    expect(state.thread.at(-1)?.botId).toBe("cos");
+    for (const message of [reply, state.handoffs![0].report!]) {
+      expect(message).toMatch(
+        zh ? /每周五.*每周一.*工作日.*每天/ : /every Friday.*every Monday.*weekdays.*daily/i,
+      );
+      expect(message).toContain(zh ? "上海时间" : "Shanghai time");
+      expect(message).toContain(zh ? "尚未开启" : "hasn’t started");
+    }
+    const { state: retried } = await send(
+      zh
+        ? "每周一 09:30 复盘项目进度与风险"
+        : "Review project progress and risks every Monday at 09:30.",
+    );
+    expect(retried.decisions).toMatchObject([
+      {
+        botId: "pm",
+        kind: "brief",
+        time: "09:30",
+        parameters: [{ id: "pm-review", optionId: "monday" }],
+      },
+    ]);
+    expect(retried.loops).toBeEmpty();
+  });
+
+  test(`${locale}: PM asks for one supported frequency and time instead of guessing`, async () => {
+    const { send } = await fixture(locale);
+    const now = await send(zh ? "复盘本周项目进度" : "Review project progress this week", "pm");
+    expect(now.reply).toContain(zh ? "还不能据此判断进度" : "does not establish progress");
+    const requests = zh
+      ? [
+          "每周二",
+          "下周一",
+          "每周一和周五",
+          "每月1日",
+          "每周五25:10",
+          "每日9:30或10:30",
+          "工作日下午",
+          "每周五9:3",
+          "明天9:30",
+          "周一9:30",
+          "每周五-1:00",
+        ]
+      : [
+          "on Tuesdays",
+          "next Monday",
+          "every Monday and Friday",
+          "every other Friday",
+          "monthly",
+          "daily at 3:60 PM",
+          "weekdays at 9am or 5pm",
+          "every Friday at 15 PM",
+          "tomorrow at 9:30",
+          "on Monday at 9:30",
+          "weekly on Wed at 9:30",
+        ];
+    for (const when of requests) {
+      const { state, reply } = await send(
+        zh ? `${when}复盘项目` : `Review project progress ${when}`,
+        "pm",
+      );
+      expect(state.decisions).toBeEmpty();
+      expect(state.loops).toBeEmpty();
+      expect(reply).toContain(zh ? "上海时间" : "Shanghai time");
+    }
+  });
+
   test(`${locale}: only the bound review confirmation starts a real PM cron`, async () => {
     const { ctx, send, client, finish } = await fixture(locale);
     const { state } = await send(track, "pm");
