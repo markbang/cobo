@@ -67,6 +67,8 @@ COBO_ORIGIN=https://cobo.example.org bun packages/cobo-cli/build-mod.ts "$stage"
 
 将 `COBO_DB_PATH` 指向已有、可写、持久化的本地目录中的文件（默认文件名 `cobo.sqlite`）。依次运行 `bun run build` 和 `bun run start`。单个 Bun 进程在 `0.0.0.0:$PORT`（默认 `3000`）提供 API、服务端渲染和静态资源。由反向代理终止 HTTPS，并为 `/api/events`（SSE）关闭缓冲。
 
+将反向代理对 `GET /api/workbench` 的上游读取超时设为大于该路由在 Bun 中的 180 秒空闲超时（例如 200 秒）。首次打开工作台时，服务端可能要等安装、命令探针和钩子投递完成后才开始响应。
+
 ### 就绪条件与恢复
 
 首次经登录验证的工作区请求会初始化新助理，或升级 M0 绑定（安装版本 1）。流程复用已保存的工作区及会话 ID，检查主会话和记忆会话是否独立，运行安装脚本，核对工作区和挂载目录里的 CLI 是否一致。只补齐缺少的 `AGENTS.md`、`memory/entries.json`、`goals/` 和 `deliverables/`，不替换已有用户内容。

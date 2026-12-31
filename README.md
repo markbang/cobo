@@ -67,6 +67,8 @@ The platform must supply short-lived `COHUB_EXECUTION_TOKEN` grants for `POST /a
 
 Set `COBO_DB_PATH` to a file in an existing writable, persistent local directory (default file: `cobo.sqlite`). Run `bun run build` then `bun run start`. One Bun process serves the API, SSR and assets on `0.0.0.0:$PORT` (default `3000`). Terminate HTTPS at the proxy and disable buffering for `/api/events` (SSE).
 
+Set the proxy’s upstream read timeout for `GET /api/workbench` above Bun’s 180-second idle timeout for this route (for example, 200 seconds). First use can wait for setup, the command probe and hook delivery before sending any response bytes.
+
 ### Readiness and recovery
 
 The first authenticated workspace request provisions a new assistant or upgrades an M0 binding (setup version 1). It reuses saved workspace and session IDs, checks that the main and memory sessions are distinct, runs setup and compares the installed CLI to the mount. Missing `AGENTS.md`, `memory/entries.json`, `goals/` and `deliverables/` are initialized without replacing existing user content.

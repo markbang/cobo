@@ -17,11 +17,24 @@ test("development runs only the API behind Vite and keeps the event stream open"
   const server = { timeout: mock() };
   const get = (path: string) => options.fetch(new Request(`http://localhost${path}`), server);
   expect((await get("/")).status).toBe(404);
-  expect(await (await get("/api/workbench")).text()).toBe("/api/workbench");
+  expect(await (await get("/api/preferences")).text()).toBe("/api/preferences");
   expect(server.timeout).not.toHaveBeenCalled();
   const request = new Request("http://localhost/api/events?cursor=1");
   await options.fetch(request, server);
   expect(server.timeout).toHaveBeenCalledWith(request, 0);
+});
+
+test("only GET /api/workbench gets a bounded provisioning timeout", async () => {
+  const options = await serverOptions(development, api);
+  const server = { timeout: mock() };
+  const url = "http://localhost/api/workbench";
+  await options.fetch(new Request(url, { method: "POST" }), server);
+  await options.fetch(new Request(`${url}/other`), server);
+  expect(server.timeout).not.toHaveBeenCalled();
+  const request = new Request(`${url}?refresh=1`);
+  expect(await (await options.fetch(request, server)).text()).toBe("/api/workbench");
+  expect(server.timeout).toHaveBeenCalledTimes(1);
+  expect(server.timeout).toHaveBeenCalledWith(request, 180);
 });
 
 test("offline auth requires explicit local development or test", async () => {
@@ -59,6 +72,7 @@ test("the built app serves API, client assets and sanitized SSR from one listene
     using server = Bun.serve({ ...options, port: 0 });
     const get = (path: string, method = "GET") => fetch(new URL(path, server.url), { method });
     expect(await (await get("/api")).text()).toBe("/api");
+    expect(await (await get("/api/workbench")).text()).toBe("/api/workbench");
     const page = await get("/apiary");
     expect(await page.text()).toBe("rendered");
     expect(page.headers.get("cache-control")).toBe("no-store");
