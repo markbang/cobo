@@ -2,9 +2,9 @@
 
 [简体中文](./README.zh-CN.md)
 
-Cobo gives each user one personal assistant. The M0 workbench brings streaming replies, decision cards, notifications, recurring tasks (Loops) and editable memory into one conversation. The browser uses only Cobo’s same-origin `/api/*`; the server handles Cohub access.
+Cobo gives each user one personal assistant. Streaming replies, decisions, files, notifications, background tasks (Loops) and editable memory share one workbench. The browser uses only Cobo’s same-origin `/api/*`; the server handles Cohub access.
 
-**Status:** M1 adds resumable workspace setup, a packaged Mod, hook delivery checks, signed callbacks and a separate memory pass. These paths are tested locally, not against live Logto, Cohub, an issuer or a model. The M0 demo still runs without credentials. No platform rollout or production release has taken place.
+**Status:** M2 adds plan comparisons, multi-select, editable confirmations, private file previews and Loop runs to M1’s managed setup and memory pass. These paths are tested locally, not against live Logto, Cohub, an issuer or a model. No platform rollout or production release has taken place.
 
 ## Run locally without credentials
 
@@ -15,9 +15,13 @@ bun install --frozen-lockfile
 COBO_AUTH_MODE=dev bun run dev
 ```
 
-Open <http://127.0.0.1:5173> and sign in. Vite forwards `/api` to `127.0.0.1:3000`. Ask for a weekday briefing, watch the reply stream and choose **08:00** or **09:00**. Edit a memory, reload the page and check that the change remains.
+Open <http://127.0.0.1:5173> and sign in. Vite forwards `/api` to `127.0.0.1:3000`. Switch to English in Settings if needed.
 
-This is a scripted reply, not a scheduled delivery. The demo uses a local identity, in-memory SQLite and a process-local `FakeCohubAdapter`. Leave `COBO_DB_PATH` unset; restarting the API resets both stores. No live model calls, scheduled runs or hook deliveries take place. Dev auth only works on loopback in development or test.
+- **Conversation:** ask for a weekday briefing and choose **08:00** or **09:00**. Send `Compare plans`, `Multi-select` or `Confirm briefing` as separate messages. Make a choice, pick several sections or edit time and frequency before confirming. Reload to check the results. Confirming a card sends a reply; it does not schedule a job.
+- **Loops → New loop:** create a schedule in your browser’s time zone, a file watch (Memory or Deliverables) or an external webhook. **Run now** checks once without changing the schedule. Pause to disable triggers and trials. Only changed, nonempty completed summaries create quiet Inbox updates; unread updates fold by loop.
+- **Files:** create both file watches. Send `Deliverables` to preview and download Markdown, JSON, WebP and static HTML. The four registrations trigger one check per enabled Deliverables watch, not Memory. Edit a memory to test the other watch.
+
+Dev auth only works on loopback in development or test. Leave `COBO_DB_PATH` unset: the local identity, in-memory SQLite and `FakeCohubAdapter` reset on API restart. Replies are scripted. Development checks local schedules every minute; test mode has no automatic clock. Product edits and signed requests simulate hook delivery locally. No live model, platform schedule or external hook service is involved.
 
 ## Verify
 
@@ -30,7 +34,7 @@ bun run check-contrast
 bun run build
 bun audit --prod
 bunx playwright install --with-deps chromium
-bun run e2e
+CI=true bun run e2e --retries=0
 ```
 
 Playwright starts the built app on `127.0.0.1:4173` with zero retries. Keep that port free. For a manual single-process preview after building, run the following instead of `bun run start`, which forces production mode:
@@ -41,6 +45,8 @@ NODE_ENV=test COBO_AUTH_MODE=dev COBO_DB_PATH=:memory: \
 ```
 
 To repeat just the M1 integration checks, run `bun test packages/server/src/provision/mod-integration.test.ts packages/server/src/memory-pass.test.ts`. The first test runs the packaged setup, command probe and generated file hook in a temporary workspace with a read-only Mod directory. The SDK transport and hook event are simulated locally. The second uses signed test callbacks and a loopback SDK endpoint, not live credentials.
+
+For focused M2 coverage, run `bun test packages/server/src/{cards,artifacts,loop-runs,webhooks,db/loop-upgrade}.test.ts` in Bash. The full browser suite shares one offline user across file previews, decisions and Loops. The signed relay test uses a loopback SDK endpoint; acceptance in this fixture does not verify a live issuer or hook.
 
 ## Configure a live integration
 
@@ -69,7 +75,25 @@ Set `COBO_DB_PATH` to a file in an existing writable, persistent local directory
 
 Set the proxy’s upstream read timeout for `GET /api/workbench` above Bun’s 180-second idle timeout for this route (for example, 200 seconds). First use can wait for setup, the command probe and hook delivery before sending any response bytes.
 
+### Loops and signed webhooks
+
+Enable scheduled prompts, dynamic file hooks and the webhook relay on the platform. Use a separate, stable server-only `COBO_WEBHOOK_SECRET` in production (at least 32 random bytes encoded as text). Without it, keys derive from `LOGTO_COOKIE_SECRET`, or an ephemeral root in dev. After rotating the root or changing the origin, have each owner reopen **Get URL and key** and update the sender. This also repairs legacy relay hooks.
+
+The owner explicitly requests the Cobo endpoint and masked signing key, never a platform credential. Send UTF-8 `application/json` (≤64 KiB) with a unique `eventId`, stable across retries. Set `X-Cobo-Timestamp` to Unix seconds within five minutes and `X-Cobo-Signature` to `sha256=` plus lowercase hex HMAC-SHA256 over `timestamp + "." + exact body bytes`, using the key as literal text. HTTP 202 means accepted or duplicate, not completed. Check the latest run in Loops. See the [delivery contract](./packages/server/src/webhooks.md) for retries and errors.
+
+The server forwards only `eventId` through the SDK’s anonymous `space.webhooks.trigger` with a distinct per-hook relay secret, never the sender key, browser cookie or OAuth token. The internal callback still needs a verified execution grant. Loop summaries come from the completed turn and do not feed user memory.
+
+### Private files and proxy limits
+
+The assistant follows [cobo-delivery](./packages/cobo-cli/mod/.agents/skills/cobo-delivery/SKILL.md). Only the `artifact` CLI command registers a finished file under `deliverables/`. Preview and download require the owner and original message/block. The server reads the entire source into a private, immediately unlinked file and checks its SHA-256 against registration **before sending the first byte**. Changed content returns 409; register the new version separately.
+
+- Provide a writable POSIX `TMPDIR` with at least **1 GiB free** plus headroom per process. Registration and file reads share eight slots; downloads and registration are capped at 128 MiB per file. A ninth concurrent operation returns 429.
+- Previews allow up to 12 MiB for PNG, JPEG, GIF or WebP and 2 MiB for supported text, code, Markdown or HTML. HTML is a sandboxed static rendering of text and basic structure, without original styles, scripts, interactive links or external resources. Download the original for unsupported previews.
+- Allow 60 seconds for source ingestion, 90 seconds for the registration callback and 300 seconds total for preview/download snapshots and streaming. Set proxy upstream timeouts above 90 seconds for `POST /api/internal/agent/artifact` and above 300 seconds for `/api/artifacts/*`. Disable response buffering for file streams and SSE.
+
 ### Readiness and recovery
+
+Before upgrading, back up SQLite consistently, including WAL state. Startup migration `0001_loop_run` adds nullable `loops.run_json` without rewriting schedules or existing decision JSON. Open the workbench as the owner to complete the setup upgrade before enabling senders; callbacks cannot perform this step.
 
 The first authenticated workspace request provisions a new assistant or upgrades an M0 or M1 binding (setup version 1 or 2). It reuses saved workspace and session IDs, checks that the main and memory sessions are distinct, refreshes the managed CLI and skills, and compares the installed CLI to the mount. Missing `AGENTS.md`, `memory/entries.json`, `goals/` and `deliverables/` are initialized without replacing existing user content.
 
