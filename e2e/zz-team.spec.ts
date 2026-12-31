@@ -338,6 +338,65 @@ test("a custom teammate keeps its edited remit and a separate conversation", asy
   await expect(page.getByRole("main").getByText(text)).toHaveCount(0);
 });
 
+test("PM starts Friday tracking only after confirmation and reports quietly", async ({ page }) => {
+  const title = "反馈箱进度与风险";
+  const drawer = page.getByRole("dialog", { name: "盯办" });
+  const loop = drawer.getByRole("article", { name: title, exact: true });
+  await choose(page, "PM");
+  const prior = await snapshot(page);
+  await send(page, "每周五复盘反馈箱进度和风险");
+  const form = page.getByRole("main").getByRole("form", { name: `开启盯办：${title}（上海时间）` });
+  await expect(form.getByLabel("时间")).toHaveValue("16:00");
+  await expect(form.getByRole("combobox", { name: "频率" })).toHaveValue("friday");
+  const confirm = button(form, "确认开启盯办");
+  await expect(confirm).toBeVisible();
+  await capture(page, "desktop-zh-light-review");
+  expect((await snapshot(page)).loops).toEqual(prior.loops);
+  await confirm.click();
+  await expect(page.getByRole("main").getByRole("article").last()).toContainText(
+    `已开启盯办：${title}`,
+  );
+  await button(page, "盯办").click();
+  await expect(loop).toContainText("每周五 16:00 · Asia/Shanghai");
+  await expect(loop.getByRole("switch")).toBeChecked();
+  await expect(loop.getByRole("status")).toHaveText("尚未触发");
+  await button(loop, `立即试跑 ${title}`).click();
+  await expect(loop.getByRole("status")).toContainText("已完成");
+  await expect(loop.getByRole("status")).toContainText("最近一次验收结果");
+  const state = await snapshot(page);
+  const created = state.loops.filter((item) => !prior.loops.some((old) => old.id === item.id));
+  expect(created).toMatchObject([
+    {
+      botId: "pm",
+      title,
+      trigger: { kind: "schedule", cron: "0 16 * * 5", timezone: "Asia/Shanghai" },
+      lastRun: { status: "completed" },
+    },
+  ]);
+  const summary = created[0].lastRun!.summary!;
+  expect(summary).toContain("最近一次验收结果");
+  expect(state.notifications.filter((item) => item.title === summary)).toMatchObject([
+    { botId: "pm", delivery: "silent" },
+  ]);
+  await capture(page, "desktop-zh-light-review-run");
+  await button(drawer, "关闭").click();
+  await expect(page.getByText(summary).filter({ visible: true })).toHaveCount(0);
+  await page.getByRole("button", { name: /^(动态|待拍板)/ }).click();
+  const inbox = page.getByRole("dialog", { name: "动态" });
+  const notice = inbox.getByRole("article").filter({ hasText: summary });
+  await expect(notice.getByText("PM", { exact: true })).toBeVisible();
+  await expect(notice).toContainText("静默");
+  await button(inbox, "关闭").click();
+  await choose(page, "CoS");
+  await button(page, "盯办").click();
+  await expect(drawer.getByRole("radio", { name: "CoS" })).toBeChecked();
+  await expect(loop).toHaveCount(0);
+  await drawer.getByRole("radio", { name: "全部" }).check();
+  await expect(loop.getByText("PM", { exact: true })).toBeVisible();
+  await expect(loop).toContainText(summary);
+  await capture(page, "desktop-zh-light-review-team");
+});
+
 test.describe("phone", () => {
   test.use({
     viewport: { width: 390, height: 844 },

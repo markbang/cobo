@@ -6,7 +6,7 @@ import { useAction, useCobo } from "./connection";
 import { Owner, PanelScope, useEditorTrigger, type Scope } from "./feed";
 import { LatestRun } from "./loop-run";
 import { WebhookSetup } from "./loop-webhook";
-import { schedule, scheduleLabel, type schedules } from "./model";
+import { schedule, scheduleLabel, schedules } from "./model";
 import "./loops.css";
 
 function Loop({ loop, team }: { loop: LoopSpec; team: boolean }) {
@@ -56,7 +56,7 @@ function Loop({ loop, team }: { loop: LoopSpec; team: boolean }) {
 }
 
 function NewLoop({ close }: { close: () => void }) {
-  const { t, botId } = useCobo();
+  const { t, botId, locale } = useCobo();
   const { api, busy, run, error } = useAction();
   const [kind, setKind] = useState<HookTriggerSpec["kind"]>("schedule");
   const [title, setTitle] = useState("");
@@ -114,9 +114,11 @@ function NewLoop({ close }: { close: () => void }) {
             <label>
               {t("重复", "Repeat")}
               <select name="days" disabled={busy}>
-                <option value="daily">{t("每天", "Daily")}</option>
-                <option value="weekdays">{t("周一至周五", "Weekdays")}</option>
-                <option value="monday">{t("每周一", "Mondays")}</option>
+                {Object.entries(schedules).map(([id, frequency]) => (
+                  <option key={id} value={id}>
+                    {frequency[locale]}
+                  </option>
+                ))}
               </select>
             </label>
             <label>

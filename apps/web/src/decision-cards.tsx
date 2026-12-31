@@ -3,6 +3,7 @@ import { Button } from "@cobo/ui";
 import { ArrowRight } from "lucide-react";
 import { useCallback, useSyncExternalStore } from "react";
 import { useAction, useCobo } from "./connection";
+import { briefActionLabel } from "./model";
 import "./decision-cards.css";
 
 type Card<Kind extends DecisionCard["kind"]> = Extract<DecisionCard, { kind: Kind }>;
@@ -88,7 +89,7 @@ function useDraft(id: string) {
 }
 
 export function EditableDecision({ card }: { card: Card<"multi" | "brief"> }) {
-  const { t, snapshot } = useCobo();
+  const { t, locale, snapshot } = useCobo();
   const { api, busy, run, error } = useAction();
   const { messageId, blockId } = card;
   const { fields, edit } = useDraft(`${snapshot!.viewer.id}:${card.id}`);
@@ -177,7 +178,7 @@ export function EditableDecision({ card }: { card: Card<"multi" | "brief"> }) {
         <Button type="submit" tone={empty ? "soft" : "primary"} disabled={busy || empty}>
           {card.kind === "multi"
             ? t("确认选择", "Confirm selection")
-            : t("确认简报", "Confirm briefing")}
+            : briefActionLabel(card, locale)}
         </Button>
         {card.kind === "multi" && (
           <span className="muted">
