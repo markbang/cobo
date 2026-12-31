@@ -4,31 +4,16 @@ import { Check, CircleDashed, Download, FileText } from "lucide-react";
 import { Prose } from "./prose";
 import { useAction, useCobo } from "./connection";
 import { decisionAt } from "./model";
+import { Comparison, EditableDecision } from "./decision-cards";
+import { decisionResult } from "./decision-result";
 
-type Choices = Pick<DecisionCard, "messageId" | "blockId" | "title" | "options">;
+type Choices = Pick<DecisionCard, "messageId" | "blockId" | "options">;
 
-function Options({ choices, decision }: { choices: Choices; decision?: DecisionCard }) {
+function Options({ choices, decision = false }: { choices: Choices; decision?: boolean }) {
   const { api, run, busy, error } = useAction();
-  const { t } = useCobo();
-  const { messageId, blockId, title, options } = choices;
-  if (decision && decision.status !== "pending") {
-    return (
-      <div className="resolved">
-        <Check size={16} />
-        {title} ·{" "}
-        {options.find((item) => item.id === decision.optionId)?.label ?? t("已略过", "Dismissed")}
-      </div>
-    );
-  }
+  const { messageId, blockId, options } = choices;
   return (
-    <section className={decision ? "choice decision" : "choice"}>
-      {decision && (
-        <div className="caption">
-          <CircleDashed size={15} />
-          {t("待拍板", "Decision needed")}
-        </div>
-      )}
-      <h2>{title}</h2>
+    <>
       <div className="actions">
         {options.map((option) => (
           <Button
@@ -51,12 +36,36 @@ function Options({ choices, decision }: { choices: Choices; decision?: DecisionC
         ))}
       </div>
       {error}
-    </section>
+    </>
   );
 }
 
 export function Decision({ card }: { card: DecisionCard }) {
-  return <Options choices={card} decision={card} />;
+  const { t, locale } = useCobo();
+  if (card.status !== "pending") {
+    return (
+      <div className="resolved">
+        <Check size={16} />
+        {card.title} · {decisionResult(card, locale)}
+      </div>
+    );
+  }
+  return (
+    <section className="choice decision">
+      <div className="caption">
+        <CircleDashed size={15} />
+        {t("待拍板", "Decision needed")}
+      </div>
+      <h2>{card.title}</h2>
+      {card.kind === "comparison" ? (
+        <Comparison card={card} />
+      ) : card.kind === "multi" || card.kind === "brief" ? (
+        <EditableDecision card={card} />
+      ) : (
+        <Options choices={card} decision />
+      )}
+    </section>
+  );
 }
 
 export function Interaction({
@@ -70,11 +79,16 @@ export function Interaction({
 }) {
   const { snapshot, api } = useCobo();
   const { component, fallback } = spec;
-  if (component.kind === "decision") {
+  if (component.kind !== "options" && component.kind !== "artifact") {
     const card = decisionAt(snapshot!.decisions, messageId, blockId);
-    if (card) return <Decision card={card} />;
+    if (card && (card.kind ?? "decision") === component.kind) return <Decision card={card} />;
   } else if (component.kind === "options") {
-    return <Options choices={{ ...component, messageId, blockId }} />;
+    return (
+      <section className="choice">
+        <h2>{component.title}</h2>
+        <Options choices={{ ...component, messageId, blockId }} />
+      </section>
+    );
   } else if (
     component.kind === "artifact" &&
     snapshot!.artifacts.some((item) => item.id === component.artifactId)

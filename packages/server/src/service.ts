@@ -3,6 +3,7 @@ import { eq } from "drizzle-orm";
 import { createAuth, readViewer, type Auth, type Principal } from "./auth";
 import { FakeCohubAdapter, SdkCohubAdapter, type AssistantSpace, type CohubAdapter } from "./cohub";
 import { messages, openDatabase, type CoboDatabase } from "./db";
+import { demoCards } from "./demo-cards";
 import { unwrap } from "./errors";
 import { Feed } from "./feed";
 import { provisionAssistantSpace } from "./provision";
@@ -42,7 +43,7 @@ async function* demo(text: string, locale: Preferences["locale"]) {
         '"options":[{"id":"early","label":"08:00"},{"id":"later","label":"09:00"}]}}</interaction-',
         "json>",
       ];
-  for (const chunk of parts) {
+  for (const chunk of demoCards(text, locale) ?? parts) {
     await Bun.sleep(90);
     yield chunk;
   }
