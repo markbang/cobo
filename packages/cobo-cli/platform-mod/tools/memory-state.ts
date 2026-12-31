@@ -19,9 +19,9 @@ const normalized = (text: string) =>
   text.normalize("NFKC").toLowerCase().replace(/\s+/gu, " ").trim();
 const digest = (text: string) => createHash("sha256").update(normalized(text)).digest("hex");
 const credentials =
-  /password|passwd|passphrase|\bpwd\b|secret|token|bearer|authorization|api[ _-]?key|access[ _-]?key|private[ _-]?key|session[ _-]?cookie|密码|密钥|口令|令牌|验证码|银行卡|信用卡|卡号|凭据|\bcvv\b|\bcvc\b/iu;
+  /password|passwd|passphrase|passcode|\b(?:pwd|otp|pin|cvv|cvc)\b|secret|token|bearer|authorization|api[ _-]?key|access[ _-]?key|private[ _-]?key|cookie|密码|密钥|口令|令牌|验证码|银行卡|信用卡|卡号|凭据|凭证/iu;
 const opaque =
-  /(?:sk[-_]|gh[pousr]_|github_pat_|xox[baprs]-|akia|asia)[\w-]{6,}|eyj[\w-]+\.[\w-]+\.|:\/\/[^\s/]+:[^\s/]+@/iu;
+  /\b(?:sk[-_]|gh[pousr]_|github_pat_|xox[baprs]-)[\w-]{6,}|\b(?:akia|asia)[a-z0-9]{16}\b|eyj[\w-]+\.[\w-]+\.|:\/\/[^\s/]+:[^\s/]+@/iu;
 
 export function safeMemoryText(text: string): boolean {
   if (typeof text !== "string" || text.length > 8192 || !text.isWellFormed()) return false;
@@ -96,7 +96,7 @@ function validate(state: MemoryState) {
   ) {
     throw new Error("invalid_memory_history");
   }
-  if (Buffer.byteLength(JSON.stringify(state) + "\n") > maxMemoryBytes)
+  if (Buffer.byteLength(JSON.stringify(state, null, 2) + "\n") > maxMemoryBytes)
     throw new Error("memory_full");
   return state;
 }

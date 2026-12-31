@@ -5,16 +5,23 @@ import { InteractionParser } from "../../protocol/src";
 
 const root = join(import.meta.dir, "../platform-mod");
 const system = ".cohub/APPEND_SYSTEM.md";
-const skills = ["cobo-acceptance", "cobo-decision", "cobo-delivery", "cobo-tradeoffs"];
+const skills = [
+  "cobo-acceptance",
+  "cobo-decision",
+  "cobo-delivery",
+  "cobo-memory",
+  "cobo-tradeoffs",
+];
+const tools = ["tools/cobo.ts", "tools/memory-state.ts"];
 const skillPath = (name: string) => `.agents/skills/${name}/SKILL.md`;
 const read = (path: string) =>
   new TextDecoder("utf-8", { fatal: true }).decode(readFileSync(join(root, path)));
 
-test("the platform Mod distributes only regular UTF-8 instruction and skill files", () => {
+test("the platform Mod distributes only regular UTF-8 instructions, skills and local tools", () => {
   const files = readdirSync(root, { recursive: true, encoding: "utf8" }).filter(
     (path) => !lstatSync(join(root, path)).isDirectory(),
   );
-  expect(files.sort()).toEqual([system, "AGENTS.md", ...skills.map(skillPath)].sort());
+  expect(files.sort()).toEqual([system, "AGENTS.md", ...skills.map(skillPath), ...tools].sort());
   for (const path of files) {
     expect(lstatSync(join(root, path)).isFile()).toBeTrue();
     expect(read(path)).not.toContain("\0");
@@ -22,6 +29,18 @@ test("the platform Mod distributes only regular UTF-8 instruction and skill file
   for (const path of [system, "AGENTS.md", skillPath("cobo-delivery")]) {
     expect(read(path)).toContain("cobo-delivery-v1");
     expect(read(path)).toContain("cobo-delivery-v2");
+  }
+});
+
+test("only foreground tasks route to local tools, never the read-only memory pass", () => {
+  for (const file of [system, "AGENTS.md", skillPath("cobo-memory")]) {
+    expect(read(file)).toMatch(/Memory pass:.*no tools/i);
+  }
+  for (const file of ["AGENTS.md", skillPath("cobo-memory"), tools[0]]) {
+    expect(read(file)).toContain("cobo-memory-v1");
+  }
+  for (const file of tools) {
+    expect(read(file)).not.toMatch(/\bfetch\b|COHUB_|process\.env|\bBun\b/);
   }
 });
 
