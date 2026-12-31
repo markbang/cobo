@@ -394,7 +394,7 @@ async function stream(ctx: Workspace, item: ThreadItem, prompt: Prompt) {
         } else {
           const final = parser(ctx);
           const parts = appendParts(final.push(text), final.finish());
-          assertInlineReply(parts);
+          assertInlineReply(parts, prompt.task);
           draft = ctx.db.transaction(() => finish(ctx, { ...item, parts }, reply.turnId));
         }
         ctx.feed.publish();
