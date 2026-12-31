@@ -109,13 +109,13 @@ function fakeSpace(
       return sessionId;
     },
     checkSession,
-    async *stream(input) {
+    async *stream(input: Prompt & { simulate?: (turnId: string) => AsyncIterable<string> }) {
       input.signal?.throwIfAborted();
       await checkSession(input.sessionId);
       const turnId = next("turn");
       input.onAccepted?.(turnId);
       let text = "";
-      for await (const chunk of reply(input)) {
+      for await (const chunk of input.simulate?.(turnId) ?? reply(input)) {
         input.signal?.throwIfAborted();
         text += chunk;
         yield { turnId, text, done: false };

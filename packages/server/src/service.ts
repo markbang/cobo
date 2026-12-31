@@ -1,10 +1,10 @@
-import type { Preferences } from "@cobo/protocol";
 import { eq } from "drizzle-orm";
-import { createAuth, readViewer, type Auth, type Principal } from "./auth";
+import { createAuth, type Auth, type Principal } from "./auth";
 import { FakeCohubAdapter, SdkCohubAdapter, type AssistantSpace, type CohubAdapter } from "./cohub";
 import { messages, openDatabase, type CoboDatabase } from "./db";
-import { demoCards } from "./demo-cards";
 import { tickOffline } from "./demo-loops";
+import { demoCheck } from "./demo-review";
+import { demoReply } from "./demo-team";
 import { fail } from "./errors";
 import { Feed } from "./feed";
 import { provisionAssistantSpace, reopenOffline } from "./provision";
@@ -27,37 +27,8 @@ export type Workspace = {
   webhookKeys: (id: string) => { external: string; relay: string };
   signal: AbortSignal;
   background: (run: Promise<void>) => void;
+  simulate?: typeof demoReply;
 };
-
-async function* demo(text: string, locale: Preferences["locale"]) {
-  const zh = locale === "zh-CN";
-  if (/^\[cobo-loop:[\w-]+\]\n/.test(text)) {
-    const title = text.split("\n")[1];
-    yield zh ? `${title}：已检查，没有待处理事项。` : `${title}: Checked, nothing needs attention.`;
-    return;
-  }
-  const time = /^(08:00|09:00)$/.exec(text)?.[1];
-  const parts = time
-    ? zh
-      ? ["选好了，", `工作日晨报时间是 ${time}。`]
-      : ["Got it. ", `Weekday briefings at ${time}.`]
-    : [
-        zh ? "工作日的晨报，" : "For your weekday briefing, ",
-        zh
-          ? "我建议先列今天的日程，再列需要你拍板的事。"
-          : "I’d put your calendar first, then decisions that need your attention.",
-        "\n\n<interac",
-        'tion-json>{"version":1,',
-        `"fallback":"${zh ? "晨报选 08:00 还是 09:00？" : "Briefing at 08:00 or 09:00?"}",`,
-        `"component":{"kind":"decision","title":"${zh ? "工作日几点看晨报？" : "When should your weekday briefing arrive?"}",`,
-        '"options":[{"id":"early","label":"08:00"},{"id":"later","label":"09:00"}]}}</interaction-',
-        "json>",
-      ];
-  for (const chunk of demoCards(text, locale) ?? parts) {
-    await Bun.sleep(90);
-    yield chunk;
-  }
-}
 
 export class Service {
   readonly db: CoboDatabase;
@@ -106,9 +77,7 @@ export class Service {
     const { userId } = caller;
     let fake = this.fakes.get(userId);
     if (!fake) {
-      fake = new FakeCohubAdapter(caller.cohubUserId, ({ text }) =>
-        demo(text, readViewer(this.db, userId).preferences.locale),
-      );
+      fake = new FakeCohubAdapter(caller.cohubUserId, (input) => demoCheck(this.db, userId, input));
       if ("grant" in caller) fail("unavailable");
       reopenOffline(this.db, userId, fake, this.auth.origin);
       this.fakes.set(userId, fake);
@@ -177,6 +146,7 @@ export class Service {
           origin: this.auth.origin,
           memoryIdleMs: this.memoryIdleMs,
           offline: adapter.kind === "fake",
+          simulate: adapter.kind === "fake" ? demoReply : undefined,
           webhookKeys: (id) => this.webhookKeys(userId, binding.space.id, id),
           signal: this.shutdown.signal,
           background: (run) => {
