@@ -6,6 +6,8 @@ import { X } from "lucide-react";
 import { useId, useLayoutEffect, useRef, type ComponentProps, type ReactNode } from "react";
 import { tokens } from "./tokens.stylex";
 
+export { BotAvatar } from "./bot-avatar";
+
 const styles = stylex.create({
   button: {
     display: "inline-flex",
