@@ -1,0 +1,9 @@
+{
+  "name": "@cobo/sdk",
+  "private": true,
+  "type": "module",
+  "exports": "./src/index.ts",
+  "dependencies": {
+    "@cobo/protocol": "workspace:*"
+  }
+}
