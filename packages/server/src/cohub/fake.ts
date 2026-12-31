@@ -38,6 +38,7 @@ function fakeSpace(
   const files = memoryFiles();
   const sessions = new Set<string>();
   const jobs = new Map<string, CronJob>();
+  const turns = new Map<string, { sessionId: string; prompt: string; text: string }>();
   let sequence = 0;
   const next = (kind: string) => `${id}-${kind}-${++sequence}`;
   const mount = (modSpaceId: string): Mount => ({
@@ -63,6 +64,7 @@ function fakeSpace(
       input.signal?.throwIfAborted();
       await checkSession(input.sessionId);
       const turnId = next("turn");
+      input.onAccepted?.(turnId);
       let text = "";
       for await (const chunk of reply(input)) {
         input.signal?.throwIfAborted();
@@ -70,7 +72,23 @@ function fakeSpace(
         yield { turnId, text, done: false };
       }
       input.signal?.throwIfAborted();
+      turns.set(turnId, { sessionId: input.sessionId, prompt: input.text, text });
       yield { turnId, text, done: true };
+    },
+    async submit({ sessionId, text }) {
+      await checkSession(sessionId);
+      const id = next("turn");
+      turns.set(id, { sessionId, prompt: text, text: "" });
+      return id;
+    },
+    async settled(sessionId, turnId) {
+      const turn = turns.get(turnId);
+      if (turn?.sessionId !== sessionId) throw new HttpError("Unknown turn", 404, null);
+      return turn;
+    },
+    async readBytes(path) {
+      const file = await files.read(path);
+      return file ? new TextEncoder().encode(file.content) : null;
     },
     async listMods() {
       return mod ? [{ ...mod }] : [];

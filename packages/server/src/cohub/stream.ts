@@ -3,7 +3,7 @@ import type { Prompt, Reply } from "./types";
 
 type Space = ReturnType<CohubClient["space"]>;
 
-function textOf(blocks: ContentBlock[]) {
+export function textOf(blocks: ContentBlock[]) {
   return blocks.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("");
 }
 
@@ -39,6 +39,7 @@ export async function* streamReply(space: Space, input: Prompt): AsyncGenerator<
     throw new Error("Assistant prompt was not accepted in the requested session");
   }
   const turnId = result.turn.id;
+  input.onAccepted?.(turnId);
   const session = space.session(sessionId);
   let final = completed(result.turn);
   if (final) {

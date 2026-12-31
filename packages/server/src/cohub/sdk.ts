@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { createCohubClient, type CohubClient } from "@neta-art/cohub";
-import { streamReply } from "./stream";
+import { streamReply, textOf } from "./stream";
 import type { AssistantSpace, CohubAdapter, SpaceFiles } from "./types";
 
 type Space = ReturnType<CohubClient["space"]>;
@@ -61,6 +61,32 @@ function bind(client: CohubClient, space: Space): AssistantSpace {
       await space.session(id).get();
     },
     stream: (input) => streamReply(space, input),
+    async submit({ sessionId, clientMessageId, compactFirst, text }) {
+      const result = await space.prompt({
+        sessionId,
+        clientMessageId,
+        compactFirst,
+        content: [{ type: "text", text }],
+      });
+      if (result.mode !== "immediate" || result.turn.sessionId !== sessionId)
+        throw new Error("Prompt rejected");
+      return result.turn.id;
+    },
+    async settled(sessionId, turnId) {
+      const { turn } = await space.session(sessionId).turns.get(turnId);
+      if (turn.id !== turnId || turn.sessionId !== sessionId) throw new Error("Unexpected turn");
+      if (turn.status !== "completed") return null;
+      return {
+        prompt: turn.userText ?? textOf(turn.userContent),
+        text: turn.assistantContent?.length
+          ? textOf(turn.assistantContent)
+          : (turn.assistantText ?? ""),
+      };
+    },
+    async readBytes(path) {
+      const file = await space.files.get(path);
+      return file ? file.bytes() : null;
+    },
     async listMods() {
       return (await space.mods.list()).items;
     },
@@ -100,12 +126,13 @@ export class SdkCohubAdapter implements CohubAdapter {
   constructor(
     private readonly cohubUserId: string,
     credential: string | CohubClient,
+    baseUrl?: string,
   ) {
     if (!cohubUserId || !credential) throw new Error("Cohub user and credential required");
     this.owned = typeof credential === "string";
     this.client =
       typeof credential === "string"
-        ? createCohubClient({ getAccessToken: () => credential })
+        ? createCohubClient({ baseUrl, getAccessToken: () => credential })
         : credential;
   }
 

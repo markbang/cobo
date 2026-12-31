@@ -168,6 +168,10 @@ export function createAuth(db: CoboDatabase, env: Environment = process.env) {
     origin,
     routes,
     readPrincipal,
+    hasSession(req: Request) {
+      const id = sessionId(req);
+      return !!id && store.load(id) !== null;
+    },
     readExecution: (req: Request) => readExecution(db, req, signingKey, env.COHUB_BASE_URL),
   };
 }
