@@ -165,7 +165,7 @@ function inbox(zh: boolean) {
       ? "反馈箱首版先解决一件事：提完意见，回来能看见谁在处理、最后怎么处理。"
       : "Start with a feedback inbox where authors can return to a report and see who took it and what happened.",
     report: zh
-      ? "反馈箱 PRD、验收清单和里程碑已整理，覆盖断网重试和多人同时认领。只待确认首版是否加结案邮件。"
+      ? "反馈箱规格、验收清单和里程碑已备好。只待确认首版是否发结案邮件。"
       : "The feedback inbox PRD, checklist and milestones cover offline retries and competing claims. The only open scope item is email on closure.",
     synthesis: zh
       ? "建议反馈箱先只在站内显示结果，把精力用在防止漏接和重复认领上。首批 5 条结案中，若有至少 2 条因找不到结果而被追问，再优先加邮件。"

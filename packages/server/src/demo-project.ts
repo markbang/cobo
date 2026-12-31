@@ -165,7 +165,7 @@ async function complete(ctx: Workspace, pm: Workspace, task: Dispatch, job: Plan
     const next =
       decision?.status === "pending"
         ? zh
-          ? `\n\n待拍板 · 到 ${name} 对话确认「${decision.title}」`
+          ? `\n\n到 ${name} 对话拍板：${decision.title}`
           : `\n\nOpen decision in ${name}’s chat: ${decision.title}`
         : "";
     await finishOfflineHandoff(ctx, synthesis, job.synthesis + next);
