@@ -129,10 +129,12 @@ export function Feed() {
         ) : (
           <p className="empty">
             <Bell />
-            {t(
-              "暂无提醒。盯办有进展时，可以来这里查看。",
-              "No updates yet. Check here for news from your loops.",
-            )}
+            {snapshot!.chatOnly
+              ? t("暂无提醒。", "No updates yet.")
+              : t(
+                  "暂无提醒。盯办有进展时，可以来这里查看。",
+                  "No updates yet. Check here for news from your loops.",
+                )}
           </p>
         )}
       </section>
@@ -175,15 +177,24 @@ export function Settings() {
           <option value="dark">{t("深色", "Dark")}</option>
         </select>
       </label>
-      <div className="row panel-settings">
-        {t("显示提醒横幅", "Show banners")}
-        <Toggle
-          label={t("显示提醒横幅", "Show banners")}
-          checked={preferences.notifications}
-          disabled={busy}
-          onCheckedChange={(notifications) => change({ notifications })}
-        />
-      </div>
+      {snapshot!.chatOnly ? (
+        <p className="muted">
+          {t(
+            "直聊模式：请分别联系各位成员。暂不支持自动盯办、外部触发或成员间派活。",
+            "Chat only. Message each teammate directly. Automatic follow-ups, external triggers and delegation are unavailable.",
+          )}
+        </p>
+      ) : (
+        <div className="row panel-settings">
+          {t("显示提醒横幅", "Show banners")}
+          <Toggle
+            label={t("显示提醒横幅", "Show banners")}
+            checked={preferences.notifications}
+            disabled={busy}
+            onCheckedChange={(notifications) => change({ notifications })}
+          />
+        </div>
+      )}
       {error}
       <Button tone="soft" disabled={busy} onClick={() => run(() => api.logout())}>
         <LogOut size={16} />

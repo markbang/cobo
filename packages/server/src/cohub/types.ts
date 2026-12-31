@@ -15,6 +15,7 @@ export type Prompt = {
   sessionId: string;
   text: string;
   clientMessageId?: string;
+  chatSystem?: string;
   onAccepted?: (turnId: string) => void;
   compactFirst?: boolean;
   signal?: AbortSignal;

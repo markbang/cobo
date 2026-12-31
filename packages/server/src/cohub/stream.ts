@@ -33,6 +33,11 @@ export async function* streamReply(space: Space, input: Prompt): AsyncGenerator<
     sessionId,
     clientMessageId,
     compactFirst,
+    ...(input.chatSystem !== undefined && {
+      mode: "chat",
+      accessMode: "read_only",
+      systemPrompt: { text: input.chatSystem },
+    }),
     content: [{ type: "text", text: input.text }],
   });
   if (
@@ -83,8 +88,14 @@ export async function* streamReply(space: Space, input: Prompt): AsyncGenerator<
         final = completed(terminal);
         if (!final) throw new Error("Invalid final turn status");
       } else if (Date.now() >= checkAt) {
-        const { turn } = await session.turns.get(turnId, { signal });
-        if (turn.id !== turnId || turn.sessionId !== sessionId) throw new Error("Unexpected turn");
+        const { session: owner, turn } = await session.turns.get(turnId, { signal });
+        if (
+          owner.spaceId !== space.id ||
+          owner.id !== sessionId ||
+          turn.id !== turnId ||
+          turn.sessionId !== sessionId
+        )
+          throw new Error("Unexpected turn");
         final = completed(turn);
         checkAt = Date.now() + 5_000;
       } else if (latest !== emitted) {

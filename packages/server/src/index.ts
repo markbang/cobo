@@ -46,6 +46,11 @@ function owner(
   return forBot(ctx, row.botId);
 }
 
+async function chat(ctx: Workspace, input: string | InteractionAction) {
+  if (ctx.feed.chatOnly) await ctx.space.checkSession(ctx.mainSessionId);
+  return send(ctx, input);
+}
+
 function publicFields(ctx: Workspace, values: object) {
   const clean = outputFilter(ctx.db, ctx.userId);
   for (const value of Object.values(values)) {
@@ -91,13 +96,6 @@ export function createApiRuntime(env: Environment = process.env) {
     await next();
   });
   app.route("/auth", auth.routes);
-  app.post("/webhooks/triggers/:triggerId", async (c) => {
-    await acceptWebhook(service, c.req.raw, parse(ProductId, c.req.param("triggerId")));
-    return c.json({ ok: true }, 202);
-  });
-  app.post("/internal/agent/:route", async (c) =>
-    c.json(await callback(service, c.req.raw, c.req.param("route"))),
-  );
 
   function product(work: (ctx: Workspace, c: Context) => unknown, refreshMemory = false) {
     return async (c: Context) => {
@@ -153,30 +151,22 @@ export function createApiRuntime(env: Environment = process.env) {
         await demoArtifacts(ctx, readViewer(ctx.db, ctx.userId).preferences.locale);
         return ctx.feed.snapshot();
       }
-      return send(ctx, text);
+      return chat(ctx, text);
     }),
   );
   app.post(
     "/interactions",
     product(async (ctx, c) => {
       const action = await body(c.req.raw, InteractionAction);
-      return send(owner(ctx, messages, action.messageId), action);
+      return chat(owner(ctx, messages, action.messageId), action);
     }),
-  );
-  app.get(
-    "/artifacts/:id",
-    product((ctx, c) => openArtifact(owner(ctx, artifacts, id(c)), id(c), c.req.raw)),
-  );
-  app.get(
-    "/artifacts/:id/preview",
-    product((ctx, c) => openArtifact(owner(ctx, artifacts, id(c)), id(c), c.req.raw, true)),
   );
   app.patch(
     "/preferences",
     product(async ({ db, userId, feed, space }, c) => {
       const patch = await body(c.req.raw, UpdatePreferences);
       updatePreferences(db, userId, patch);
-      if (patch.locale) await ensureTeam(db, userId, space);
+      if (patch.locale && !auth.direct) await ensureTeam(db, userId, space);
       return feed.publish();
     }),
   );
@@ -192,6 +182,24 @@ export function createApiRuntime(env: Environment = process.env) {
       if (!row) fail("not_found");
       return feed.publish();
     }),
+  );
+  const runtime = { app, service, close: () => service.close() };
+  if (auth.direct) return runtime;
+
+  app.post("/webhooks/triggers/:triggerId", async (c) => {
+    await acceptWebhook(service, c.req.raw, parse(ProductId, c.req.param("triggerId")));
+    return c.json({ ok: true }, 202);
+  });
+  app.post("/internal/agent/:route", async (c) =>
+    c.json(await callback(service, c.req.raw, c.req.param("route"))),
+  );
+  app.get(
+    "/artifacts/:id",
+    product((ctx, c) => openArtifact(owner(ctx, artifacts, id(c)), id(c), c.req.raw)),
+  );
+  app.get(
+    "/artifacts/:id/preview",
+    product((ctx, c) => openArtifact(owner(ctx, artifacts, id(c)), id(c), c.req.raw, true)),
   );
   for (const path of ["/memory", "/bots/:slug/memory"]) {
     const scope = (c: Context) => (path === "/memory" ? undefined : slug(c));
@@ -240,7 +248,7 @@ export function createApiRuntime(env: Environment = process.env) {
       return ctx.feed.publish();
     }),
   );
-  return { app, service, close: () => service.close() };
+  return runtime;
 }
 
 export function createApi(env: Environment = process.env) {

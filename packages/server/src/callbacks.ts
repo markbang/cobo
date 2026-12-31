@@ -116,6 +116,7 @@ function authorize(
 
 async function settled(ctx: Workspace, turnId: string, key: string) {
   const { space, db, userId, mainSessionId, memorySessionId } = ctx;
+  if (!memorySessionId) fail("forbidden");
   const turn = await space.settled(mainSessionId, turnId);
   const transfer = settleHandoff(ctx, turnId, turn);
   if (transfer) return transfer;

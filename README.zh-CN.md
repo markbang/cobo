@@ -7,7 +7,7 @@ Cobo 是你的个人团队。可以先找 **CoS**，也可以直接与其他成�
 - **CoS · 幕僚长**：整理简报、排优先级、权衡方案，委派工作后提炼结论。详细产品规格、里程碑拆解和迭代跟踪交给 PM，最终决定留给你。
 - **PM · 产品与项目经理**：精简需求、定范围、写验收标准、跟进项目风险。不代管私人日程，也不裁定跨项目的优先级，这些事请找 CoS 统筹。
 
-**M3 仅限本地验证。** 离线演示使用预设规则，不调用模型。签名回调测试使用本地模拟环境。真实 Logto、Cohub、令牌签发端和模型的联调，以及平台部署和生产切换都留到 M4。
+**部署模式。** 用户主动发起的真实模型对话用[直聊模式](#直聊模式)。离线演示使用预设规则。完整集成需要兼容的签发端和平台 Mod；本地测试不验证线上凭据和回调投递。
 
 ## 无需凭据的本地演示
 
@@ -73,7 +73,22 @@ NODE_ENV=test COBO_AUTH_MODE=dev COBO_DB_PATH=:memory: \
 
 单独复验 M3：在 Bash 中运行 `bun test packages/server/src/{db/team-upgrade,team,handoffs,provision/scoped-hooks}.test.ts packages/cobo-cli/src/index.test.ts`，检查升级与重开、成员路由、签名交接、文件盯办和 CLI。不代表真实环境回调已经送达。
 
-## M4 实网接入准备
+## 直聊模式
+
+显式设置 `COBO_INTEGRATION=direct`，仅支持 Logto。使用 `https://auth.neta.art/` 上获准访问 Cohub 的传统 Web 应用，精确注册回调地址 `${COBO_ORIGIN}/api/auth/callback`。能登录不等于能对话：用户需要带 `talesofai_uuid` 的 `https://api.talesofai` 资源访问令牌，以及创建和查看私有工作区与会话、发送只读对话和使用模型的权限。
+
+用 Bun ≥ 1.5 在无凭据环境下执行 `bun install --frozen-lockfile` 和 `bun run build`。仅向服务进程注入 `LOGTO_APP_ID`、`LOGTO_APP_SECRET` 和稳定的随机值 `LOGTO_COOKIE_SECRET`（至少 32 个字符）。在已有可写目录中使用独立持久化 SQLite 文件（默认 `cobo-direct.sqlite`），不要复用完整模式的数据库，也不要转发宿主执行令牌。例如：
+
+```sh
+COBO_INTEGRATION=direct COBO_AUTH_MODE=logto COBO_ORIGIN=https://cobo.example.org \
+  COBO_DB_PATH=/var/lib/cobo/direct.sqlite PORT=3000 bun run start
+```
+
+单进程运行，在 HTTPS 代理上为 `/api/events` 关闭缓冲。登录后可直接请 PM 列发布验收清单，再切到 CoS 排今天的优先级。每个账号独享一个 Cobo 工作区，每位成员独享一个会话。服务端将当前角色作为系统提示，按 `mode: "chat"`、`accessMode: "read_only"` 提交。回复流式显示，决策卡也会出现在「动态」。不提供工具执行、文件交付、记忆整理、成员间派活、自动盯办或 Webhook。即使配置签名密钥，主动回调与自动化入口也返回 404。不需要也不应配置平台 Mod 和执行签名密钥。
+
+`COBO_INTEGRATION=direct COBO_AUTH_MODE=dev` 和未知模式均拒绝启动。省略 `COBO_INTEGRATION` 时默认 `full`，**不会**自动降级到直聊。运行 `bun test packages/server/src/direct.test.ts` 可在本地检查 SDK 收发和用户隔离。
+
+## M4 完整模式实网接入准备
 
 ### Logto 与平台 Mod
 

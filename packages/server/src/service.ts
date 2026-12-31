@@ -1,6 +1,6 @@
 import { eq } from "drizzle-orm";
 import { createAuth, type Auth, type Principal } from "./auth";
-import { FakeCohubAdapter, SdkCohubAdapter, type AssistantSpace, type CohubAdapter } from "./cohub";
+import { FakeCohubAdapter, SdkCohubAdapter, type AssistantSpace } from "./cohub";
 import { messages, openDatabase, type CoboDatabase } from "./db";
 import { tickOffline } from "./demo-loops";
 import { demoCheck } from "./demo-review";
@@ -8,6 +8,7 @@ import { demoReply } from "./demo-team";
 import { fail } from "./errors";
 import { Feed } from "./feed";
 import { provisionAssistantSpace, reopenOffline } from "./provision";
+import { checkIntegration, provisionDirect } from "./provision/direct";
 import { refreshTeamMemory } from "./team";
 import { createRelay, webhookKeys } from "./webhooks";
 
@@ -21,7 +22,7 @@ export type Workspace = {
   space: AssistantSpace;
   origin: string;
   mainSessionId: string;
-  memorySessionId: string;
+  memorySessionId: string | null;
   memoryIdleMs: number;
   offline: boolean;
   webhookKeys: (id: string) => { external: string; relay: string };
@@ -48,13 +49,23 @@ export class Service {
     if (!Number.isFinite(this.memoryIdleMs) || this.memoryIdleMs < 0)
       throw new Error("COBO_MEMORY_IDLE_MINUTES must be a non-negative number");
     this.db = openDatabase(
-      env.COBO_DB_PATH ?? (env.COBO_AUTH_MODE === "dev" ? ":memory:" : "cobo.sqlite"),
+      env.COBO_DB_PATH ??
+        (env.COBO_AUTH_MODE === "dev"
+          ? ":memory:"
+          : env.COBO_INTEGRATION === "direct"
+            ? "cobo-direct.sqlite"
+            : "cobo.sqlite"),
     );
     try {
       this.auth = createAuth(this.db, env);
-      this.webhookKeys = webhookKeys(env, this.auth.origin);
-      this.relayWebhook = createRelay(env.COHUB_BASE_URL);
-      if (this.auth.mode !== "dev" && !env.COBO_PLATFORM_MOD_SPACE_ID?.trim())
+      checkIntegration(this.db, this.auth.direct);
+      this.webhookKeys = this.auth.direct
+        ? () => fail("forbidden")
+        : webhookKeys(env, this.auth.origin);
+      this.relayWebhook = this.auth.direct
+        ? () => fail("forbidden")
+        : createRelay(env.COHUB_BASE_URL);
+      if (!this.auth.direct && this.auth.mode !== "dev" && !env.COBO_PLATFORM_MOD_SPACE_ID?.trim())
         throw new Error("Missing COBO_PLATFORM_MOD_SPACE_ID");
       if (this.auth.mode === "dev" && env.NODE_ENV === "development") {
         this.demoClock = Bun.cron("* * * * *", () =>
@@ -85,7 +96,11 @@ export class Service {
     return fake;
   }
 
-  private prepare(userId: string, adapter: CohubAdapter, execution: boolean) {
+  private prepare(userId: string, adapter: SdkCohubAdapter | FakeCohubAdapter, execution: boolean) {
+    if (this.auth.direct) {
+      if (execution || adapter.kind !== "sdk") fail("forbidden");
+      return provisionDirect(this.db, userId, adapter, this.env.COHUB_SPACE_ID);
+    }
     return provisionAssistantSpace(this.db, userId, adapter, {
       origin: this.auth.origin,
       modSpaceId: this.env.COBO_PLATFORM_MOD_SPACE_ID,
@@ -122,7 +137,7 @@ export class Service {
         const binding = await this.prepare(userId, adapter, "grant" in caller);
         let feed = this.feeds.get(userId);
         if (!feed) {
-          feed = new Feed(this.db, userId);
+          feed = new Feed(this.db, userId, this.auth.direct);
           for (const { id, itemJson } of this.db
             .select()
             .from(messages)
@@ -156,7 +171,7 @@ export class Service {
             void job.catch(() => {}).finally(() => this.jobs.delete(job));
           },
         };
-        if (!("grant" in caller) && (!feed.memoryLoaded || refreshMemory))
+        if (!this.auth.direct && !("grant" in caller) && (!feed.memoryLoaded || refreshMemory))
           await refreshTeamMemory(ctx);
         return await work(ctx);
       } finally {

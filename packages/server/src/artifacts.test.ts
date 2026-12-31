@@ -122,6 +122,7 @@ test("delegated files keep their original card and ID on replay, even after anot
   expect(isTurnArtifact(pm, "delegated", id)).toBeTrue();
   expect(isTurnArtifact(pm, "delegated", next)).toBeFalse();
   expect(isTurnArtifact(ctx, "delegated", id)).toBeFalse();
+  if (!pm.memorySessionId) throw new Error("Missing PM memory session");
   expect(isTurnArtifact({ ...pm, mainSessionId: pm.memorySessionId }, "delegated", id)).toBeFalse();
   expect(isTurnArtifact({ ...pm, userId: "other" }, "delegated", id)).toBeFalse();
   expect(() => registeredArtifactId(pm, "delegated", path, "text/plain")).toThrow("not_found");

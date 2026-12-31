@@ -32,6 +32,11 @@ const devProfile: Profile = {
 function configuration(env: Environment) {
   const mode = env.COBO_AUTH_MODE ?? "logto";
   if (mode !== "dev" && mode !== "logto") throw new Error("COBO_AUTH_MODE must be dev or logto");
+  const integration = env.COBO_INTEGRATION ?? "full";
+  if (integration !== "full" && integration !== "direct")
+    throw new Error("COBO_INTEGRATION must be full or direct");
+  const direct = integration === "direct";
+  if (direct && mode !== "logto") throw new Error("COBO_INTEGRATION=direct requires Logto");
   const local = env.NODE_ENV === "development" || env.NODE_ENV === "test";
   if (mode === "dev" && !local)
     throw new Error("COBO_AUTH_MODE=dev requires NODE_ENV=development or test");
@@ -68,15 +73,17 @@ function configuration(env: Environment) {
       mode === "dev"
         ? (env.LOGTO_COOKIE_SECRET ?? randomBytes(32).toString("base64url"))
         : required("LOGTO_COOKIE_SECRET"),
-    signingKey:
-      mode === "dev"
+    direct,
+    signingKey: direct
+      ? null
+      : mode === "dev"
         ? (env.COHUB_EXECUTION_SIGNING_KEY ?? "")
         : required("COHUB_EXECUTION_SIGNING_KEY"),
   } as const;
 }
 
 export function createAuth(db: CoboDatabase, env: Environment = process.env) {
-  const { mode, origin, secure, secret, oidc, signingKey } = configuration(env);
+  const { mode, origin, secure, secret, oidc, signingKey, direct } = configuration(env);
   const store = createSessionStore(db, secret, `${mode}:${origin}:${oidc?.appId ?? ""}`);
   const cookieName = secure ? "__Host-session_id" : "session_id";
   const cookie = { httpOnly: true, secure, path: "/", sameSite: "Lax" } as const;
@@ -168,13 +175,15 @@ export function createAuth(db: CoboDatabase, env: Environment = process.env) {
   return {
     mode,
     origin,
+    direct,
     routes,
     readPrincipal,
     hasSession(req: Request) {
       const id = sessionId(req);
       return !!id && store.load(id) !== null;
     },
-    readExecution: (req: Request) => readExecution(db, req, signingKey, env.COHUB_BASE_URL),
+    readExecution: (req: Request) =>
+      signingKey === null ? null : readExecution(db, req, signingKey, env.COHUB_BASE_URL),
   };
 }
 

@@ -7,7 +7,7 @@ Cobo gives you a personal team. Start with **CoS** or talk to a specialist direc
 - **CoS · Chief of Staff** prepares briefs, weighs priorities and summarizes delegated work. CoS leaves detailed product specs, milestones and sprint tracking to PM. You make the final call.
 - **PM · Product & Project Manager** trims scope, writes requirements and acceptance checks, and tracks project risks. PM refers personal schedules and competing priorities across projects back to CoS.
 
-**M3 is local only.** The offline demo uses deterministic rules, not a model. Signed callback tests use local fixtures. Live Logto, Cohub, issuer and model integration, platform deployment and production cutover are M4 work.
+**Deployment modes.** Use [direct chat](#direct-chat) for user-initiated model conversations. The offline demo uses deterministic rules. Full integration assumes a compatible platform issuer and Mod; local tests do not verify live credentials or callback delivery.
 
 ## Run locally without credentials
 
@@ -73,7 +73,22 @@ For focused M2 coverage, run `bun test packages/server/src/{cards,artifacts,loop
 
 For focused M3 checks in Bash, run `bun test packages/server/src/{db/team-upgrade,team,handoffs,provision/scoped-hooks}.test.ts packages/cobo-cli/src/index.test.ts`. These cover migration and reopening, per-teammate routing, signed handoffs, file watches and the CLI. They do not verify live callback delivery.
 
-## Integration prerequisites for M4
+## Direct chat
+
+Choose `COBO_INTEGRATION=direct` explicitly. Only Logto is supported. Register the exact redirect URI `${COBO_ORIGIN}/api/auth/callback` at `https://auth.neta.art/` for a Traditional Web app authorized for Cohub. Sign-in alone is not sufficient: the user needs an API access token for `https://api.talesofai` with `talesofai_uuid`, permission to create a private Space and sessions, view them and submit read-only chats, and access to a model.
+
+With Bun ≥ 1.5, run `bun install --frozen-lockfile` and `bun run build` without credentials. Inject `LOGTO_APP_ID`, `LOGTO_APP_SECRET` and a stable random `LOGTO_COOKIE_SECRET` (at least 32 characters) only at runtime. Use a separate persistent SQLite file in an existing writable directory (default `cobo-direct.sqlite`). Do not reuse a full integration database or forward a host execution token. Example:
+
+```sh
+COBO_INTEGRATION=direct COBO_AUTH_MODE=logto COBO_ORIGIN=https://cobo.example.org \
+  COBO_DB_PATH=/var/lib/cobo/direct.sqlite PORT=3000 bun run start
+```
+
+Serve the single process behind HTTPS with buffering disabled for `/api/events`. Sign in and ask PM for a release checklist, then ask CoS to prioritize your day. Each account gets its own Cobo Space; each teammate has a separate session. The server submits the current profile as the system prompt with `mode: "chat"` and `accessMode: "read_only"`. Replies stream into the conversation. Decisions also appear in the Inbox. No tools, file delivery, memory passes, delegation, Loops or webhooks are available. Callback and automation routes return 404 even with a signing key. No Mod or execution signing key is required or should be supplied.
+
+`COBO_INTEGRATION=direct COBO_AUTH_MODE=dev` and unknown modes fail at startup. Omitting `COBO_INTEGRATION` selects `full`, **not** a fallback to direct. Run `bun test packages/server/src/direct.test.ts` for local SDK transport and isolation checks.
+
+## Full integration prerequisites for M4
 
 ### Logto and platform Mod
 

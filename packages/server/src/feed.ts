@@ -107,6 +107,7 @@ export class Feed {
   constructor(
     readonly db: CoboDatabase,
     readonly userId: string,
+    readonly chatOnly = false,
   ) {}
 
   snapshot(cursor = this.cursor) {
@@ -115,7 +116,8 @@ export class Feed {
     const state = WorkbenchSnapshot.parse({
       cursor,
       viewer,
-      bots: botProfiles(db, userId),
+      ...(this.chatOnly && { chatOnly: true }),
+      bots: botProfiles(db, userId, this.chatOnly),
       handoffs: db
         .select({
           id: handoffs.id,
