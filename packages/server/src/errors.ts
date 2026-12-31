@@ -21,11 +21,27 @@ class Failure extends Error {
   }
 }
 
+type RequiredSetting =
+  | "COBO_ORIGIN"
+  | "LOGTO_APP_ID"
+  | "LOGTO_APP_SECRET"
+  | "LOGTO_COOKIE_SECRET"
+  | "COHUB_EXECUTION_SIGNING_KEY";
+
+export class MissingConfiguration extends Failure {
+  constructor(readonly setting: RequiredSetting) {
+    super("unavailable");
+    this.message = `Missing ${setting}`;
+  }
+}
+
 export function fail(code: ApiError["error"]): never {
   throw new Failure(code);
 }
 
 export function errorResponse(error: Error) {
+  if (error instanceof MissingConfiguration)
+    console.error("cobo.configuration_missing", error.setting);
   let code: ApiError["error"] = error instanceof Failure ? error.code : "unavailable";
   if (error instanceof HttpError) {
     if (error.status === 403) code = "forbidden";

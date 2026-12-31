@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { ProductId } from "@cobo/protocol";
+import type { Permission } from "@neta-art/cohub";
 import { and, desc, eq, inArray, like } from "drizzle-orm";
 import { z } from "zod";
 import { registerArtifact } from "./artifacts";
@@ -70,17 +71,33 @@ const schemas = {
 
 const triggers = z.discriminatedUnion("eventType", [schemas["fs-sync"], schemas.webhook]);
 
-function authorize(grant: ExecutionGrant, route: string) {
-  const hook = ["turn-settled", "fs-sync", "webhook"].includes(route);
-  if (!grant.scopes.includes("files:read")) fail("forbidden");
-  if (hook) {
-    if (!["hook", "space_hook", "space-hook"].includes(grant.source)) fail("forbidden");
-  } else if (
-    !["turn", "session_turn", "session-turn", "agent"].includes(grant.source) ||
-    !grant.sessionId ||
-    !grant.turnId
-  )
+const syncPath = ".cohub/hooks/10-fs-sync.yml";
+
+function authorize(
+  grant: ExecutionGrant,
+  route: string,
+  payload: Record<string, unknown>,
+  binding: { mainSessionId: string | null; memorySessionId: string | null },
+) {
+  if (grant.exp <= Math.floor(Date.now() / 1000)) fail("unauthorized");
+  const has = (scope: Permission) => grant.scopes.includes(scope);
+  if (!has("space.view") || !has("file.view")) fail("forbidden");
+  const sync = route === "fs-sync" && payload.hookPath === syncPath;
+  if (!sync && (!has("session.view") || !has("session.prompt.fullaccess"))) fail("forbidden");
+
+  const { source, sessionId, turnId } = grant;
+  if (route === "fs-sync" || route === "webhook") {
+    if (source !== "hook" || sessionId || turnId) fail("forbidden");
+  } else if (route === "turn-settled") {
+    if (
+      source !== "hook" ||
+      (sessionId === null) !== (turnId === null) ||
+      (sessionId && sessionId !== binding.mainSessionId && sessionId !== binding.memorySessionId)
+    )
+      fail("forbidden");
+  } else if (source !== "turn" || !turnId || !sessionId || sessionId !== binding.mainSessionId) {
     fail("forbidden");
+  }
 }
 
 const hash = (...parts: unknown[]) =>
@@ -131,13 +148,9 @@ async function deliver(
   route: string,
   { deliveryKey, payload }: z.infer<typeof envelope>,
 ) {
-  if (
-    grant.spaceId !== ctx.space.id ||
-    (grant.sessionId &&
-      grant.sessionId !== ctx.mainSessionId &&
-      !(route === "turn-settled" && grant.sessionId === ctx.memorySessionId))
-  )
-    fail("forbidden");
+  // The per-user queue may have delayed delivery or changed the binding.
+  if (grant.spaceId !== ctx.space.id) fail("forbidden");
+  authorize(grant, route, payload, ctx);
   const { userId, db, space } = ctx;
   const owner = { userId, cohubSpaceId: space.id };
   function visible(text: string) {
@@ -211,10 +224,7 @@ async function deliver(
       const data = parse(triggers, payload);
       if (data.spaceId !== space.id || (data.eventType === "webhook") !== (route === "webhook"))
         fail("forbidden");
-      if (
-        data.eventType === "space.fs.changed" &&
-        data.hookPath === ".cohub/hooks/10-fs-sync.yml"
-      ) {
+      if (data.eventType === "space.fs.changed" && data.hookPath === syncPath) {
         return once(data.eventId, async () => {
           ctx.feed.setMemory(unwrap(await readMemory(space.files)));
           return undefined;
@@ -255,8 +265,8 @@ export async function callback(service: Service, req: Request, route: string) {
   if (!execution) fail("unauthorized");
   let input;
   try {
-    authorize(execution.grant, route);
     input = await body(req, envelope);
+    authorize(execution.grant, route, input.payload, execution);
   } catch (error) {
     execution.client.dispose();
     throw error;

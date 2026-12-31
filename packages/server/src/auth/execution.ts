@@ -3,24 +3,21 @@ import { createCohubClient } from "@neta-art/cohub";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { assistants, users, type CoboDatabase } from "../db";
+import { MissingConfiguration } from "../errors";
 
-const optionalId = z
-  .string()
-  .trim()
-  .nullish()
-  .transform((value) => value || null);
+const identifier = z.string().regex(/^\S+$/);
+const optionalId = identifier.nullish().transform((value) => value ?? null);
+const epochSeconds = z.int().positive().max(9_999_999_999);
 const grantSchema = z.object({
-  actorUserId: optionalId,
-  spaceId: z
-    .string()
-    .trim()
-    .regex(/^[a-zA-Z0-9_-]+$/),
+  actorUserId: identifier,
+  spaceId: z.string().regex(/^[a-zA-Z0-9_-]+$/),
   sessionId: optionalId,
   turnId: optionalId,
-  source: z.string().trim().min(1),
+  source: identifier,
   scopes: z.array(z.string()).default([]),
-  iat: z.int(),
-  exp: z.int(),
+  iat: epochSeconds,
+  exp: epochSeconds,
+  nbf: epochSeconds.optional(),
 });
 
 export type ExecutionGrant = z.infer<typeof grantSchema>;
@@ -38,6 +35,7 @@ export function verifyExecutionGrant(
     const { alg, typ } = JSON.parse(Buffer.from(header, "base64url").toString());
     if (alg !== "HS256" || typ !== "JWT") return null;
     const grant = grantSchema.parse(JSON.parse(Buffer.from(body, "base64url").toString()));
+    if (grant.nbf !== undefined && grant.nbf > nowSeconds) return null;
     return grant.exp > nowSeconds && grant.iat <= nowSeconds + 60 && grant.exp > grant.iat
       ? grant
       : null;
@@ -67,18 +65,21 @@ export function cohubClientFromExecutionRequest(
 }
 
 export function readExecution(db: CoboDatabase, req: Request, key: string, baseUrl?: string) {
+  if (!key.trim()) throw new MissingConfiguration("COHUB_EXECUTION_SIGNING_KEY");
   const verified = credentials(req, key);
-  if (!verified?.grant.actorUserId) return null;
+  if (!verified) return null;
   const { grant, token } = verified;
   const owner = db
-    .select({ userId: users.id, cohubUserId: users.cohubUserId })
+    .select({
+      userId: users.id,
+      cohubUserId: users.cohubUserId,
+      mainSessionId: assistants.mainSessionId,
+      memorySessionId: assistants.memorySessionId,
+    })
     .from(users)
     .innerJoin(assistants, eq(users.id, assistants.userId))
     .where(
-      and(
-        eq(users.cohubUserId, verified.grant.actorUserId),
-        eq(assistants.cohubSpaceId, grant.spaceId),
-      ),
+      and(eq(users.cohubUserId, grant.actorUserId), eq(assistants.cohubSpaceId, grant.spaceId)),
     )
     .get();
   return owner ? { ...owner, grant, client: clientForToken(token, baseUrl) } : null;

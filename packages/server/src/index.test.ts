@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { createHmac, randomBytes } from "node:crypto";
 import type { WorkbenchSnapshot } from "@cobo/protocol";
 import { createCoboClient } from "../../sdk/src";
@@ -7,6 +7,8 @@ import { assistants, decisions, hookDeliveries, messages } from "./db";
 import { createApiRuntime } from "./index";
 
 const key = randomBytes(32).toString("hex");
+const readScopes = ["space.view", "file.view"];
+const callbackScopes = [...readScopes, "session.view", "session.prompt.fullaccess"];
 const env = {
   COBO_AUTH_MODE: "dev",
   NODE_ENV: "test",
@@ -40,7 +42,7 @@ async function fixture() {
     actorUserId: principal!.cohubUserId,
     spaceId: space.id,
     source: "turn",
-    scopes: ["files:read"],
+    scopes: callbackScopes,
     sessionId: mainSessionId,
     turnId: "first-turn",
     iat: now,
@@ -89,6 +91,36 @@ async function* events(client: ReturnType<typeof createCoboClient>, initial: Wor
     controller.abort();
   }
 }
+
+test("missing callback signing configuration fails at production startup or returns a redacted 503 locally", async () => {
+  expect(() =>
+    createApiRuntime({
+      NODE_ENV: "production",
+      COBO_ORIGIN: "https://app.example.test",
+      COBO_DB_PATH: ":memory:",
+      COBO_PLATFORM_MOD_SPACE_ID: "mod",
+      LOGTO_APP_ID: "app",
+      LOGTO_APP_SECRET: randomBytes(32).toString("hex"),
+      LOGTO_COOKIE_SECRET: randomBytes(32).toString("hex"),
+      COHUB_EXECUTION_SIGNING_KEY: "  ",
+    }),
+  ).toThrow("Missing COHUB_EXECUTION_SIGNING_KEY");
+  const { app, close } = createApiRuntime({ ...env, COHUB_EXECUTION_SIGNING_KEY: undefined });
+  cleanups.push(close);
+  const log = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const response = await app.request("/api/internal/agent/notification", {
+      method: "POST",
+      headers: { authorization: `Bearer ${crypto.randomUUID()}` },
+    });
+    expect(response.status).toBe(503);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(await response.json()).toEqual({ error: "unavailable" });
+    expect(log.mock.calls).toEqual([["cobo.configuration_missing", "COHUB_EXECUTION_SIGNING_KEY"]]);
+  } finally {
+    log.mockRestore();
+  }
+});
 
 test("closed configuration, one concurrent binding, verified hook files and a revocable cookie", async () => {
   expect(() =>
@@ -288,7 +320,7 @@ test("SpaceFS is authoritative after edits and hook sync; a failed delivery can 
   expect(db.select().from(hookDeliveries).all()).toBeEmpty();
   const entries = [{ id: "outside", text: "test", updatedAt: 1 }];
   await space.files.write({ path, content: JSON.stringify(entries), encoding: "utf-8" });
-  expect((await post("fs-sync", data, hook, "retry")).status).toBe(200);
+  expect((await post("fs-sync", data, { ...hook, scopes: readScopes }, "retry")).status).toBe(200);
   for await (const state of events(client, before)) {
     expect(state.memory).toEqual(entries);
     break;
@@ -297,19 +329,32 @@ test("SpaceFS is authoritative after edits and hook sync; a failed delivery can 
 });
 
 test("execution identity, provenance, inbox collapse and decision ownership are checked at the routes", async () => {
-  const { post, client, service, db, mainSessionId, initial } = await fixture();
+  const { post, client, service, db, mainSessionId, memorySessionId, initial, space } =
+    await fixture();
   const notice = { eventId: "a", title: "Arrived", delivery: "banner", collapseKey: "mail" };
   for (const claims of [
     { spaceId: "other" },
     { actorUserId: "other" },
-    { exp: 0 },
+    { exp: Math.floor(Date.now() / 1000) - 1, iat: Math.floor(Date.now() / 1000) - 60 },
+  ]) {
+    expect((await post("notification", notice, claims)).status).toBe(401);
+  }
+  for (const claims of [
     { sessionId: "another" },
+    { sessionId: memorySessionId },
     { turnId: null },
     { source: "hook" },
+    { source: "agent" },
+    { source: "session_turn" },
     { scopes: [] },
+    { scopes: ["files:read"] },
+    { scopes: [...readScopes, "session.view", "session.prompt.readonly"] },
+    ...callbackScopes.map((missing) => ({ scopes: callbackScopes.filter((s) => s !== missing) })),
   ]) {
-    expect([401, 403]).toContain((await post("notification", notice, claims)).status);
+    expect((await post("notification", notice, claims)).status).toBe(403);
   }
+  expect(db.select().from(hookDeliveries).all()).toBeEmpty();
+  expect((await client.workbench()).notifications).toEqual(initial.notifications);
   expect((await post("notification", notice)).status).toBe(200);
   await post("notification", { ...notice, eventId: "b", title: "Latest" });
   await post("notification", notice);
@@ -334,6 +379,23 @@ test("execution identity, provenance, inbox collapse and decision ownership are 
   service.auth.readPrincipal = async () => ({ ...findUser(db, bob)!, accessToken: "offline" });
   const isolated = await client.workbench();
   expect(isolated.viewer.displayName).toBe("Bob");
+  const bobBinding = db
+    .select()
+    .from(assistants)
+    .all()
+    .find((row) => row.userId === isolated.viewer.id)!;
+  for (const claims of [
+    { actorUserId: bob.cohubUserId, spaceId: space.id },
+    { spaceId: bobBinding.cohubSpaceId, sessionId: bobBinding.mainSessionId },
+  ]) {
+    expect((await post("notification", { ...notice, eventId: "cross-user" }, claims)).status).toBe(
+      401,
+    );
+  }
+  expect((await post("notification", notice, { sessionId: bobBinding.mainSessionId })).status).toBe(
+    403,
+  );
+  expect((await client.workbench()).notifications).toEqual(isolated.notifications);
   expect(isolated.decisions).toBeEmpty();
   expect(isolated.thread).toBeEmpty();
   await expect(client.markRead(state.notifications[0].id)).rejects.toMatchObject({
@@ -407,6 +469,15 @@ test("cron readback and dynamic hook routing respect enablement, replay and even
     count++;
     return submit(input);
   };
+  for (const claims of [
+    { ...hook, source: "turn" },
+    { ...hook, source: "space_hook" },
+    { ...hook, scopes: readScopes },
+    { source: "hook" },
+  ]) {
+    expect((await post("webhook", data, claims)).status).toBe(403);
+  }
+  expect(count).toBe(0);
   expect((await post("webhook", { ...data, webhookName: "wrong" }, hook)).status).toBe(403);
   expect((await post("webhook", data, hook)).status).toBe(200);
   await post("webhook", { ...data, eventId: "replay" }, hook);
@@ -430,7 +501,9 @@ test("cron readback and dynamic hook routing respect enablement, replay and even
     changeCount: 1,
   };
   expect((await post("fs-sync", { ...fs, paths: ["deliverables/a.md"] }, hook)).status).toBe(403);
-  expect((await post("fs-sync", { ...fs, paths: ["memory/entries.json"] }, hook)).status).toBe(200);
+  const changed = { ...fs, paths: ["memory/entries.json"] };
+  expect((await post("fs-sync", changed, { ...hook, scopes: readScopes })).status).toBe(403);
+  expect((await post("fs-sync", changed, hook)).status).toBe(200);
   expect(count).toBe(2);
 });
 
@@ -451,9 +524,20 @@ test("settled turn fetches canonical text, runs one memory pass and never recurs
     calls.push(input.sessionId);
     return "pass";
   };
-  expect((await post("turn-settled", data, { ...hook, turnId: "another" })).status).toBe(403);
+  for (const claims of [
+    { ...hook, turnId: "another" },
+    { ...hook, sessionId: mainSessionId },
+    { ...hook, sessionId: mainSessionId, turnId: "another" },
+    { ...hook, sessionId: memorySessionId, turnId },
+    { ...hook, scopes: readScopes },
+  ]) {
+    expect((await post("turn-settled", data, claims)).status).toBe(403);
+  }
+  expect(calls).toBeEmpty();
   expect((await post("turn-settled", data, hook)).status).toBe(200);
-  await post("turn-settled", data, hook);
+  expect(
+    (await post("turn-settled", data, { ...hook, sessionId: mainSessionId, turnId })).status,
+  ).toBe(200);
   await post(
     "turn-settled",
     { ...data, sessionId: memorySessionId, turnId: "pass", eventId: "memory" },
