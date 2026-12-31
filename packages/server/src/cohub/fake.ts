@@ -83,6 +83,7 @@ function fakeSpace(
   const lastCompleted = new Map<string, number>();
   const jobs = new Map<string, CronJob>();
   const turns = new Map<string, { sessionId: string; prompt: string; text: string }>();
+  const submissions = new Map<string, string>();
   let sequence = 0;
   const next = (kind: string) => `${id}-${kind}-${++sequence}`;
   const mount = (modSpaceId: string): Mount => ({
@@ -121,10 +122,19 @@ function fakeSpace(
       lastCompleted.set(input.sessionId, Date.now());
       yield { turnId, text, done: true };
     },
-    async submit({ sessionId, text }) {
+    async submit(input) {
+      const { sessionId, text, clientMessageId } = input;
       await checkSession(sessionId);
+      const key = clientMessageId && `${sessionId}:${clientMessageId}`;
+      const previous = key && submissions.get(key);
+      if (previous) return previous;
       const id = next("turn");
-      turns.set(id, { sessionId, prompt: text, text: "" });
+      let result = "";
+      if (/^\[cobo-loop:[\w-]+\]\n/.test(text)) {
+        for await (const chunk of reply(input)) result += chunk;
+      }
+      turns.set(id, { sessionId, prompt: text, text: result });
+      if (key) submissions.set(key, id);
       lastCompleted.set(sessionId, Date.now());
       return id;
     },

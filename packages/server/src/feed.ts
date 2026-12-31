@@ -99,14 +99,15 @@ export class Feed {
         .select()
         .from(loops)
         .where(eq(loops.userId, userId))
-        .orderBy(desc(loops.createdAt))
+        .orderBy(desc(loops.createdAt), sql`rowid desc`)
         .all()
-        .map(({ id, title, enabled, triggerJson, lastTriggeredAt }) => ({
+        .map(({ id, title, enabled, triggerJson, lastTriggeredAt, runJson }) => ({
           id,
           title,
           enabled,
           trigger: triggerJson,
           lastTriggeredAt,
+          lastRun: runJson && { status: runJson.status, summary: runJson.summary },
         })),
       artifacts: db
         .select()

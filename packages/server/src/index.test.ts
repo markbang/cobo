@@ -505,7 +505,16 @@ test("cron readback and dynamic hook routing respect enablement, replay and even
   expect((await post("fs-sync", { ...fs, paths: ["deliverables/a.md"] }, hook)).status).toBe(403);
   const changed = { ...fs, paths: ["memory/entries.json"] };
   expect((await post("fs-sync", changed, { ...hook, scopes: readScopes })).status).toBe(403);
+  expect(
+    (await post("fs-sync", { ...fs, paths: ["memory/.tmp", "memory/entries.json.flock"] }, hook))
+      .status,
+  ).toBe(200);
+  expect(
+    (await post("fs-sync", { ...changed, occurredAt: new Date(0).toISOString() }, hook)).status,
+  ).toBe(200);
+  expect(count).toBe(1);
   expect((await post("fs-sync", changed, hook)).status).toBe(200);
+  expect((await post("fs-sync", { ...changed, eventId: "during-run" }, hook)).status).toBe(200);
   expect(count).toBe(2);
 });
 

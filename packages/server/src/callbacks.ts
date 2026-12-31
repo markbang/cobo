@@ -1,13 +1,13 @@
-import { createHash } from "node:crypto";
 import { ProductId } from "@cobo/protocol";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { registerArtifact } from "./artifacts";
 import { canPrompt, type ExecutionGrant } from "./auth";
-import { hookDeliveries, messages } from "./db";
+import { messages } from "./db";
+import { deliverOnce } from "./delivery";
 import { body, fail, parse, unwrap } from "./errors";
 import { notify } from "./feed";
-import { findLoop, loopPrompt, triggered } from "./loops";
+import { runTrigger, settleLoop } from "./loop-runs";
 import type { Service, Workspace } from "./service";
 import { readMemory } from "./space-fs";
 import { importReply, protect, registerDecision } from "./thread";
@@ -96,22 +96,19 @@ function authorize(
   }
 }
 
-const hash = (...parts: unknown[]) =>
-  createHash("sha256").update(JSON.stringify(parts)).digest("hex");
-
 async function settled(ctx: Workspace, turnId: string, key: string) {
   const { space, db, userId, mainSessionId, memorySessionId } = ctx;
   const turn = await space.settled(mainSessionId, turnId);
   if (!turn) return;
-  const marker = /^\[cobo-loop:([\w-]+)\]\n/.exec(turn.prompt);
-  const loop = marker ? findLoop(ctx, marker[1]) : null;
-  if (loop && (!loop.enabled || turn.prompt !== loopPrompt(loop))) return;
+  // Automation is not user memory; a memory write here can re-trigger a file loop.
+  if (/^\[cobo-loop:[\w-]+\]\n/.test(turn.prompt)) return settleLoop(ctx, turnId, turn);
+  if (turn.failed) return;
   const cache = await space.promptCache(memorySessionId);
   const compactFirst =
     cache !== null && Date.now() - cache.completedAtMs >= (cache.ttlMs ?? ctx.memoryIdleMs);
   const prompt = protect(ctx, turnId, turn.prompt).slice(0, 32_000);
   const data = {
-    [loop ? "automation" : "user"]: prompt,
+    user: prompt,
     assistant: protect(ctx, turnId, turn.text).slice(0, 32_000 - prompt.length),
   };
   await space.submit({
@@ -137,7 +134,6 @@ ${JSON.stringify(data)}`,
       .all()
       .some((row) => row.itemJson.role === "user" || row.itemJson.status === "streaming");
     if (!existing && turn.text) importReply(ctx, turnId, turn.text);
-    if (loop?.triggerJson.kind === "schedule") triggered(ctx, loop, turnId);
   };
 }
 
@@ -151,7 +147,6 @@ async function deliver(
   if (grant.spaceId !== ctx.space.id) fail("forbidden");
   authorize(grant, route, payload, ctx);
   const { userId, db, space } = ctx;
-  const owner = { userId, cohubSpaceId: space.id };
   function visible(text: string) {
     if (protect(ctx, grant.turnId!, text) !== text) fail("invalid_request");
   }
@@ -159,29 +154,7 @@ async function deliver(
     identity: unknown,
     prepare: (key: string) => Promise<(() => void) | undefined>,
   ) {
-    // The CLI key deduplicates transport retries. A second identity survives new keys and inbox folding.
-    const key = hash(route, identity);
-    const keys = [`delivery:${route}:${deliveryKey}`, `${route}:${key}`];
-    const seen = db
-      .select()
-      .from(hookDeliveries)
-      .where(
-        and(
-          eq(hookDeliveries.userId, userId),
-          eq(hookDeliveries.cohubSpaceId, space.id),
-          inArray(hookDeliveries.deliveryKey, keys),
-        ),
-      )
-      .get();
-    if (seen) return;
-    const commit = await prepare(key);
-    db.transaction(() => {
-      commit?.();
-      db.insert(hookDeliveries)
-        .values(keys.map((deliveryKey) => ({ ...owner, deliveryKey })))
-        .run();
-    });
-    if (commit) ctx.feed.publish();
+    return deliverOnce(ctx, route, deliveryKey, identity, prepare);
   }
   switch (route) {
     case "decision": {
@@ -229,29 +202,11 @@ async function deliver(
           return undefined;
         });
       }
-      const match = /^\.cohub\/hooks\/trigger-([\w-]+)\.yml$/.exec(data.hookPath);
-      if (!match) fail("forbidden");
-      const loop = findLoop(ctx, match[1]);
-      const trigger = loop.triggerJson;
-      let eventId = data.eventId;
       if (data.eventType === "webhook") {
-        if (trigger.kind !== "webhook" || loop.hookName !== data.webhookName) fail("forbidden");
         const external = z.object({ eventId: id }).safeParse(data.body);
-        if (external.success) eventId = external.data.eventId;
-      } else if (
-        trigger.kind !== "change" ||
-        !data.paths.some((path) => path.startsWith(`${trigger.source}/`))
-      )
-        fail("forbidden");
-      return once([loop.id, eventId], async (key) => {
-        if (!loop.enabled) return;
-        await space.submit({
-          sessionId: ctx.mainSessionId,
-          text: loopPrompt(loop),
-          clientMessageId: key,
-        });
-        return () => triggered(ctx, loop, eventId);
-      });
+        if (external.success) data.eventId = external.data.eventId;
+      }
+      return runTrigger(ctx, data, deliveryKey);
     }
     default:
       fail("not_found");

@@ -16,11 +16,14 @@ import { callback } from "./callbacks";
 import { MemoryFiles } from "./cohub/fake";
 import { notifications } from "./db";
 import { demoArtifacts } from "./demo-artifacts";
+import { memoryChanged } from "./demo-loops";
 import { body, errorResponse, fail, parse, unwrap } from "./errors";
-import { createLoop, updateLoop } from "./loops";
+import { runLoop } from "./loop-runs";
+import { createLoop, updateLoop, webhookConfig } from "./loops";
 import { Service, type Environment, type Workspace } from "./service";
 import { updateMemory } from "./space-fs";
 import { addMessage, send } from "./thread";
+import { acceptWebhook } from "./webhooks";
 
 const rawMessage = SendMessage.extend({ text: z.string() });
 
@@ -39,6 +42,7 @@ async function memory(ctx: Workspace, id?: string, text?: string) {
   );
   if (id && !found) fail("not_found");
   ctx.feed.setMemory(entries);
+  await memoryChanged(ctx);
   return ctx.feed.snapshot();
 }
 
@@ -53,6 +57,10 @@ export function createApiRuntime(env: Environment = process.env) {
     await next();
   });
   app.route("/auth", auth.routes);
+  app.post("/webhooks/triggers/:triggerId", async (c) => {
+    await acceptWebhook(service, c.req.raw, parse(ProductId, c.req.param("triggerId")));
+    return c.json({ ok: true }, 202);
+  });
   app.post("/internal/agent/:route", async (c) =>
     c.json(await callback(service, c.req.raw, c.req.param("route"))),
   );
@@ -145,6 +153,14 @@ export function createApiRuntime(env: Environment = process.env) {
       await createLoop(ctx, await body(c.req.raw, CreateLoop));
       return ctx.feed.publish();
     }),
+  );
+  app.post(
+    "/loops/:id/run",
+    product((ctx, c) => runLoop(ctx, id(c))),
+  );
+  app.post(
+    "/loops/:id/webhook",
+    product((ctx, c) => webhookConfig(ctx, id(c))),
   );
   app.patch(
     "/loops/:id",

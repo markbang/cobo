@@ -4,10 +4,12 @@ import { createAuth, readViewer, type Auth, type Principal } from "./auth";
 import { FakeCohubAdapter, SdkCohubAdapter, type AssistantSpace, type CohubAdapter } from "./cohub";
 import { messages, openDatabase, type CoboDatabase } from "./db";
 import { demoCards } from "./demo-cards";
+import { tickOffline } from "./demo-loops";
 import { unwrap } from "./errors";
 import { Feed } from "./feed";
 import { provisionAssistantSpace } from "./provision";
 import { readMemory } from "./space-fs";
+import { createRelay, webhookKeys } from "./webhooks";
 
 export type Environment = Record<string, string | undefined>;
 type Execution = NonNullable<ReturnType<Auth["readExecution"]>>;
@@ -20,12 +22,19 @@ export type Workspace = {
   mainSessionId: string;
   memorySessionId: string;
   memoryIdleMs: number;
+  offline: boolean;
+  webhookKeys: (id: string) => { external: string; relay: string };
   signal: AbortSignal;
   background: (run: Promise<void>) => void;
 };
 
 async function* demo(text: string, locale: Preferences["locale"]) {
   const zh = locale === "zh-CN";
+  if (/^\[cobo-loop:[\w-]+\]\n/.test(text)) {
+    const title = text.split("\n")[1];
+    yield zh ? `${title}：已检查，没有待处理事项。` : `${title}: Checked, nothing needs attention.`;
+    return;
+  }
   const time = /^(08:00|09:00)$/.exec(text)?.[1];
   const parts = time
     ? zh
@@ -52,12 +61,15 @@ async function* demo(text: string, locale: Preferences["locale"]) {
 export class Service {
   readonly db: CoboDatabase;
   readonly auth: Auth;
+  readonly webhookKeys: ReturnType<typeof webhookKeys>;
+  readonly relayWebhook: ReturnType<typeof createRelay>;
   private readonly fakes = new Map<string, FakeCohubAdapter>();
   private readonly feeds = new Map<string, Feed>();
   private readonly pending = new Map<string, Promise<unknown>>();
   private readonly jobs = new Set<Promise<void>>();
   private readonly shutdown = new AbortController();
   private readonly memoryIdleMs: number;
+  private readonly demoClock?: Bun.CronJob;
 
   constructor(private readonly env: Environment) {
     this.memoryIdleMs = Number(env.COBO_MEMORY_IDLE_MINUTES?.trim() || 45) * 60_000;
@@ -68,8 +80,15 @@ export class Service {
     );
     try {
       this.auth = createAuth(this.db, env);
+      this.webhookKeys = webhookKeys(env, this.auth.origin);
+      this.relayWebhook = createRelay(env.COHUB_BASE_URL);
       if (this.auth.mode !== "dev" && !env.COBO_PLATFORM_MOD_SPACE_ID?.trim())
         throw new Error("Missing COBO_PLATFORM_MOD_SPACE_ID");
+      if (this.auth.mode === "dev" && env.NODE_ENV === "development") {
+        this.demoClock = Bun.cron("* * * * *", () =>
+          tickOffline(this).catch(() => console.error("cobo.demo_clock_failed")),
+        ).unref();
+      }
     } catch (error) {
       this.db.$client.close();
       throw error;
@@ -103,15 +122,27 @@ export class Service {
   }
 
   // Only serialize the short request phase, never the model generation or SSE lifetime.
+  async exclusive<T>(userId: string, work: (feed?: Feed) => Promise<T>): Promise<T> {
+    const previous = this.pending.get(userId);
+    const task = (async () => {
+      await previous?.catch(() => {});
+      this.shutdown.signal.throwIfAborted();
+      return work(this.feeds.get(userId));
+    })();
+    this.pending.set(userId, task);
+    try {
+      return await task;
+    } finally {
+      if (this.pending.get(userId) === task) this.pending.delete(userId);
+    }
+  }
+
   async run<T>(
     caller: Principal | Execution,
     work: (workspace: Workspace) => Promise<T> | T,
   ): Promise<T> {
     const { userId } = caller;
-    const previous = this.pending.get(userId);
-    const task = (async () => {
-      await previous?.catch(() => {});
-      this.shutdown.signal.throwIfAborted();
+    const run = async () => {
       const adapter = this.adapter(caller);
       let deferred = false;
       try {
@@ -141,6 +172,8 @@ export class Service {
           db: this.db,
           origin: this.auth.origin,
           memoryIdleMs: this.memoryIdleMs,
+          offline: adapter.kind === "fake",
+          webhookKeys: (id) => this.webhookKeys(userId, binding.space.id, id),
           signal: this.shutdown.signal,
           background: (run) => {
             deferred = true;
@@ -152,17 +185,16 @@ export class Service {
       } finally {
         if (!deferred) await adapter.close();
       }
-    })();
-    this.pending.set(userId, task);
+    };
     try {
-      return await task;
+      return await this.exclusive(userId, run);
     } finally {
-      if (this.pending.get(userId) === task) this.pending.delete(userId);
       if ("grant" in caller) caller.client.dispose();
     }
   }
 
   async close() {
+    this.demoClock?.stop();
     this.shutdown.abort();
     await Promise.allSettled(this.pending.values());
     for (const feed of this.feeds.values()) feed.close();

@@ -1,4 +1,4 @@
-import type { DecisionCard, HookTriggerSpec, ThreadItem } from "@cobo/protocol";
+import type { DecisionCard, HookTriggerSpec, LoopRun, ThreadItem } from "@cobo/protocol";
 import { sql } from "drizzle-orm";
 import {
   check,
@@ -164,6 +164,9 @@ export const loops = sqliteTable(
     enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
     lastDigestHash: text("last_digest_hash"),
     lastTriggeredAt: integer("last_triggered_at"),
+    runJson: text("run_json", { mode: "json" }).$type<
+      LoopRun & { turnId: string | null; eventKey?: string }
+    >(),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },

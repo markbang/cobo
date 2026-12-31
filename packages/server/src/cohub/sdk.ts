@@ -105,10 +105,11 @@ function bind(client: CohubClient, space: Space): AssistantSpace {
         throw new Error("Unexpected turn");
       if (!SETTLED_TURN_STATUSES.some((status) => status === turn.status))
         throw new Error("Turn not settled yet");
-      if (turn.status !== "completed" || !isAgentTurn(turn) || turn.intent === "compact")
-        return null;
+      if (!isAgentTurn(turn) || turn.intent === "compact") return null;
+      const prompt = turn.userText ?? textOf(turn.userContent);
+      if (turn.status !== "completed") return { prompt, text: "", failed: true };
       return {
-        prompt: turn.userText ?? textOf(turn.userContent),
+        prompt,
         text: turn.assistantContent?.length
           ? textOf(turn.assistantContent)
           : (turn.assistantText ?? ""),

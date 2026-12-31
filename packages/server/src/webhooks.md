@@ -1,0 +1,16 @@
+# Loop delivery contract
+
+`client.runLoop(id)` posts to `/api/loops/:id/run` as the current owner. It does not change the schedule. A paused loop returns 409. `lastTriggeredAt` is in milliseconds. `lastRun` starts null; `received` means the relay accepted a webhook, `submitted` means the assistant accepted work, and only `completed` has a canonical result. A failed dispatch or failed tracked turn sets `failed`. The snapshot and SSE expose `status` and `summary` only. Empty and unchanged digests don't create notifications; changed ones fold into one unread silent item per loop. Automation isn't a user conversation or a source of new user memory.
+
+## Sender setup
+
+1. The owner explicitly requests `client.webhookConfig(id)` (POST `/api/loops/:id/webhook`, same-origin cookie, no-store). Transfer `endpoint` and `secret` to the sender. Do not put the secret in a URL or persist it in browser state.
+2. POST `application/json` to the returned Cobo endpoint. Maximum 65,536 bytes of UTF-8 JSON. Include `eventId` (1–128 ASCII letters, digits, `_` or `-`), stable across retries and unique per loop. Other fields are discarded, not sent as instructions.
+3. `X-Cobo-Timestamp` is Unix time in seconds, within 300 seconds of the server clock. `X-Cobo-Signature` is `sha256=` followed by the lowercase hex HMAC-SHA256. Use the **literal 64 ASCII characters** of `secret` as key, not hex-decoded bytes. Sign the timestamp, an ASCII period and the exact bytes transmitted, including any whitespace.
+4. 202 acknowledges acceptance or a duplicate, **not** completion. 400 means invalid payload, 401 means failed authentication or clock skew, 409 means paused, 503 means unavailable. Retry a failed request with the same event ID. If no hook has submitted work after 30 seconds, a freshly signed retry can re-dispatch the relay. No background retry daemon is required; delivery beyond relay acceptance depends on the hook or sender retrying.
+
+## Operations
+
+`COBO_WEBHOOK_SECRET` is an optional server-only root (use at least 32 random bytes, encoded as text). Set it independently so cookie-secret rotation doesn't interrupt integrations. If omitted, Cobo domain-separates keys under the app's existing `LOGTO_COOKIE_SECRET`, or an ephemeral random root in local dev without a cookie secret. No login session, OAuth token or platform signing key is used. Keys are bound to purpose, origin, owner, workspace and loop. After changing the root, request setup again for each sender: this also repairs an old or missing relay hook under the owner's authorization.
+
+The SDK's anonymous `space.webhooks.trigger` receives only the event ID and a different per-hook `on.secret` in a header. A normal short-lived execution grant is still required to submit work. `hook_deliveries` tracks relay, trigger and finalization separately. Single-process per-user serialization orders relay, hook, pause and resume. Retries use the same prompt client-message ID. In development only, the fake clock checks schedules every minute; tests advance it explicitly. Fake file delivery follows product memory edits, not provisioning. File hooks ignore lock/temp files and coalesce changes during their own run because the event does not provide writer identity.
