@@ -139,6 +139,15 @@ export function changeMemory(current: MemoryState, op: MemoryOp, explicit = fals
         return current;
       return validate({ ...current, log: [...log, note].slice(-maxLog) });
     }
+    // Older explicit notes and their tombstones can retain the sentence terminator.
+    if (action === "remember" && !explicit) {
+      const variants = new Set(["。", ".", "!", ";"].map((end) => digest(note.text + end)));
+      if (
+        forgotten.some((key) => variants.has(key)) ||
+        entries.some((entry) => variants.has(digest(entry.text)))
+      )
+        return current;
+    }
     const duplicate = entries.find((entry) => digest(entry.text) === hash);
     if (duplicate && (!old || duplicate === old)) return current;
     if (duplicate || (action === "remember" && old)) throw new Error("conflicting_memory");

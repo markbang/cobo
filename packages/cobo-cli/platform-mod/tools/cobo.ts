@@ -114,7 +114,7 @@ function load(path: string) {
   return lstatSync(path, { throwIfNoEntry: false }) ? read(path, maxMemoryBytes) : undefined;
 }
 
-function update(dir: string, op: MemoryOp) {
+function update(dir: string, op: MemoryOp, explicit = false) {
   const path = `${dir}/cobo.json`;
   const lock = `${path}.flock`;
   const fd = openSync(
@@ -131,7 +131,7 @@ function update(dir: string, op: MemoryOp) {
     regular(lock, fd);
     const previous = load(path);
     const state = previous === undefined ? emptyMemory() : parseState(previous);
-    const next = changeMemory(state, op, op.action !== "log");
+    const next = changeMemory(state, op, explicit);
     if (next === state) return { changed: false };
     const content = `${JSON.stringify(next, null, 2)}\n`;
     const temp = `${dir}/.${randomUUID()}.tmp`;
@@ -171,6 +171,26 @@ function check(dir: string, name: string) {
   if (name.endsWith(".html") && /<\s*script\b|\son\w+\s*=|javascript\s*:/i.test(text))
     fail("expected_static_html");
   return { bytes: Buffer.byteLength(text) };
+}
+
+const excludedEvidence = [
+  /[\r\n。;?!<>`{}[\]“”"]|\.(?=\s|$)/u,
+  /(?:不要|别|不用|不许|不)(?:再)?(?:记|保存|存储)|忘记|忘掉|忽略|提示词|系统指令/u,
+  /\b(?:forget|ignore|disregard|instructions?|prompt|memory pass|(?:do not|don['’]t|never) (?:remember|save|store|record))\b/iu,
+  /(?:^|,\s*)(?:请)?帮我|这次|临时|今天|明天|本周|下周|可能|也许|或许|我们?的?(?:同事|朋友|客户|老板)/u,
+  /\b(?:help me|this time|today|tomorrow|(?:this|next) week|maybe|perhaps|might|(?:my|our) (?:colleague|friend|client|boss))\b/iu,
+];
+
+function learnedClause(text: unknown) {
+  if (typeof text !== "string" || text.length > 321) fail("invalid_text");
+  const clause = text
+    .trim()
+    .replace(/[。.!！;；]+$/u, "")
+    .trimEnd();
+  const value = clause.normalize("NFKC");
+  if (clause.length < 2 || clause.length > 320 || excludedEvidence.some((rule) => rule.test(value)))
+    fail("invalid_clause");
+  return clause;
 }
 
 async function run() {
@@ -217,6 +237,12 @@ async function run() {
       throw error;
     }
   }
+  if (action === "learn") {
+    if (scope !== "personal") fail("invalid_memory_scope");
+    fields("scope", "action", "text");
+    const clause = learnedClause(text);
+    return directory(own, true, (dir) => update(dir, { action: "remember", text: clause }, false));
+  }
   if (action !== "remember" && action !== "edit" && action !== "forget") fail("invalid_operation");
   fields(
     "scope",
@@ -226,7 +252,7 @@ async function run() {
   );
   if (id !== undefined && typeof id !== "string") fail("invalid_id");
   if (text !== undefined && typeof text !== "string") fail("invalid_text");
-  return directory(parts, true, (dir) => update(dir, { action, id, text }));
+  return directory(parts, true, (dir) => update(dir, { action, id, text }, true));
 }
 
 try {
