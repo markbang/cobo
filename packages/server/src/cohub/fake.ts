@@ -73,19 +73,22 @@ export class MemoryFiles implements SpaceFiles {
   }
 }
 
+type Restored = { sessions: string[]; jobs: CronJob[] };
+
 function fakeSpace(
   id: string,
   modSpaceId: string,
   origin: string,
   reply: FakeResponder,
+  restored?: Restored,
 ): AssistantSpace {
-  const sessions = new Set<string>();
+  const sessions = new Set(restored?.sessions);
   const lastCompleted = new Map<string, number>();
-  const jobs = new Map<string, CronJob>();
+  const jobs = new Map(restored?.jobs.map((job) => [job.id, job]));
   const turns = new Map<string, { sessionId: string; prompt: string; text: string }>();
   const submissions = new Map<string, string>();
   let sequence = 0;
-  const next = (kind: string) => `${id}-${kind}-${++sequence}`;
+  const next = (kind: string) => `${id}-${kind}-${restored ? crypto.randomUUID() : ++sequence}`;
   const mount = (modSpaceId: string): Mount => ({
     id: next("mount"),
     modSpaceId,
@@ -106,13 +109,13 @@ function fakeSpace(
       return sessionId;
     },
     checkSession,
-    async *stream(input) {
+    async *stream(input: Prompt & { simulate?: (turnId: string) => AsyncIterable<string> }) {
       input.signal?.throwIfAborted();
       await checkSession(input.sessionId);
       const turnId = next("turn");
       input.onAccepted?.(turnId);
       let text = "";
-      for await (const chunk of reply(input)) {
+      for await (const chunk of input.simulate?.(turnId) ?? reply(input)) {
         input.signal?.throwIfAborted();
         text += chunk;
         yield { turnId, text, done: false };
@@ -214,6 +217,12 @@ export class FakeCohubAdapter implements CohubAdapter {
     const space = fakeSpace(id, modSpaceId, origin, this.reply);
     this.spaces.set(id, space);
     return space;
+  }
+
+  restore(id: string, origin: string, restored: Restored) {
+    if (this.spaces.has(id) || id !== `fake-${encodeURIComponent(this.userId)}-1`)
+      throw new Error("Unknown workspace");
+    this.spaces.set(id, fakeSpace(id, "local-cobo", origin, this.reply, restored));
   }
 
   async getSpace(id: string) {

@@ -10,9 +10,11 @@ import {
 import { and, eq } from "drizzle-orm";
 import { readViewer } from "./auth";
 import type { Prompt } from "./cohub";
+import { outputFilter } from "./cohub/output";
 import { decisions, messages } from "./db";
 import { fail } from "./errors";
 import type { Workspace } from "./service";
+import { botPrompt, forBot } from "./team";
 
 type Card = Extract<MessagePart, { type: "interaction" }>;
 type Choice = Exclude<InteractionSpec["component"], { kind: "options" | "artifact" }>;
@@ -37,8 +39,15 @@ export function addMessage(
   parts: MessagePart[],
   turnId?: string,
 ) {
+  const binding = forBot(ctx, ctx.botId);
+  if (
+    binding.mainSessionId !== ctx.mainSessionId ||
+    binding.memorySessionId !== ctx.memorySessionId
+  )
+    fail("forbidden");
   const item = ThreadItem.parse({
     id: crypto.randomUUID(),
+    botId: ctx.botId,
     role,
     parts,
     createdAt: Date.now(),
@@ -48,6 +57,7 @@ export function addMessage(
     .insert(messages)
     .values({
       userId: ctx.userId,
+      botId: ctx.botId,
       id: item.id,
       itemJson: item,
       createdAt: item.createdAt,
@@ -58,13 +68,18 @@ export function addMessage(
   return item;
 }
 
-function decisionFor({ db, userId, mainSessionId }: Workspace, turnId: string, blockId: string) {
+function decisionFor(
+  { db, userId, botId, mainSessionId }: Workspace,
+  turnId: string,
+  blockId: string,
+) {
   return db
     .select()
     .from(decisions)
     .where(
       and(
         eq(decisions.userId, userId),
+        eq(decisions.botId, botId),
         eq(decisions.cohubSessionId, mainSessionId),
         eq(decisions.cohubTurnId, turnId),
         eq(decisions.blockId, blockId),
@@ -74,7 +89,7 @@ function decisionFor({ db, userId, mainSessionId }: Workspace, turnId: string, b
 }
 
 function saveDecision(
-  { db, userId, mainSessionId }: Workspace,
+  { db, userId, botId, mainSessionId }: Workspace,
   messageId: string,
   turnId: string,
   blockId: string,
@@ -84,6 +99,7 @@ function saveDecision(
     .values({
       id: crypto.randomUUID(),
       userId,
+      botId,
       messageId,
       blockId,
       cohubSessionId: mainSessionId,
@@ -117,7 +133,7 @@ export function registerDecision(ctx: Workspace, turnId: string, blockId: string
 }
 
 export function cardFor(
-  { db, userId, mainSessionId }: Workspace,
+  { db, userId, botId, mainSessionId }: Workspace,
   messageId: string,
   blockId: string,
 ) {
@@ -127,6 +143,7 @@ export function cardFor(
     .where(
       and(
         eq(messages.userId, userId),
+        eq(messages.botId, botId),
         eq(messages.id, messageId),
         eq(messages.cohubSessionId, mainSessionId),
       ),
@@ -192,7 +209,14 @@ function select(ctx: Workspace, action: InteractionAction) {
   const changed = ctx.db
     .update(decisions)
     .set({ status: "resolved", resolutionJson, resolvedAt: Date.now(), updatedAt: Date.now() })
-    .where(and(eq(decisions.id, row.id), eq(decisions.status, "pending")))
+    .where(
+      and(
+        eq(decisions.userId, ctx.userId),
+        eq(decisions.botId, ctx.botId),
+        eq(decisions.id, row.id),
+        eq(decisions.status, "pending"),
+      ),
+    )
     .returning()
     .get();
   if (!changed) fail("conflict");
@@ -200,12 +224,21 @@ function select(ctx: Workspace, action: InteractionAction) {
 }
 
 export function send(ctx: Workspace, input: string | InteractionAction) {
+  const simulate = ctx.offline && ctx.simulate;
+  if (simulate && typeof input === "string" && /\[cobo-|<\/?interaction-json/i.test(input))
+    fail("invalid_request");
   const { prompt, reply } = ctx.db.transaction(() => {
     const text = typeof input === "string" ? input : select(ctx, input);
-    const user = addMessage(ctx, "user", [{ type: "markdown", text }]);
+    const user = addMessage(ctx, "user", [{ type: "markdown", text: protect(ctx, "", text) }]);
     const reply = addMessage(ctx, "assistant", []);
     return {
-      prompt: { text, clientMessageId: user.id, sessionId: ctx.mainSessionId, signal: ctx.signal },
+      prompt: {
+        text: ctx.offline ? text : botPrompt(ctx, `[cobo-user] ${JSON.stringify(text)}`),
+        clientMessageId: user.id,
+        ...(simulate && { simulate: (turnId: string) => simulate(ctx, turnId, input, text) }),
+        sessionId: ctx.mainSessionId,
+        signal: ctx.signal,
+      },
       reply,
     };
   });
@@ -218,21 +251,24 @@ function write(ctx: Workspace, item: ThreadItem, turnId?: string) {
   ctx.db
     .update(messages)
     .set({ itemJson: ThreadItem.parse(item), updatedAt: Date.now(), cohubTurnId: turnId })
-    .where(eq(messages.id, item.id))
+    .where(
+      and(eq(messages.userId, ctx.userId), eq(messages.botId, ctx.botId), eq(messages.id, item.id)),
+    )
     .run();
 }
 
 function present(ctx: Workspace, turnId: string, parts: MessagePart[]) {
+  const clean = outputFilter(ctx.db, ctx.userId, turnId);
   return parts.map((part): MessagePart => {
-    if (part.type !== "interaction") return { ...part, text: protect(ctx, turnId, part.text) };
+    if (part.type !== "interaction") return { ...part, text: clean(part.text) };
     // Check decoded fields too; JSON escapes can hide private paths until parsing.
     const spec = JSON.stringify(part.spec);
     if (
       part.spec.component.kind === "artifact" ||
       decisionFor(ctx, turnId, part.blockId) ||
-      protect(ctx, turnId, spec) !== spec
+      clean(spec) !== spec
     )
-      return { type: "markdown", text: protect(ctx, turnId, part.spec.fallback) };
+      return { type: "markdown", text: clean(part.spec.fallback) };
     return part;
   });
 }
@@ -251,15 +287,7 @@ function finish(ctx: Workspace, item: ThreadItem, turnId: string) {
 }
 
 export function protect(ctx: Workspace, turnId: string, text: string) {
-  for (const id of [ctx.mainSessionId, ctx.memorySessionId, turnId, ctx.space.id])
-    text = text.replaceAll(id, "[private]");
-  return text
-    .replace(
-      /(?:\/workspace\/|\/mods\/|\.(?:cohub|agents)\/|(?:memory|goals|deliverables)\/)[^\s"<>]*/gi,
-      "[private]",
-    )
-    .replace(/\b(?:COHUB_[A-Z_]+|spaceId|sessionId|turnId)\b(?:[=: ]+[^\s"<>]+)?/gi, "[private]")
-    .replace(/\bBearer\s+[\w.~-]+|\beyJ[\w-]+\.[\w-]+\.[\w-]+/gi, "[private]");
+  return outputFilter(ctx.db, ctx.userId, turnId)(text);
 }
 
 function parser(ctx: Workspace) {
@@ -277,6 +305,7 @@ async function stream(ctx: Workspace, item: ThreadItem, prompt: Prompt) {
   let parse = parser(ctx);
   let previous = "";
   let turnId: string | undefined;
+  let filter: ReturnType<typeof outputFilter> | undefined;
   let draft: MessagePart[] = [];
   function append(parts: MessagePart[]) {
     const id = turnId;
@@ -285,12 +314,13 @@ async function stream(ctx: Workspace, item: ThreadItem, prompt: Prompt) {
     // Until the final reply is committed a rewrite can invalidate any earlier block.
     const visible = parts.map((part): MessagePart => ({
       type: "markdown",
-      text: protect(ctx, id, part.type === "interaction" ? part.spec.fallback : part.text),
+      text: filter!(part.type === "interaction" ? part.spec.fallback : part.text),
     }));
     const next = { ...item, parts: appendParts(item.parts, visible) };
     write(ctx, next, id);
+    if (!item.parts.length) ctx.feed.publish();
+    else ctx.feed.delta(item.id, visible);
     item = next;
-    ctx.feed.delta(item.id, visible);
   }
   try {
     const source = ctx.space.stream({
@@ -301,7 +331,13 @@ async function stream(ctx: Workspace, item: ThreadItem, prompt: Prompt) {
         ctx.db
           .update(messages)
           .set({ cohubTurnId: id })
-          .where(and(eq(messages.userId, ctx.userId), eq(messages.id, prompt.clientMessageId!)))
+          .where(
+            and(
+              eq(messages.userId, ctx.userId),
+              eq(messages.botId, ctx.botId),
+              eq(messages.id, prompt.clientMessageId!),
+            ),
+          )
           .run();
         write(ctx, item, id);
       },
@@ -309,7 +345,8 @@ async function stream(ctx: Workspace, item: ThreadItem, prompt: Prompt) {
     for await (const reply of source) {
       if (!reply.turnId || (turnId && turnId !== reply.turnId)) fail("unavailable");
       turnId = reply.turnId;
-      const text = protect(ctx, turnId, reply.text);
+      filter ??= outputFilter(ctx.db, ctx.userId, turnId);
+      const text = filter(reply.text, !reply.done);
       if (!text.startsWith(previous)) {
         parse = parser(ctx);
         previous = "";

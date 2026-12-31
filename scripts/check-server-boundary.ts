@@ -20,10 +20,21 @@ const ignored = new Set([
 const sdk = /@neta-art\/cohub\b/i;
 const serverOnly = /@cobo\/(?:server|cli)\b|packages\/(?:server|cobo-cli)\b/i;
 const topology =
-  /(?:space|session|turn|cohubUser|cohubCronJob)[_-]?ids?\b|\.agents\b|\.cohub\b|bot\.json\b|\bworktree\b|COHUB_|cohub\.live\b|\/mods\/cobo\b|\/api\/(?:spaces|sessions|internal\/agent)\b/i;
+  /(?:space|session|turn|cohubUser|cohubCronJob)[_-]?ids?\b|\b(?:space|session|turn|mod)\s+ids?\b|\b(?:cohub|spaceFS|worktree(?:s|[_-]?(?:Path|Dir))?|deliveryKey|session\.turn\.finalized|space\.fs\.changed)\b|COHUB_|cohub\.live\b|\/api\/(?:spaces|sessions|turns|mods|internal\/agent)\b/i;
+const privatePrompt = /\bcobo:profile\b|\[cobo-|\bbot\s+(?:list|tell|report)\b|\bplatform\s+mod\b/i;
+const platformLabel =
+  /\b(?:Space|Session|Turn|Mod)\b(?:\s*[:：]|\s*[/→|]\s*(?:Space|Session|Turn|Mod)\b)/;
+const privatePath =
+  /\.(?:agents|cohub)\b|bot\.json\b|\bAGENTS\.md\b|\/(?:workspace|mods|configs)\b|(?<![\w./-])\/(?:home|tmp|root)\/|(?<![\w/])(?:\.\.?\/)?(?:bots|goals|deliverables|memory)\/|\/bots\/[a-z0-9-]+\/(?:goals|deliverables)\b|\bmemory\/entries\.json\b/i;
+
+const remoteRequest =
+  /\b(?:fetch|EventSource|WebSocket|sendBeacon)\s*\(\s*["'`](?:(?:https?|wss?):)?\/\//i;
 
 function privateReference(value: string) {
-  return (sdk.exec(value) ?? serverOnly.exec(value) ?? topology.exec(value))?.[0];
+  for (const pattern of [sdk, serverOnly, topology, privatePrompt, platformLabel, privatePath]) {
+    const match = pattern.exec(value);
+    if (match) return match[0];
+  }
 }
 
 type Dependencies = Partial<
@@ -114,6 +125,27 @@ function checkSource(root: string, file: string, source: string, report: (reason
     }
   }
 
+  function checkRequest(callee: Node, url?: Node) {
+    if (!browser || test.test(file)) return;
+    if (
+      callee.type === "MemberExpression" &&
+      callee.object.type === "Identifier" &&
+      ["globalThis", "window", "self", "navigator"].includes(callee.object.name)
+    )
+      callee = callee.property;
+    if (
+      callee.type !== "Identifier" ||
+      !["fetch", "EventSource", "WebSocket", "XMLHttpRequest", "sendBeacon"].includes(callee.name)
+    )
+      return;
+    const path = url?.type === "TemplateLiteral" ? url.quasis[0].value.cooked : text(url);
+    if (
+      !path?.startsWith("/api/") ||
+      !new URL(path, "https://local.invalid").pathname.startsWith("/api/")
+    )
+      report("browser requests must use a local /api/ path");
+  }
+
   if (!code.test(file)) {
     if (file.endsWith("package.json") && sdk.test(source))
       report("Cohub SDK dependency outside server/CLI");
@@ -131,7 +163,9 @@ function checkSource(root: string, file: string, source: string, report: (reason
     ImportExpression: (n) => checkImport(n.source),
     TSImportType: (n) => checkImport(n.source),
     TSExternalModuleReference: (n) => checkImport(n.expression),
+    NewExpression: (n) => checkRequest(n.callee, n.arguments[0]),
     CallExpression(n) {
+      checkRequest(n.callee, n.arguments[0]);
       if (n.callee.type === "Identifier" && n.callee.name === "require")
         checkImport(n.arguments[0]);
     },
@@ -169,6 +203,8 @@ export function checkBoundary(root: string, requireBuild = false): string[] {
       const source = readFileSync(join(root, file), "utf8");
       const match = privateReference(source);
       if (match) errors.add(`${file}: private browser reference: ${match}`);
+      if (code.test(file) && remoteRequest.test(source))
+        errors.add(`${file}: remote browser request`);
     }
   }
   if (requireBuild && !hasScript) errors.add(`${client}: no built browser scripts to verify`);

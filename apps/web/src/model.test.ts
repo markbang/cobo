@@ -1,6 +1,6 @@
 import type { DecisionCard, ThreadItem, WorkbenchSnapshot } from "@cobo/protocol";
 import { expect, test } from "bun:test";
-import { agentState, decisionAt, newer, schedule, scheduleLabel } from "./model";
+import { agentState, briefActionLabel, decisionAt, newer, schedule, scheduleLabel } from "./model";
 
 const initial: WorkbenchSnapshot = {
   cursor: 5,
@@ -58,6 +58,48 @@ test("a decision cannot be replayed on a matching block in a different message",
   expect(decisionAt([card], "second", "same")).toBeUndefined();
   expect(decisionAt([card], "first", "other")).toBeUndefined();
   expect(decisionAt([card], "first", "same")).toBe(card);
+});
+
+test("only the PM review brief offers to start tracking", () => {
+  const card: DecisionCard = {
+    id: "review",
+    botId: "pm",
+    messageId: "reply",
+    blockId: "card",
+    kind: "brief",
+    title: "Review",
+    status: "pending",
+    options: [],
+    optionId: null,
+    time: "16:00",
+    parameters: [
+      {
+        id: "pm-review",
+        label: "Frequency",
+        optionId: "friday",
+        options: [
+          { id: "friday", label: "Every Friday" },
+          { id: "monday", label: "Every Monday" },
+        ],
+      },
+    ],
+    confirmation: null,
+  };
+  expect(briefActionLabel(card, "zh-CN")).toBe("确认开启盯办");
+  expect(briefActionLabel(card, "en")).toBe("Start tracking");
+  expect(briefActionLabel({ ...card, botId: "cos" }, "en")).toBe("Confirm briefing");
+  card.parameters[0].id = "frequency";
+  expect(briefActionLabel(card, "zh-CN")).toBe("确认简报");
+});
+
+test("Friday tracking keeps its schedule and time zone in both languages", () => {
+  const trigger = schedule("16:00", "friday", "Asia/Shanghai");
+  expect(trigger).toEqual({ kind: "schedule", cron: "0 16 * * 5", timezone: "Asia/Shanghai" });
+  expect(scheduleLabel(trigger, "zh-CN")).toBe("每周五 16:00 · Asia/Shanghai");
+  expect(scheduleLabel(trigger, "en")).toBe("Fridays 16:00 · Asia/Shanghai");
+  expect(scheduleLabel({ ...trigger, cron: "0 16 * * 1,5" }, "en")).toBe(
+    "0 16 * * 1,5 · Asia/Shanghai",
+  );
 });
 
 test("a weekday schedule keeps local time and displays it in either language", () => {

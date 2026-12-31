@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { type WorkbenchSnapshot } from "@cobo/protocol";
+import type { CreateBot, WorkbenchSnapshot } from "@cobo/protocol";
 import { CoboError, createCoboClient } from "./index";
 
 const initial: WorkbenchSnapshot = {
@@ -18,6 +18,79 @@ const initial: WorkbenchSnapshot = {
 };
 
 const origin = { messageId: "m", blockId: "b1" };
+const specialist = {
+  slug: "design-2",
+  name: "Design",
+  role: "Design products",
+  instructions: "Draft wireframes.",
+  antiJobs: "Do not implement.",
+  avatar: "indigo",
+} satisfies CreateBot;
+const botId = specialist.slug;
+const team = {
+  ...initial,
+  cursor: 11,
+  bots: [
+    {
+      ...specialist,
+      slug: "cos",
+      name: "CoS",
+      avatar: "cos",
+      isPrimary: true,
+      starters: [],
+      status: "thinking",
+      pendingCount: 0,
+    },
+    { ...specialist, isPrimary: false, starters: ["Draft"], status: "working", pendingCount: 1 },
+  ],
+  handoffs: [
+    {
+      id: "h",
+      fromBotId: "cos",
+      toBotId: botId,
+      goal: "Wireframes",
+      status: "completed",
+      report: "Draft ready",
+      artifactIds: ["doc"],
+      createdAt: 1,
+      updatedAt: 2,
+    },
+  ],
+  thread: [
+    { ...initial.thread[0], botId: "cos" },
+    { ...initial.thread[0], id: "m2", botId },
+  ],
+  decisions: [
+    {
+      id: "d",
+      botId,
+      messageId: "m2",
+      blockId: "b1",
+      status: "pending",
+      title: "Ship?",
+      options: [{ id: "yes", label: "Yes" }],
+      optionId: null,
+    },
+  ],
+  notifications: [
+    { id: "n", botId, title: "Ready", delivery: "silent", createdAt: 2, readAt: null },
+  ],
+  memory: [
+    { id: "a", text: "shared", updatedAt: 1 },
+    { id: "b", botId, text: "scoped", updatedAt: 2 },
+  ],
+  loops: [
+    {
+      id: "l",
+      botId,
+      title: "Review",
+      trigger: { kind: "webhook" },
+      enabled: true,
+      lastTriggeredAt: null,
+    },
+  ],
+  artifacts: [{ id: "doc", botId, name: "Draft.md", mime: "text/markdown" }],
+} satisfies WorkbenchSnapshot;
 
 test("same-origin HTTP actions submit only product data and return validated snapshots", async () => {
   const calls: unknown[] = [];
@@ -74,6 +147,59 @@ test("same-origin HTTP actions submit only product data and return validated sna
   ]);
 });
 
+test("team mutations validate snapshots, scoping memory by route and new work by body", async () => {
+  const calls: unknown[] = [];
+  const client = createCoboClient({
+    async fetch(url, request) {
+      calls.push([request.method, url, request.body ? JSON.parse(String(request.body)) : null]);
+      return Response.json(team);
+    },
+  });
+  expect(await client.createBot({ ...specialist, name: " Design " })).toEqual(team);
+  expect(await client.updateBot(botId, { role: " Review UX " })).toEqual(team);
+  await client.addMemory({ text: " memo " }, botId);
+  await client.editMemory("b", { text: "revise" }, botId);
+  await client.forgetMemory("b", botId);
+  await client.addMemory({ text: "personal" }, "cos");
+  await client.sendMessage({ text: " hi ", botId });
+  const loop = { botId, title: "Review", trigger: { kind: "webhook" } } as const;
+  await client.createLoop(loop);
+  expect(calls).toEqual([
+    ["POST", "/api/bots", specialist],
+    ["PATCH", "/api/bots/design-2", { role: "Review UX" }],
+    ["POST", "/api/bots/design-2/memory", { text: "memo" }],
+    ["PUT", "/api/bots/design-2/memory/b", { text: "revise" }],
+    ["DELETE", "/api/bots/design-2/memory/b", null],
+    ["POST", "/api/bots/cos/memory", { text: "personal" }],
+    ["POST", "/api/messages", { text: "hi", botId }],
+    ["POST", "/api/loops", loop],
+  ]);
+});
+
+test("invalid scopes never fall back to shared routes or send a request", async () => {
+  let calls = 0;
+  const client = createCoboClient({
+    async fetch() {
+      calls++;
+      return Response.json(team);
+    },
+  });
+  const forged = { text: "hi", botId };
+  for (const send of [
+    () => client.createBot(team.bots[0]),
+    () => client.updateBot(botId, specialist),
+    () => client.updateBot("pm/..", { name: "Other" }),
+    () => client.sendMessage({ text: "hi", botId: "pm?" }),
+    () => client.createLoop({ title: "Review", trigger: { kind: "webhook" }, botId: "PM" }),
+    () => client.addMemory(forged, "cos"),
+    () => client.addMemory({ text: "hi" }, ""),
+    () => client.editMemory("b", { text: "hi" }, "../cos"),
+    () => client.forgetMemory("b", "prototype"),
+  ])
+    await expect(send()).rejects.toMatchObject({ code: "invalid_request" });
+  expect(calls).toBe(0);
+});
+
 test("malformed, nested private data, HTTP errors and network failures never surface raw details", async () => {
   const cases: [Response | Error, string][] = [
     [Response.json({ error: "conflict" }, { status: 409 }), "conflict"],
@@ -93,6 +219,14 @@ test("malformed, nested private data, HTTP errors and network failures never sur
         ...initial,
         artifacts: [{ id: "a", name: "report", mime: "text/plain", path: "private" }],
       }),
+      "invalid_response",
+    ],
+    [
+      Response.json({ ...team, bots: [{ ...team.bots[0], mainSessionId: "private" }] }),
+      "invalid_response",
+    ],
+    [
+      Response.json({ ...team, handoffs: [{ ...team.handoffs[0], context: "private" }] }),
       "invalid_response",
     ],
     [new Error("private"), "network"],
@@ -170,6 +304,42 @@ test("live HTTP resumes from the last complete event only, ignores replays and a
   }
 });
 
+test("one team stream replays by global cursor and merges interleaved replies by message ID", async () => {
+  const cursors: (string | null)[] = [];
+  const second = { ...delta("设计"), messageId: "m2" };
+  const client = createCoboClient({
+    retryMs: 1,
+    async fetch(_, request) {
+      cursors.push(new Headers(request.headers).get("Last-Event-ID"));
+      if (cursors.length === 1)
+        return new Response(frame(11, { type: "snapshot", snapshot: team }) + frame(12, second), {
+          headers,
+        });
+      if (cursors.length === 2)
+        return new Response(
+          frame(12, second) +
+            frame(13, delta("CoS")) +
+            frame(14, { ...delta("稿"), messageId: "m2" }),
+          { headers },
+        );
+      return end();
+    },
+  });
+  const updates: WorkbenchSnapshot[] = [];
+  for await (const state of client.watch(initial, AbortSignal.timeout(2000))) updates.push(state);
+  expect(cursors).toEqual(["10", "12", "14"]);
+  expect(updates.map((state) => state.cursor)).toEqual([11, 12, 13, 14]);
+  expect(updates[0]).toEqual(team);
+  expect(updates[3]).toEqual({
+    ...team,
+    cursor: 14,
+    thread: [
+      { ...team.thread[0], parts: [{ type: "markdown", text: "CoS" }] },
+      { ...team.thread[1], parts: [{ type: "markdown", text: "设计稿" }] },
+    ],
+  });
+});
+
 test("network retry and byte-split multiline SSE deliver an intact card with a bound origin", async () => {
   const part = {
     type: "interaction",
@@ -217,6 +387,11 @@ test("bad SSE framing, data, origins, cursors or authorization are terminal, not
     frame("11x", delta("invalid")),
     frame(11, delta("<interaction-json>{")),
     frame(11, { ...delta("invalid"), spaceId: "private" }),
+    frame(11, { ...delta("invalid"), botId }),
+    frame(11, {
+      type: "snapshot",
+      snapshot: { ...team, handoffs: [{ ...team.handoffs[0], targetTurnId: "private" }] },
+    }),
     frame(11, { ...delta("invalid"), messageId: "other" }),
     frame(11, { type: "snapshot", snapshot: initial }),
     frame(11, {

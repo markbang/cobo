@@ -7,6 +7,7 @@ export const documents = [
   "AGENTS.md",
   ".agents/skills/cobo-memory/SKILL.md",
   ".agents/skills/cobo-delivery/SKILL.md",
+  ".agents/skills/cobo-team/SKILL.md",
 ];
 const assets = ["package.json", "lib/cobo.mjs", "bin/cobo", ...documents];
 const manifest = z.strictObject({

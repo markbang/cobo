@@ -128,10 +128,12 @@ export function Artifact({
   file,
   messageId,
   blockId,
+  inlineOnly = false,
 }: {
   file: ArtifactRef;
   messageId: string;
   blockId: string;
+  inlineOnly?: boolean;
 }) {
   const { api, t } = useCobo();
   const [open, setOpen] = useState(false);
@@ -161,26 +163,30 @@ export function Artifact({
     <div ref={card} className="artifact">
       <button
         type="button"
-        aria-haspopup="dialog"
-        aria-label={`${t("打开", "Open")} ${file.name}`}
-        onClick={() => setOpen(true)}
+        aria-haspopup={inlineOnly ? undefined : "dialog"}
+        aria-expanded={inlineOnly ? expanded : undefined}
+        aria-label={`${inlineOnly ? toggle : t("打开", "Open")} ${file.name}`}
+        onClick={() => (inlineOnly ? setExpanded(!expanded) : setOpen(true))}
       >
         <Icon size={23} aria-hidden="true" />
         <span className="artifact-info">
           <bdi>{file.name}</bdi>
           <span className="muted">{label}</span>
         </span>
+        {inlineOnly && <ChevronDown size={17} aria-hidden="true" />}
       </button>
-      <button
-        type="button"
-        className="artifact-toggle"
-        aria-expanded={expanded}
-        aria-label={`${toggle} ${file.name}`}
-        onClick={() => setExpanded(!expanded)}
-      >
-        {toggle}
-        <ChevronDown size={15} aria-hidden="true" />
-      </button>
+      {!inlineOnly && (
+        <button
+          type="button"
+          className="artifact-toggle"
+          aria-expanded={expanded}
+          aria-label={`${toggle} ${file.name}`}
+          onClick={() => setExpanded(!expanded)}
+        >
+          {toggle}
+          <ChevronDown size={15} aria-hidden="true" />
+        </button>
+      )}
       <a href={href} download aria-label={`${download} ${file.name}`} title={download}>
         <Download size={18} aria-hidden="true" />
       </a>

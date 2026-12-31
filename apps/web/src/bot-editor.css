@@ -1,0 +1,92 @@
+.bot-editor {
+  display: grid;
+  gap: 20px;
+  font-size: 0.9375rem;
+}
+.bot-editor fieldset,
+.bot-editor legend {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.portraits {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-block-start: 8px;
+}
+.portraits label {
+  display: grid;
+  place-items: center;
+  position: relative;
+  cursor: pointer;
+  inline-size: 48px;
+  block-size: 48px;
+  border-radius: 17px;
+}
+.portraits label:hover {
+  background: var(--soft);
+}
+dialog .portraits input {
+  position: absolute;
+  inset: 0;
+  inline-size: 100%;
+  block-size: 100%;
+  min-block-size: 0;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.portraits label:has(:checked) {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.portraits label:has(:focus-visible) {
+  outline: 2px dashed var(--ink);
+  outline-offset: 1px;
+}
+.profile-field {
+  display: grid;
+  gap: 6px;
+  scroll-margin-block: 12px;
+}
+.profile-field :is(input, textarea) {
+  scroll-margin-block: 88px;
+}
+.profile-field [aria-invalid="true"],
+.profile-field :user-invalid {
+  outline: 2px solid var(--danger);
+}
+.profile-field .field-warning {
+  color: var(--danger);
+  font-size: 0.8125rem;
+}
+.profile-field input:read-only {
+  color: var(--muted);
+}
+.drawer-content:has(> .bot-editor) {
+  padding-block-end: 0;
+  scroll-padding-block-end: 88px;
+}
+.profile-submit {
+  display: grid;
+  position: sticky;
+  inset-block-end: 0;
+  background: var(--surface);
+  gap: 8px;
+  margin-block-start: -8px;
+  padding-block: 12px max(20px, env(safe-area-inset-bottom));
+}
+.profile-submit button {
+  block-size: 46px;
+}
+@media (max-width: 370px) {
+  .portraits {
+    gap: 4px;
+  }
+  .portraits label {
+    inline-size: 44px;
+    block-size: 44px;
+    border-radius: 15px;
+  }
+}

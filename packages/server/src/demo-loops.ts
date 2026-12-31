@@ -1,10 +1,12 @@
 import { eq, isNotNull } from "drizzle-orm";
 import { loops, users } from "./db";
 import { deliverOnce } from "./delivery";
+import { matchingPaths } from "./loop-paths";
 import { finishOffline, recordRun, runTrigger } from "./loop-runs";
 import { findLoop, loopPrompt } from "./loops";
 import { verifyCron } from "./provision";
 import type { Service, Workspace } from "./service";
+import { forBot } from "./team";
 
 // Only product edits emulate an fs event. Provisioning, probes and loop replies never call this.
 export async function filesChanged(ctx: Workspace, paths: string[]) {
@@ -13,7 +15,7 @@ export async function filesChanged(ctx: Workspace, paths: string[]) {
   for (const loop of ctx.db.select().from(loops).where(eq(loops.userId, ctx.userId)).all()) {
     const trigger = loop.triggerJson;
     if (!loop.enabled || trigger.kind !== "change") continue;
-    if (!paths.some((path) => path.startsWith(`${trigger.source}/`))) continue;
+    if (!matchingPaths(loop.botId, trigger.source, paths).length) continue;
     try {
       await runTrigger(
         ctx,
@@ -23,7 +25,7 @@ export async function filesChanged(ctx: Workspace, paths: string[]) {
           paths,
           hookPath: `.cohub/hooks/${loop.hookName}.yml`,
         },
-        `${loop.id}:${eventId}`,
+        eventId,
         true,
       );
     } catch {
@@ -48,28 +50,37 @@ export async function tickOffline(service: Service, now = Date.now()) {
     if (!loop.enabled || trigger.kind !== "schedule" || minute < loop.createdAt) continue;
     const { cron, timezone } = trigger;
     if (Bun.cron.parse(cron, minute - 1, { tz: timezone })?.getTime() !== minute) continue;
-    await service.run({ userId: loop.userId, cohubUserId, accessToken: "offline" }, async (ctx) => {
-      const current = findLoop(ctx, loop.id);
-      if (!ctx.offline || !current.enabled || !current.cohubCronJobId) return;
-      const sessionId = ctx.mainSessionId;
-      const tick = `${loop.id}:${minute}`;
-      let turnId: string | undefined;
-      try {
-        await verifyCron(ctx.space, current.cohubCronJobId, {
-          sessionId,
-          cronExpression: cron,
-          timezone,
-        });
-        await deliverOnce(ctx, "offline-clock", tick, tick, async (clientMessageId) => {
-          const id = await ctx.space.submit({ sessionId, text: loopPrompt(loop), clientMessageId });
-          turnId = id;
-          return () => recordRun(ctx.db, loop.id, "submitted", id);
-        });
-        if (turnId) await finishOffline(ctx, turnId);
-      } catch {
-        recordRun(ctx.db, loop.id, "failed");
-        ctx.feed.publish();
-      }
-    });
+    await service.run(
+      { userId: loop.userId, cohubUserId, accessToken: "offline" },
+      async (workspace) => {
+        if (!workspace.offline) return;
+        try {
+          const ctx = forBot(workspace, loop.botId);
+          const current = findLoop(ctx, loop.id);
+          if (!current.enabled || !current.cohubCronJobId) return;
+          const sessionId = ctx.mainSessionId;
+          const tick = `${loop.id}:${minute}`;
+          let turnId: string | undefined;
+          await verifyCron(ctx.space, current.cohubCronJobId, {
+            sessionId,
+            cronExpression: cron,
+            timezone,
+          });
+          await deliverOnce(ctx, "offline-clock", tick, tick, async (clientMessageId) => {
+            const id = await ctx.space.submit({
+              sessionId,
+              text: loopPrompt(current),
+              clientMessageId,
+            });
+            turnId = id;
+            return () => recordRun(ctx.db, loop.id, "submitted", id);
+          });
+          if (turnId) await finishOffline(ctx, turnId);
+        } catch {
+          recordRun(workspace.db, loop.id, "failed");
+          workspace.feed.publish();
+        }
+      },
+    );
   }
 }
