@@ -221,6 +221,33 @@ test("learn does not duplicate or reintroduce a punctuated explicit entry", asyn
   expect(parseState(read(root)).entries).toMatchObject([{ text: "周报先写风险" }]);
 });
 
+test("learn leaves corrections and opt-outs untouched; explicit edit replaces the same entry", async () => {
+  const root = workspace();
+  await cli(root, "memory", remember);
+  const before = read(root);
+  const [{ id }] = parseState(before).entries;
+  const correction = "以后周报改成先列风险，再写结论";
+  for (const text of [
+    correction,
+    "周报改为先列风险",
+    "周报改回先列风险",
+    "不再先写结论",
+    "其实我更喜欢先列风险",
+    "Switch to risks first",
+    "Please change to risks first",
+    "Put risks first instead",
+    "我喜欢先列风险，但别把这条记下来",
+    "我喜欢先列风险，但不要存入记忆",
+    "I prefer risks first, but don’t retain this",
+  ]) {
+    const result = await cli(root, "memory", { ...remember, action: "learn", text }, false);
+    expect(result.error).toBe("invalid_clause");
+    expect(read(root)).toBe(before);
+  }
+  await cli(root, "memory", { ...remember, action: "edit", id, text: correction });
+  expect(parseState(read(root)).entries).toMatchObject([{ id, text: correction }]);
+});
+
 test("learn rejects shared or targeted writes and malformed evidence without persisting it", async () => {
   const root = workspace();
   const learn = { ...turn, scope: "personal", action: "learn", text: "I prefer brief replies" };
