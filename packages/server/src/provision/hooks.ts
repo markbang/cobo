@@ -1,12 +1,23 @@
+import { BotId } from "@cobo/protocol";
 import { stringify } from "yaml";
 import { z } from "zod";
 import type { AssistantSpace } from "../cohub";
 import { updateHook } from "../space-fs";
 
-const paths = ["memory/**", "goals/**", "deliverables/**"] as const;
+const rootPaths = ["memory/**", "goals/**", "deliverables/**"] as const;
+const paths = [...rootPaths, ...rootPaths.map((path) => `bots/*/${path}`)];
+type TriggerPath = (typeof rootPaths)[number] | `bots/${BotId}/${"memory" | "deliverables"}/**`;
+
+function validTriggerPath(path: string) {
+  if (rootPaths.some((root) => root === path)) return true;
+  const match = /^bots\/([^/]+)\/(?:memory|deliverables)\/\*\*$/.exec(path);
+  return !!match && BotId.safeParse(match[1]).success;
+}
+const triggerPaths = z.array(z.string().refine(validTriggerPath)).min(1);
+
 export type HookTrigger = { id: string } & (
   | { event: "webhook"; secret: string }
-  | { event: "space.fs.changed"; paths: (typeof paths)[number][] }
+  | { event: "space.fs.changed"; paths: TriggerPath[] }
 );
 
 export function trustedOrigin(value: string) {
@@ -46,11 +57,7 @@ export function generateHooks(origin: string, triggers: HookTrigger[] = []) {
       if (!trigger.secret.trim()) throw new Error("Webhook secret required");
       add(name, { event: trigger.event, secret: trigger.secret }, "webhook");
     } else {
-      if (
-        trigger.event !== "space.fs.changed" ||
-        !trigger.paths.length ||
-        trigger.paths.some((p) => !paths.includes(p))
-      ) {
+      if (trigger.event !== "space.fs.changed" || !triggerPaths.safeParse(trigger.paths).success) {
         throw new Error("Invalid trigger paths");
       }
       add(name, { event: trigger.event, paths: trigger.paths }, "fs-sync");

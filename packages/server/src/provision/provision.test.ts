@@ -80,7 +80,17 @@ test("generated v1 YAML calls CLI with an explicit trusted origin for each suppo
   });
   expect(await hook("10-fs-sync")).toEqual({
     schema: "cohub.space-hook.v1",
-    on: { event: "space.fs.changed", paths: ["memory/**", "goals/**", "deliverables/**"] },
+    on: {
+      event: "space.fs.changed",
+      paths: [
+        "memory/**",
+        "goals/**",
+        "deliverables/**",
+        "bots/*/memory/**",
+        "bots/*/goals/**",
+        "bots/*/deliverables/**",
+      ],
+    },
     run: run + "fs-sync",
   });
   expect(await hook("trigger-one")).toMatchObject({
