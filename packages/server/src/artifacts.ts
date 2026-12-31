@@ -1,11 +1,12 @@
 import { randomBytes } from "node:crypto";
 import { ArtifactOpen } from "@cobo/protocol";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray, type SQL } from "drizzle-orm";
 import { artifactHash, verifiedArtifact } from "./artifact-stream";
-import { artifacts } from "./db";
+import { artifacts, messages } from "./db";
 import { fail, parse } from "./errors";
 import type { Workspace } from "./service";
 import { isDeliverablePath } from "./space-fs";
+import { forBot } from "./team";
 import { addMessage, cardFor } from "./thread";
 
 const images = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
@@ -51,14 +52,23 @@ function imageMatches(mime: string, prefix: Buffer) {
 }
 
 export async function registerArtifact(ctx: Workspace, turnId: string, path: string, mime: string) {
+  if (forBot(ctx, ctx.botId).mainSessionId !== ctx.mainSessionId) fail("forbidden");
   const title = path.split("/").at(-1)!;
-  if (!isDeliverablePath(path) || title.length > 256) fail("invalid_request");
+  if (!isDeliverablePath(path, ctx.botId) || title.length > 256) fail("invalid_request");
   const hash = await artifactHash(ctx, path);
   const id = randomBytes(16).toString("base64url");
   return () => {
     ctx.db
       .insert(artifacts)
-      .values({ userId: ctx.userId, id, cohubSpaceId: ctx.space.id, path, mime, hash })
+      .values({
+        userId: ctx.userId,
+        botId: ctx.botId,
+        id,
+        cohubSpaceId: ctx.space.id,
+        path,
+        mime,
+        hash,
+      })
       .run();
     addMessage(
       ctx,
@@ -79,6 +89,56 @@ export async function registerArtifact(ctx: Workspace, turnId: string, path: str
   };
 }
 
+function ownedArtifacts(ctx: Workspace) {
+  return and(
+    eq(artifacts.userId, ctx.userId),
+    eq(artifacts.botId, ctx.botId),
+    eq(artifacts.cohubSpaceId, ctx.space.id),
+  );
+}
+
+function registration(ctx: Workspace, turnId: string, match: SQL) {
+  const origins = ctx.db
+    .select({ item: messages.itemJson })
+    .from(messages)
+    .where(
+      and(
+        eq(messages.userId, ctx.userId),
+        eq(messages.botId, ctx.botId),
+        eq(messages.cohubSessionId, ctx.mainSessionId),
+        eq(messages.cohubTurnId, turnId),
+      ),
+    )
+    .all();
+  const ids: string[] = [];
+  for (const { item } of origins) {
+    if (item.role !== "assistant" || item.status !== "complete") continue;
+    for (const part of item.parts) {
+      if (part.type !== "interaction") continue;
+      const file = part.spec.component;
+      if (file.kind === "artifact" && part.blockId === `file-${file.artifactId}`)
+        ids.push(file.artifactId);
+    }
+  }
+  const rows = ctx.db
+    .select({ id: artifacts.id, path: artifacts.path })
+    .from(artifacts)
+    .where(and(ownedArtifacts(ctx), inArray(artifacts.id, ids), match))
+    .limit(2)
+    .all();
+  if (rows.length > 1) fail("conflict");
+  if (rows[0] && isDeliverablePath(rows[0].path, ctx.botId)) return rows[0].id;
+}
+
+export function registeredArtifactId(ctx: Workspace, turnId: string, path: string, mime: string) {
+  const match = and(eq(artifacts.path, path), eq(artifacts.mime, mime))!;
+  return registration(ctx, turnId, match) ?? fail("not_found");
+}
+
+export function isTurnArtifact(ctx: Workspace, turnId: string, artifactId: string) {
+  return registration(ctx, turnId, eq(artifacts.id, artifactId)) === artifactId;
+}
+
 export async function openArtifact(ctx: Workspace, id: string, request: Request, preview = false) {
   const query = new URL(request.url).searchParams;
   if (query.size !== 2) fail("invalid_request");
@@ -93,15 +153,9 @@ export async function openArtifact(ctx: Workspace, id: string, request: Request,
   const row = ctx.db
     .select()
     .from(artifacts)
-    .where(
-      and(
-        eq(artifacts.userId, ctx.userId),
-        eq(artifacts.cohubSpaceId, ctx.space.id),
-        eq(artifacts.id, id),
-      ),
-    )
+    .where(and(ownedArtifacts(ctx), eq(artifacts.id, id)))
     .get();
-  if (!row || !isDeliverablePath(row.path)) fail("not_found");
+  if (!row || !isDeliverablePath(row.path, ctx.botId)) fail("not_found");
   const mime = row.mime.toLowerCase();
   const kind = preview ? previewKind(mime) : undefined;
   const limit = preview ? (kind === "image" ? 12 : 2) * 1024 * 1024 : undefined;

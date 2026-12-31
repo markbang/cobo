@@ -3,12 +3,14 @@ import type { ArtifactOpen, ThreadItem } from "@cobo/protocol";
 import { createCohubClient } from "@neta-art/cohub";
 import { eq } from "drizzle-orm";
 import { createCoboClient } from "../../sdk/src";
-import { registerArtifact } from "./artifacts";
+import { isTurnArtifact, openArtifact, registerArtifact, registeredArtifactId } from "./artifacts";
 import { findUser, registerUser } from "./auth/users";
 import { SdkCohubAdapter } from "./cohub";
-import { artifacts } from "./db";
+import { artifacts, messages } from "./db";
+import { deliverOnce } from "./delivery";
 import { demoArtifacts } from "./demo-artifacts";
 import { createApiRuntime } from "./index";
+import { forBot } from "./team";
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -82,6 +84,78 @@ for (const locale of ["zh-CN", "en"] as const) {
     expect(kinds).toEqual(["markdown", "code", "image", "html"]);
   });
 }
+
+test("delegated files keep their original card and ID on replay, even after another turn reuses the path", async () => {
+  const { ctx, client } = await fixture();
+  const pm = forBot(ctx, "pm");
+  const path = "bots/pm/deliverables/inbox/spec.md";
+  const mime = "text/markdown";
+  await pm.space.files.write({ path, content: "# Feedback inbox", encoding: "utf-8" });
+  const deliver = async (turn: string) => {
+    await deliverOnce(pm, "artifact", crypto.randomUUID(), [pm.botId, turn, path, mime], () =>
+      registerArtifact(pm, turn, path, mime),
+    );
+    return registeredArtifactId(pm, turn, path, mime);
+  };
+  await expect(
+    registerArtifact({ ...pm, mainSessionId: ctx.mainSessionId }, "other", path, mime),
+  ).rejects.toMatchObject({ code: "forbidden" });
+  const id = await deliver("delegated");
+  const next = await deliver("later");
+  expect(next).not.toBe(id);
+  expect(await deliver("delegated")).toBe(id);
+  const state = await client.workbench();
+  expect(state.artifacts).toHaveLength(2);
+  expect(state.artifacts).toContainEqual({ id, botId: "pm", name: "spec.md", mime });
+  expect(state.thread.map((item) => item.botId)).toEqual(["pm", "pm"]);
+  expect(JSON.stringify(state)).not.toContain("bots/pm/");
+  const input = card(state.thread[0]);
+  expect(input.artifactId).toBe(id);
+  expect(await (await client.previewArtifact(input)).text()).toBe("# Feedback inbox");
+  expect(await (await client.downloadArtifact(input)).text()).toBe("# Feedback inbox");
+  await expect(
+    client.previewArtifact({ ...input, messageId: state.thread[1].id }),
+  ).rejects.toMatchObject({ status: 404 });
+  await expect(
+    openArtifact(ctx, id, new Request(new URL(client.artifactUrl(input), ctx.origin))),
+  ).rejects.toMatchObject({ code: "not_found" });
+  expect(isTurnArtifact(pm, "delegated", id)).toBeTrue();
+  expect(isTurnArtifact(pm, "delegated", next)).toBeFalse();
+  expect(isTurnArtifact(ctx, "delegated", id)).toBeFalse();
+  expect(isTurnArtifact({ ...pm, mainSessionId: pm.memorySessionId }, "delegated", id)).toBeFalse();
+  expect(isTurnArtifact({ ...pm, userId: "other" }, "delegated", id)).toBeFalse();
+  expect(() => registeredArtifactId(pm, "delegated", path, "text/plain")).toThrow("not_found");
+  ctx.db.update(messages).set({ botId: "cos" }).where(eq(messages.id, input.messageId)).run();
+  expect(isTurnArtifact(pm, "delegated", id)).toBeFalse();
+  await expect(client.downloadArtifact(input)).rejects.toMatchObject({ status: 404 });
+});
+
+test("only the primary Bot can register legacy root files, and no Bot can claim a sibling's files", async () => {
+  const { ctx, client } = await fixture();
+  const pm = forBot(ctx, "pm");
+  const mime = "text/plain";
+  for (const [path, owner, other] of [
+    ["deliverables/file.txt", ctx, pm],
+    ["bots/cos/deliverables/file.txt", ctx, pm],
+    ["bots/pm/deliverables/file.txt", pm, ctx],
+  ] as const) {
+    await ctx.space.files.write({ path, content: "done", encoding: "utf-8" });
+    await expect(registerArtifact(other, "turn", path, mime)).rejects.toMatchObject({
+      code: "invalid_request",
+    });
+    ctx.db.transaction(await registerArtifact(owner, "turn", path, mime));
+    const input = card(ctx.feed.snapshot().thread.at(-1)!);
+    expect(registeredArtifactId(owner, "turn", path, mime)).toBe(input.artifactId);
+    expect(await (await client.downloadArtifact(input)).text()).toBe("done");
+    ctx.db
+      .update(artifacts)
+      .set({ botId: other.botId })
+      .where(eq(artifacts.id, input.artifactId))
+      .run();
+    await expect(client.downloadArtifact(input)).rejects.toMatchObject({ status: 404 });
+    expect(isTurnArtifact(owner, "turn", input.artifactId)).toBeFalse();
+  }
+});
 
 test("wrong origin, user, workspace, path or source cannot open a file", async () => {
   const { app, request, ctx, client, register } = await fixture();
