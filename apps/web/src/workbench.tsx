@@ -1,9 +1,10 @@
-import { Button, CoboMark, Drawer } from "@cobo/ui";
+import { Button, Drawer } from "@cobo/ui";
 import {
   ArrowRight,
   Bell,
   BookOpen,
   CircleAlert,
+  FolderOpen,
   ListChecks,
   LoaderCircle,
   Repeat2,
@@ -11,11 +12,12 @@ import {
 import { useState } from "react";
 import { Connection, useCobo, useConnection } from "./connection";
 import { Conversation } from "./conversation";
+import { Deliverables } from "./deliverables";
 import { Feed, Settings } from "./feed";
 import { Landscape } from "./landscape";
 import { Loops } from "./loops";
 import { Memory } from "./memory";
-import { agentState } from "./model";
+import { Team } from "./team";
 
 function Retry() {
   const { retry, t } = useCobo();
@@ -43,8 +45,8 @@ function Entrance() {
         <>
           <p>
             {t(
-              "你的个人助理，帮你记住偏好、跟进要事。",
-              "Your personal assistant for remembering details and following up.",
+              "你的个人团队，帮你分清主次、跟进项目。",
+              "Your personal team for setting priorities and moving projects forward.",
             )}
           </p>
           <a className="login" href={api.loginUrl}>
@@ -62,39 +64,28 @@ function Entrance() {
 }
 
 function Desk() {
-  const { snapshot, t, failed } = useCobo();
+  const { snapshot, t, failed, team, botId } = useCobo();
+  const bot = team.find((member) => member.slug === botId)!;
   const [panel, setPanel] = useState<string | null>(null);
-  const { viewer, decisions, notifications, thread } = snapshot!;
+  const { viewer, decisions, notifications } = snapshot!;
   const pending = decisions.filter((card) => card.status === "pending").length;
   const unread = notifications.filter((item) => item.readAt === null);
   const banner =
     viewer.preferences.notifications && unread.find((item) => item.delivery === "banner");
-  const state = agentState(thread, !!pending);
-  const status = {
-    thinking: t("思考中", "Thinking"),
-    working: t("处理中", "Working"),
-    waiting: t("等你拍板", "Waiting for you"),
-    complete: thread.length ? t("已完成", "Done") : t("随时待命", "Ready"),
-    failed: t("未完成", "Interrupted"),
-  };
   const panels = {
     feed: { title: t("动态", "Inbox"), icon: pending ? ListChecks : Bell, content: <Feed /> },
     loops: { title: t("盯办", "Loops"), icon: Repeat2, content: <Loops /> },
+    deliverables: {
+      title: t("交付物", "Deliverables"),
+      icon: FolderOpen,
+      content: <Deliverables />,
+    },
     memory: { title: t("记忆", "Memory"), icon: BookOpen, content: <Memory /> },
     settings: { title: t("设置", "Settings"), icon: null, content: <Settings /> },
   };
   return (
     <div className="desk">
-      <header className="mast">
-        <div className="identity">
-          <CoboMark size={40} />
-          <div>
-            <h1>Cobo</h1>
-            <span role="status" className={`status ${state}`}>
-              {status[state]}
-            </span>
-          </div>
-        </div>
+      <Team bot={bot}>
         <nav aria-label={t("工作台", "Workbench")}>
           {Object.entries(panels).map(([id, { title, icon: Icon }]) => {
             const count = id === "feed" ? pending || unread.length : 0;
@@ -121,7 +112,7 @@ function Desk() {
             );
           })}
         </nav>
-      </header>
+      </Team>
       {failed ? (
         <Retry />
       ) : (
@@ -129,13 +120,16 @@ function Desk() {
           <div className="banner">
             <Button onClick={() => setPanel("feed")}>
               <Bell size={15} />
-              <span>{banner.title}</span>
+              <span>
+                {team.find((member) => member.slug === (banner.botId ?? "cos"))?.name} ·{" "}
+                {banner.title}
+              </span>
               <ArrowRight size={15} />
             </Button>
           </div>
         )
       )}
-      <Conversation />
+      <Conversation bot={bot} />
       {Object.entries(panels).map(([id, { title, content }]) => (
         <Drawer
           key={id}
@@ -144,7 +138,7 @@ function Desk() {
           open={panel === id}
           onClose={() => setPanel(null)}
         >
-          {content}
+          {(id !== "deliverables" || panel === id) && content}
         </Drawer>
       ))}
     </div>

@@ -120,19 +120,27 @@ time {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 22px clamp(20px, 3vw, 52px);
+  padding: 16px 24px;
+  gap: 12px;
 }
 .identity,
-.identity > div,
 nav,
 .status {
   display: flex;
   align-items: center;
 }
 .identity {
-  gap: 8px;
+  position: relative;
+  gap: 10px;
+  min-block-size: 44px;
 }
-.identity h1,
+.identity h1 {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 1.125rem;
+}
+.wordmark,
 .entrance h1 {
   font-family: ui-rounded, "Avenir Next", system-ui, sans-serif;
   letter-spacing: -0.05em;
@@ -142,8 +150,8 @@ nav,
 .status {
   color: var(--muted);
   font-size: 0.8125rem;
-  gap: 7px;
-  margin-inline-start: 16px;
+  gap: 6px;
+  white-space: nowrap;
 }
 .status::before {
   content: "";
@@ -157,11 +165,28 @@ nav,
 .status.working::before {
   background: var(--brand);
 }
-.status.failed::before {
+.status.error::before {
   background: var(--danger);
 }
 nav {
   gap: 4px;
+  flex: none;
+}
+nav button,
+.composer button,
+dialog > header button,
+.jump button,
+.rail-head button,
+.edit-member button {
+  block-size: 44px;
+}
+nav button:last-child,
+.composer button,
+dialog > header button,
+.jump button,
+.rail-head button,
+.edit-member button {
+  inline-size: 44px;
 }
 nav button {
   position: relative;
@@ -252,20 +277,32 @@ nav button:last-child {
 }
 .welcome {
   flex: none;
-  inline-size: 100%;
+  inline-size: min(100%, 680px);
+  padding-inline: 20px;
+}
+.welcome > svg {
+  margin-inline: auto;
+}
+.welcome p {
+  color: var(--muted);
+  text-wrap: balance;
+  margin-block-start: 12px;
 }
 .landscape {
   inline-size: min(72%, 326px);
   margin-inline: auto;
 }
 .welcome h2 {
-  margin: 18px 12px 34px;
+  margin: 8px auto 32px;
   font:
     550 clamp(1.65rem, 3vw, 2.25rem)/1.35 Georgia,
     "Songti SC",
     "Noto Serif CJK SC",
     serif;
   letter-spacing: -0.02em;
+}
+.welcome h2:lang(en) {
+  font-family: Georgia, "Times New Roman", serif;
 }
 .compose-area {
   inline-size: min(760px, 100%);
@@ -297,9 +334,9 @@ nav button:last-child {
   resize: none;
   padding: 0;
   flex: 1;
-  min-block-size: 26px;
+  min-block-size: 44px;
   max-block-size: min(26dvh, 220px);
-  margin-block: 7px;
+  padding-block: 9px;
   outline: none;
   line-height: 26px;
 }
@@ -308,12 +345,25 @@ nav button:last-child {
   opacity: 1;
 }
 .starters {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 6px;
-  margin-block-start: 18px;
+  display: grid;
+  inline-size: fit-content;
+  max-inline-size: 100%;
+  margin: 18px auto 0;
   color: var(--muted);
+}
+.starters button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  text-align: start;
+  font-size: 0.9375rem;
+  padding: 9px 14px;
+  min-block-size: 44px;
+  border-radius: var(--radius);
+}
+.starters button:hover {
+  color: var(--ink);
+  background: var(--soft);
 }
 
 .history {
@@ -359,7 +409,13 @@ nav button:last-child {
   gap: 8px;
   font-size: 0.9375rem;
 }
+.byline strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .byline time {
+  flex: none;
   margin-inline-start: 4px;
 }
 .thinking {
@@ -549,36 +605,12 @@ dialog textarea {
   background: var(--on-accent);
 }
 
-@media (max-width: 640px) {
-  .mast {
-    padding: 10px 12px 10px 16px;
-  }
-  .identity {
-    gap: 5px;
-  }
-  .identity > div {
-    flex-direction: column;
-    align-items: start;
-  }
-  .identity h1 {
-    font-size: 1.2rem;
-  }
-  .identity > svg {
-    width: 33px;
-  }
-  .status {
-    font-size: 12px;
-    margin-inline-start: 0;
-    gap: 5px;
-  }
-  .status::before {
-    width: 6px;
-  }
+@media (max-width: 1030px) {
   nav {
     gap: 0;
   }
   nav button {
-    min-width: 44px;
+    padding-inline: 10px;
     flex-direction: column;
   }
   nav button:last-child {
@@ -589,7 +621,7 @@ dialog textarea {
     line-height: 1.2;
     white-space: nowrap;
   }
-  .badge {
+  nav .badge {
     position: absolute;
     inset: -1px 0 auto auto;
     font-size: 10px;
@@ -597,8 +629,30 @@ dialog textarea {
     line-height: 16px;
     padding-inline: 3px;
   }
+}
+@media (max-width: 640px) {
+  .mast {
+    padding: 10px 8px 10px 14px;
+    gap: 4px;
+  }
+  .identity {
+    gap: 6px;
+  }
+  .identity > svg {
+    width: 32px;
+  }
+  .status {
+    font-size: 12px;
+    gap: 5px;
+  }
+  .status::before {
+    width: 6px;
+  }
   .welcome h2 {
-    margin-block: 16px 28px;
+    margin-block-end: 28px;
+  }
+  .starters button {
+    text-wrap: pretty;
   }
   .compose-area {
     padding: 8px 14px max(16px, env(safe-area-inset-bottom));
@@ -606,15 +660,6 @@ dialog textarea {
   .composer {
     padding: 9px 9px 9px 15px;
     border-radius: 21px;
-  }
-  .composer textarea {
-    margin-block: 9px;
-  }
-  .starters {
-    gap: 0;
-  }
-  .starters svg:lang(en) {
-    display: none;
   }
   .messages {
     padding: 24px 18px 32px;
@@ -644,14 +689,16 @@ dialog textarea {
     padding-inline: 20px;
   }
 }
-@media (max-width: 435px) {
-  .nav-title:lang(en) {
+@media (max-width: 555px) {
+  nav button {
+    inline-size: 44px;
+  }
+  .nav-title {
     display: none;
   }
 }
-@media (max-width: 355px) {
-  .nav-title,
-  .starters svg {
+@media (max-width: 385px) {
+  .identity > svg {
     display: none;
   }
 }

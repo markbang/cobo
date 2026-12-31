@@ -1,0 +1,68 @@
+.handoff {
+  font-size: 0.9375rem;
+}
+.handoff > button {
+  display: grid;
+  gap: 8px;
+  inline-size: 100%;
+  padding: 14px 16px;
+  text-align: start;
+  border-radius: 16px;
+  background: var(--soft);
+}
+.handoff-path,
+.handoff-state {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  color: var(--muted);
+}
+.handoff-path strong,
+.handoff > [aria-expanded="false"] .handoff-goal {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.handoff-path strong {
+  color: var(--ink);
+}
+.handoff-state {
+  margin-inline-start: auto;
+  flex: none;
+  font-size: 0.8125rem;
+}
+.handoff-state[data-state="completed"] {
+  color: var(--sage);
+}
+.handoff-state[data-state="failed"] {
+  color: var(--danger);
+}
+.handoff > [aria-expanded="true"] .handoff-path > svg:last-child {
+  rotate: 180deg;
+}
+.handoff > div:not([hidden]) {
+  display: grid;
+  gap: 12px;
+  margin-block-start: 12px;
+  padding-inline-start: 16px;
+  border-inline-start: 2px solid var(--line);
+}
+.handoff p,
+.handoff-goal {
+  white-space: pre-wrap;
+}
+.handoff > div > button {
+  justify-self: start;
+  color: var(--accent);
+  margin-inline-start: -12px;
+  padding-block: 12px;
+}
+@media (max-width: 440px) {
+  .handoff > button {
+    padding: 12px;
+  }
+  .handoff-path,
+  .handoff-state {
+    gap: 5px;
+  }
+}

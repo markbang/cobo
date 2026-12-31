@@ -1,12 +1,13 @@
-import type { ThreadItem } from "@cobo/protocol";
-import { Button, CoboMark } from "@cobo/ui";
-import { ArrowDown, ArrowUp, CalendarDays, ListChecks, LoaderCircle, PenLine } from "lucide-react";
+import type { BotHandoff, ThreadItem } from "@cobo/protocol";
+import { BotAvatar, Button } from "@cobo/ui";
+import { ArrowDown, ArrowUp, ArrowUpRight, LoaderCircle } from "lucide-react";
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { PreviewResized } from "./artifact";
-import { useAction, useCobo } from "./connection";
+import { actionError, useCobo } from "./connection";
+import { Handoff } from "./handoff";
 import { Interaction } from "./interactions";
 import { Prose } from "./prose";
-import { Landscape } from "./landscape";
+import { timeline, type Member } from "./team-model";
 
 function isFile(item: ThreadItem) {
   const [part] = item.parts;
@@ -19,21 +20,33 @@ function isFile(item: ThreadItem) {
   );
 }
 
-function Message({ item, previous }: { item: ThreadItem; previous?: ThreadItem }) {
+function Message({
+  item,
+  previous,
+  bot,
+}: {
+  item: ThreadItem;
+  previous?: ThreadItem | BotHandoff;
+  bot: Member;
+}) {
   const { t, locale } = useCobo();
   const grouped =
-    previous && isFile(item) && isFile(previous) && item.createdAt - previous.createdAt <= 30_000;
+    previous &&
+    "role" in previous &&
+    isFile(item) &&
+    isFile(previous) &&
+    item.createdAt - previous.createdAt <= 30_000;
   const streaming = item.status === "streaming";
   const date = new Date(item.createdAt);
   return (
     <article
       className={grouped ? "assistant artifact-continuation" : item.role}
-      aria-label={grouped ? "Cobo" : undefined}
+      aria-label={grouped ? bot.name : undefined}
     >
       {item.role === "assistant" && !grouped && (
         <div className="byline">
-          <CoboMark size={26} />
-          <strong>Cobo</strong>
+          <BotAvatar preset={bot.avatar} size={26} />
+          <strong>{bot.name}</strong>
           <time>
             {date.toLocaleString(locale, {
               month: "short",
@@ -78,11 +91,21 @@ function hasOpenPreview(viewport: HTMLElement) {
   return viewport.querySelector(".artifact dialog[open]") !== null;
 }
 
-function History({ thread }: { thread: ThreadItem[] }) {
+function History({
+  thread,
+  bot,
+  positions,
+}: {
+  thread: (ThreadItem | BotHandoff)[];
+  bot: Member;
+  positions: Map<string, number>;
+}) {
   const { t } = useCobo();
   const viewport = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
-  const [position, setPosition] = useState<"latest" | "preview" | "history">("latest");
+  const [position, setPosition] = useState<"latest" | "preview" | "history">(() =>
+    positions.has(bot.slug) ? "history" : "latest",
+  );
   const syncPosition = useCallback(() => {
     const el = viewport.current!;
     const remaining = el.scrollHeight - el.clientHeight - el.scrollTop;
@@ -90,6 +113,19 @@ function History({ thread }: { thread: ThreadItem[] }) {
       remaining > 1 && remaining < el.clientHeight / 2 && el.querySelector(".artifact-inline");
     setPosition(reading ? "preview" : remaining < 40 ? "latest" : "history");
   }, []);
+  useLayoutEffect(() => {
+    const el = viewport.current!;
+    const saved = positions.get(bot.slug);
+    if (saved !== undefined) {
+      el.scrollTop = saved;
+      syncPosition();
+    }
+    return () => {
+      if (el.scrollHeight - el.clientHeight - el.scrollTop >= 40)
+        positions.set(bot.slug, el.scrollTop);
+      else positions.delete(bot.slug);
+    };
+  }, [positions, bot.slug, syncPosition]);
   useLayoutEffect(() => {
     // The dialog can close between this commit and ResizeObserver delivery.
     if (hasOpenPreview(viewport.current!)) syncPosition();
@@ -112,9 +148,13 @@ function History({ thread }: { thread: ThreadItem[] }) {
       <div className="scroll" ref={viewport} onScroll={syncPosition}>
         <div ref={content} className="messages">
           <PreviewResized value={syncPosition}>
-            {thread.map((item, index) => (
-              <Message key={item.id} item={item} previous={thread[index - 1]} />
-            ))}
+            {thread.map((item, index) =>
+              "role" in item ? (
+                <Message key={item.id} bot={bot} item={item} previous={thread[index - 1]} />
+              ) : (
+                <Handoff key={`job:${item.id}`} job={item} />
+              ),
+            )}
           </PreviewResized>
         </div>
       </div>
@@ -134,37 +174,32 @@ function History({ thread }: { thread: ThreadItem[] }) {
   );
 }
 
-export function Conversation() {
-  const { t, snapshot } = useCobo();
-  const { thread } = snapshot!;
-  const [draft, setDraft] = useState("");
+type Draft = { text: string; busy?: boolean; error?: string };
+
+export function Conversation({ bot }: { bot: Member }) {
+  const { t, snapshot, api, apply, botId } = useCobo();
+  const thread = timeline(snapshot!, botId);
+  const [positions] = useState(() => new Map<string, number>());
+  const [drafts, setDrafts] = useState<Record<string, Draft>>({});
+  const { text: draft, busy, error } = drafts[botId] ?? { text: "" };
   const input = useRef<HTMLTextAreaElement>(null);
-  const { api, busy, run, error } = useAction();
   const empty = !thread.length;
-  const canSend = !busy && !!draft.trim() && thread.at(-1)?.status !== "streaming";
-  const suggestions = [
-    [
-      CalendarDays,
-      t("规划一天", "Plan my day"),
-      t(
-        "帮我安排今天的时间。今天想完成的事有：",
-        "Help me plan my day. Here’s what I want to get done: ",
-      ),
-    ],
-    [
-      ListChecks,
-      t("整理要点", "Summarize"),
-      t(
-        "帮我提炼重点，列出接下来要做的事：",
-        "Extract the key points and next steps from these notes: ",
-      ),
-    ],
-    [
-      PenLine,
-      t("起草回复", "Draft a reply"),
-      t("帮我写一条简短、自然的回复，对方说：", "Draft a short, friendly reply to this message: "),
-    ],
-  ] as const;
+  const available = !busy && bot.status !== "thinking" && bot.status !== "working";
+  const canSend = available && !!draft.trim();
+  function update(edit: (current: Draft) => Draft) {
+    setDrafts((previous) => ({ ...previous, [botId]: edit(previous[botId] ?? { text: "" }) }));
+  }
+  async function send(starter?: string) {
+    if (!available || !(starter ?? draft).trim()) return;
+    input.current?.focus();
+    update(({ text }) => ({ text, busy: true }));
+    try {
+      await apply(api.sendMessage({ text: starter ?? draft, botId }));
+      update(({ text }) => ({ text: !starter && text === draft ? "" : text }));
+    } catch (cause) {
+      update(({ text }) => ({ text, error: actionError(cause, t) }));
+    }
+  }
   useLayoutEffect(() => {
     const field = input.current!;
     field.style.height = "auto";
@@ -174,22 +209,26 @@ export function Conversation() {
     <main className={empty ? "opening" : "conversation"}>
       {empty ? (
         <div className="welcome">
-          <Landscape />
-          <h2>{t("今天想一起做点什么？", "What’s on your mind?")}</h2>
+          <BotAvatar preset={bot.avatar} size={48} />
+          <p>{bot.role}</p>
+          <h2>
+            {bot.isPrimary
+              ? t("今天想一起做点什么？", "What’s on your mind?")
+              : bot.slug === "pm"
+                ? t("想推进哪个项目？", "Which project should we tackle?")
+                : t(`和 ${bot.name} 聊聊`, `Chat with ${bot.name}`)}
+          </h2>
         </div>
       ) : (
-        <History thread={thread} />
+        <History key={botId} thread={thread} positions={positions} bot={bot} />
       )}
       <div className="compose-area">
-        {error}
+        {error && <p role="alert">{error}</p>}
         <form
           className="composer"
-          onSubmit={async (event) => {
+          onSubmit={(event) => {
             event.preventDefault();
-            if (!canSend) return;
-            input.current?.focus();
-            if (await run(() => api.sendMessage({ text: draft })))
-              setDraft((value) => (value === draft ? "" : value));
+            void send();
           }}
         >
           <textarea
@@ -198,9 +237,12 @@ export function Conversation() {
             required
             maxLength={32000}
             aria-label={t("消息", "Message")}
-            placeholder={t("给 Cobo 发消息…", "Message Cobo…")}
+            placeholder={t(`给 ${bot.name} 发消息…`, `Message ${bot.name}…`)}
             value={draft}
-            onChange={(event) => setDraft(event.target.value)}
+            onChange={(event) => {
+              const text = event.target.value;
+              update((current) => ({ ...current, text }));
+            }}
             onKeyDown={(event) => {
               if (
                 event.key !== "Enter" ||
@@ -225,21 +267,17 @@ export function Conversation() {
             {busy ? <LoaderCircle className="spin" size={20} /> : <ArrowUp size={22} />}
           </Button>
         </form>
-        {empty && (
-          <div className="starters">
-            {suggestions.map(([Icon, title, prompt]) => (
-              <Button
-                key={title}
-                onClick={() => {
-                  setDraft((value) =>
-                    `${prompt}${value}`.length <= 32000 ? `${prompt}${value}` : value,
-                  );
-                  input.current?.focus();
-                }}
-              >
-                <Icon size={16} />
-                {title}
-              </Button>
+        {empty && !!bot.starters.length && (
+          <div
+            className="starters"
+            role="group"
+            aria-label={t("试试这样问", "Conversation starters")}
+          >
+            {bot.starters.map((prompt) => (
+              <button key={prompt} type="button" disabled={!available} onClick={() => send(prompt)}>
+                <ArrowUpRight size={16} />
+                {prompt}
+              </button>
             ))}
           </div>
         )}
