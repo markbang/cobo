@@ -343,20 +343,27 @@ test("two signed concurrent deliveries wake once, report once and stream only pu
   expect(states.at(-1)).toBe("completed");
 });
 
+async function reportedFixture() {
+  const setup = await fixture();
+  const { pm, space, post, row } = setup;
+  expect((await post("bot-tell", task)).status).toBe(200);
+  const { id: handoffId, targetTurnId } = row();
+  const grant = { sessionId: pm.mainSessionId, turnId: targetTurnId };
+  const file = { path: "bots/pm/deliverables/spec.md", mime: "text/markdown" };
+  await space.files.write({ path: file.path, encoding: "utf-8", content: "# Requirements" });
+  const { artifactId } = (await (await post("artifact", file, grant)).json()) as {
+    artifactId: string;
+  };
+  expect(artifactId).toBeTruthy();
+  const data = { handoffId, report: "Scope is ready.", artifactIds: [artifactId] };
+  expect((await post("bot-report", data, grant)).status).toBe(200);
+  return { setup, handoffId, targetTurnId, grant, artifactId, data };
+}
+
 for (const kind of ["blank", "echoed prompt", "redacted command"]) {
   test(`${kind} synthesis fails once without discarding the signed report or its file`, async () => {
-    const { ctx, pm, client, initial, space, post, settle, submissions, row } = await fixture();
-    expect((await post("bot-tell", task)).status).toBe(200);
-    const { id: handoffId, targetTurnId } = row();
-    const grant = { sessionId: pm.mainSessionId, turnId: targetTurnId };
-    const file = { path: "bots/pm/deliverables/spec.md", mime: "text/markdown" };
-    await space.files.write({ path: file.path, encoding: "utf-8", content: "# Requirements" });
-    const { artifactId } = (await (await post("artifact", file, grant)).json()) as {
-      artifactId: string;
-    };
-    expect(artifactId).toBeTruthy();
-    const data = { handoffId, report: "Scope is ready.", artifactIds: [artifactId] };
-    expect((await post("bot-report", data, grant)).status).toBe(200);
+    const { setup, handoffId, targetTurnId, grant, artifactId, data } = await reportedFixture();
+    const { ctx, pm, client, initial, space, post, settle, submissions, row } = setup;
     expect((await settle(pm.mainSessionId, targetTurnId!)).status).toBe(200);
     expect((await client.workbench()).handoffs![0].status).toBe("running");
     const read = space.settled;
@@ -390,34 +397,40 @@ for (const kind of ["blank", "echoed prompt", "redacted command"]) {
   });
 }
 
-test("a late failed target hook cannot undo a completed synthesis", async () => {
-  const { ctx, pm, space, post, settle, row, submissions, client, initial } = await fixture();
-  expect((await post("bot-tell", task)).status).toBe(200);
-  const { id: handoffId, targetTurnId } = row();
-  const grant = { sessionId: pm.mainSessionId, turnId: targetTurnId };
-  expect((await post("bot-report", { handoffId, report: "Scope is ready." }, grant)).status).toBe(
-    200,
-  );
-  const read = space.settled;
-  space.settled = async (sessionId, turnId) => ({
-    ...(await read(sessionId, turnId))!,
-    failed: turnId === targetTurnId,
-    text: turnId === targetTurnId ? "" : "Review scope first.",
+for (const order of ["before", "after"]) {
+  test(`a failed target ${order} synthesis cannot invalidate an accepted report`, async () => {
+    const { setup, targetTurnId, artifactId, data } = await reportedFixture();
+    const { ctx, pm, space, settle, row, submissions, client, initial } = setup;
+    const read = space.settled;
+    space.settled = async (sessionId, turnId) => {
+      const turn = (await read(sessionId, turnId))!;
+      return turnId === targetTurnId
+        ? { ...turn, failed: true, text: turn.prompt }
+        : { ...turn, text: "Review scope first." };
+    };
+    const target = () => settle(pm.mainSessionId, targetTurnId!);
+    const synthesis = () => settle(ctx.mainSessionId, row().reportTurnId!);
+    const [first, second] = order === "before" ? [target, synthesis] : [synthesis, target];
+    expect((await first()).status).toBe(200);
+    const interim = await client.workbench();
+    for (const callback of [second, target, synthesis]) expect((await callback()).status).toBe(200);
+    const final = await client.workbench();
+    expect(final.handoffs![0].status).toBe("completed");
+    expect(interim.handoffs![0].status).toBe(order === "before" ? "running" : "completed");
+    expect(final.handoffs).toMatchObject([
+      { id: data.handoffId, report: data.report, artifactIds: [artifactId] },
+    ]);
+    expect(final.artifacts).toMatchObject([{ id: artifactId, botId: "pm" }]);
+    expect(final.thread.map((item) => item.botId)).toEqual(["pm", "cos"]);
+    expect(final.thread.at(-1)!.parts).toEqual([{ type: "markdown", text: "Review scope first." }]);
+    if (order === "after") {
+      expect(final.handoffs).toEqual(interim.handoffs);
+      expect(final.thread).toEqual(interim.thread);
+    }
+    expect(final.notifications).toEqual(initial.notifications);
+    expect(submissions).toHaveLength(2);
   });
-  expect((await settle(ctx.mainSessionId, row().reportTurnId!)).status).toBe(200);
-  const completed = await client.workbench();
-  expect(completed.handoffs![0].status).toBe("completed");
-  expect(completed.thread).toMatchObject([
-    { botId: "cos", parts: [{ text: "Review scope first." }] },
-  ]);
-  expect((await settle(pm.mainSessionId, targetTurnId!)).status).toBe(200);
-  expect((await settle(pm.mainSessionId, targetTurnId!)).status).toBe(200);
-  const final = await client.workbench();
-  expect(final.handoffs).toEqual(completed.handoffs);
-  expect(final.thread).toEqual(completed.thread);
-  expect(final.notifications).toEqual(initial.notifications);
-  expect(submissions).toHaveLength(2);
-});
+}
 
 test("a different account or a rebound session cannot report, including on replay", async () => {
   const { ctx, pm, post, db, service, row, submissions } = await fixture();

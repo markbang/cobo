@@ -227,7 +227,9 @@ export function settleHandoff(ctx: Workspace, turnId: string, turn: SettledTurn 
   return () => {
     if (row.status === "failed") return;
     if (!turn || turn.failed || !row.reportTurnId) {
-      if (row.status === "running") failedHandoff(ctx, row, synthesis);
+      // Once the report is accepted, only its synthesis can fail the handoff.
+      if (row.status === "running" && (!row.reportTurnId || synthesis))
+        failedHandoff(ctx, row, synthesis);
       return;
     }
     const { text } = turn;
