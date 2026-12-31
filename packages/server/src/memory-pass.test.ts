@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { createHmac, randomBytes } from "node:crypto";
-import { assistants, hookDeliveries, messages, userPreferences, users } from "./db";
+import { eq } from "drizzle-orm";
+import { assistants, bots, hookDeliveries, messages, userPreferences, users } from "./db";
 import { createApiRuntime } from "./index";
 import { SETUP_VERSION } from "./provision";
 
@@ -190,6 +191,42 @@ test("one canonical main turn submits one isolated memory prompt even on concurr
       itemJson: { role: "assistant", parts: [{ type: "markdown", text: assistant }] },
     },
   ]);
+});
+
+test("PM settlement unwraps only the original user message and compacts PM memory, never the team's other session", async () => {
+  const { db, submitted, requests, source, history, settle } = fixture("45");
+  db.update(assistants).set({ mainSessionId: "primary", memorySessionId: "primary-memory" }).run();
+  db.update(bots).set({ mainSessionId, memorySessionId }).where(eq(bots.slug, "pm")).run();
+  const wrapper = "[cobo-runtime:pm] private role rules\n";
+  source.userContent[0].text = `${wrapper}[cobo-user] ${JSON.stringify(user)}`;
+  expect(await settle("pm-first")).toBe(200);
+  history[0] = { ...previous, completedAt: ago(1) };
+  expect(await settle("pm-second")).toBe(200);
+  expect(await settle("pass-2", memorySessionId)).toBe(200);
+  for (const command of ["[cobo-handoff]", "[cobo-report]", "[cobo-runtime:pm]", "Memory pass:"]) {
+    source.userContent[0].text = `${command} private role rules`;
+    expect(await settle(crypto.randomUUID())).toBe(200);
+  }
+  expect(requests.join(" ")).not.toContain("primary");
+  expect(submitted.map(({ sessionId, compactFirst }) => [sessionId, compactFirst])).toEqual([
+    [memorySessionId, true],
+    [memorySessionId, false],
+  ]);
+  for (const { content } of submitted) {
+    const text = content[0].text;
+    expect(text).not.toContain("private role rules");
+    expect(text).toContain("memory/entries.json for shared facts");
+    expect(text).toContain("bots/pm/memory/entries.json");
+    expect(text).toContain('"botId":"pm"');
+    expect(JSON.parse(text.split("\n").at(-1)!)).toEqual({ user, assistant });
+  }
+  expect(
+    db
+      .select()
+      .from(messages)
+      .all()
+      .map((row) => row.botId),
+  ).toEqual(["pm", "pm"]);
 });
 
 test("use the latest memory model's short/long TTL in seconds, not the last callback time", async () => {
