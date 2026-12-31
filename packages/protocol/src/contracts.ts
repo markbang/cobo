@@ -6,11 +6,53 @@ const timestamp = z.int().nonnegative();
 const marker = /<\/?interaction-json(?:\s|>)/i;
 const cardText = (text: string) => !marker.test(text);
 const title = z.string().trim().min(1).max(256);
+const cardLabel = title.refine((value) => cardText(value) && !/[\r\n]/.test(value));
+const uniqueIds = (items: { id: string }[]) =>
+  new Set(items.map((item) => item.id)).size === items.length;
 const options = z
   .array(z.strictObject({ id: ProductId, label: title }))
   .min(1)
   .max(12)
-  .refine((items) => new Set(items.map((item) => item.id)).size === items.length);
+  .refine(uniqueIds);
+const option = z.strictObject({ id: ProductId, label: cardLabel });
+const choices = z.array(option).min(2).max(12).refine(uniqueIds);
+const comparison = z.strictObject({
+  kind: z.literal("comparison"),
+  title: cardLabel,
+  options: z
+    .array(option.extend({ benefit: cardLabel, tradeoff: cardLabel }))
+    .min(2)
+    .max(6)
+    .refine(uniqueIds),
+});
+const multi = z.strictObject({
+  kind: z.literal("multi"),
+  title: cardLabel,
+  options: choices,
+});
+const optionIds = z
+  .array(ProductId)
+  .min(1)
+  .max(12)
+  .refine((ids) => new Set(ids).size === ids.length);
+const time = z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/);
+const parameter = option
+  .extend({ options: choices, optionId: ProductId })
+  .refine((field) => field.options.some((item) => item.id === field.optionId));
+const brief = z.strictObject({
+  kind: z.literal("brief"),
+  title: cardLabel,
+  time,
+  parameters: z.array(parameter).min(1).max(6).refine(uniqueIds),
+});
+const confirmation = z.strictObject({
+  time,
+  parameters: z
+    .array(z.strictObject({ id: ProductId, optionId: ProductId }))
+    .min(1)
+    .max(6)
+    .refine(uniqueIds),
+});
 
 export const Preferences = z.strictObject({
   locale: z.enum(["zh-CN", "en"]),
@@ -40,6 +82,9 @@ export const InteractionSpec = z.strictObject({
   component: z.discriminatedUnion("kind", [
     z.strictObject({ kind: z.literal("decision"), title, options }),
     z.strictObject({ kind: z.literal("options"), title, options }),
+    comparison,
+    multi,
+    brief,
     z.strictObject({ kind: z.literal("artifact"), title, artifactId: ProductId }),
   ]),
 });
@@ -48,6 +93,9 @@ export type InteractionSpec = z.infer<typeof InteractionSpec>;
 const origin = { messageId: ProductId, blockId: ProductId };
 export const InteractionAction = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("decision.resolve"), ...origin, optionId: ProductId }),
+  z.strictObject({ type: z.literal("comparison.choose"), ...origin, optionId: ProductId }),
+  z.strictObject({ type: z.literal("multi.submit"), ...origin, optionIds }),
+  confirmation.extend({ type: z.literal("brief.confirm"), ...origin }),
   z.strictObject({ type: z.literal("option.send"), ...origin, optionId: ProductId }),
 ]);
 export type InteractionAction = z.infer<typeof InteractionAction>;
@@ -60,20 +108,42 @@ export type ArtifactOpen = z.infer<typeof ArtifactOpen>;
 export const InteractionIntent = z.union([InteractionAction, ArtifactOpen]);
 export type InteractionIntent = z.infer<typeof InteractionIntent>;
 
+const decision = {
+  id: ProductId,
+  ...origin,
+  status: z.enum(["pending", "resolved", "dismissed"]),
+};
+const single = { ...decision, optionId: ProductId.nullable() };
 export const DecisionCard = z
-  .strictObject({
-    id: ProductId,
-    ...origin,
-    title,
-    options,
-    status: z.enum(["pending", "resolved", "dismissed"]),
-    optionId: ProductId.nullable(),
-  })
-  .refine((card) =>
-    card.status === "resolved"
-      ? card.options.some((option) => option.id === card.optionId)
-      : card.optionId === null,
-  );
+  .discriminatedUnion("kind", [
+    z.strictObject({ ...single, kind: z.literal("decision").optional(), title, options }),
+    comparison.extend(single),
+    multi.extend({ ...decision, optionId: z.null(), optionIds: optionIds.nullable() }),
+    brief.extend({
+      ...decision,
+      options: z.array(option).length(0),
+      optionId: z.null(),
+      confirmation: confirmation.nullable(),
+    }),
+  ])
+  .refine((card) => {
+    const resolved = card.status === "resolved";
+    if (card.kind === "brief") {
+      const values = card.confirmation?.parameters;
+      if (!values) return !resolved;
+      return (
+        resolved &&
+        values.length === card.parameters.length &&
+        card.parameters.every((field) => {
+          const value = values.find((item) => item.id === field.id);
+          return field.options.some((item) => item.id === value?.optionId);
+        })
+      );
+    }
+    const ids = card.kind === "multi" ? card.optionIds : card.optionId && [card.optionId];
+    if (!ids) return !resolved;
+    return resolved && ids.every((id) => card.options.some((option) => option.id === id));
+  });
 export type DecisionCard = z.infer<typeof DecisionCard>;
 
 export const MessagePart = z.discriminatedUnion("type", [

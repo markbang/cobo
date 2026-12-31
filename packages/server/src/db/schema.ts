@@ -1,4 +1,4 @@
-import type { HookTriggerSpec, ThreadItem } from "@cobo/protocol";
+import type { DecisionCard, HookTriggerSpec, ThreadItem } from "@cobo/protocol";
 import { sql } from "drizzle-orm";
 import {
   check,
@@ -95,6 +95,12 @@ export const messages = sqliteTable(
   (t) => [index("messages_thread").on(t.userId, t.createdAt)],
 );
 
+type Brief = Extract<DecisionCard, { kind: "brief" }>;
+type Resolution =
+  | { optionId: string }
+  | { optionIds: string[] }
+  | NonNullable<Brief["confirmation"]>;
+
 export const decisions = sqliteTable(
   "decisions",
   {
@@ -107,12 +113,12 @@ export const decisions = sqliteTable(
     kind: text("kind").notNull(),
     title: text("title").notNull(),
     optionsJson: text("options_json", { mode: "json" })
-      .$type<{ id: string; label: string }[]>()
+      .$type<DecisionCard["options"] | Pick<Brief, "time" | "parameters">>()
       .notNull(),
     status: text("status", { enum: ["pending", "resolved", "dismissed"] })
       .notNull()
       .default("pending"),
-    resolutionJson: text("resolution_json", { mode: "json" }).$type<{ optionId: string }>(),
+    resolutionJson: text("resolution_json", { mode: "json" }).$type<Resolution>(),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
     resolvedAt: integer("resolved_at"),

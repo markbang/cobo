@@ -70,15 +70,18 @@ export class Feed {
         .where(eq(decisions.userId, userId))
         .orderBy(desc(decisions.createdAt))
         .all()
-        .map(({ id, messageId, blockId, title, optionsJson, status, resolutionJson }) => ({
-          id,
-          messageId,
-          blockId,
-          title,
-          options: optionsJson,
-          status,
-          optionId: resolutionJson?.optionId ?? null,
-        })),
+        .map(({ id, messageId, blockId, kind, title, optionsJson, status, resolutionJson }) => {
+          const card = { id, messageId, blockId, title, status, optionId: null };
+          if (!Array.isArray(optionsJson))
+            return { ...card, kind, ...optionsJson, options: [], confirmation: resolutionJson };
+          return {
+            ...card,
+            ...(kind === "decision" ? {} : { kind }),
+            options: optionsJson,
+            ...(kind === "multi" ? { optionIds: null } : {}),
+            ...resolutionJson,
+          };
+        }),
       notifications: db
         .select()
         .from(notifications)
