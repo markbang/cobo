@@ -1,0 +1,188 @@
+import { z } from "zod";
+
+export const ProductId = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
+export const Cursor = z.int().nonnegative();
+const timestamp = z.int().nonnegative();
+const marker = /<\/?interaction-json(?:\s|>)/i;
+const cardText = (text: string) => !marker.test(text);
+const title = z.string().trim().min(1).max(256);
+const options = z
+  .array(z.strictObject({ id: ProductId, label: title }))
+  .min(1)
+  .max(12)
+  .refine((items) => new Set(items.map((item) => item.id)).size === items.length);
+
+export const Preferences = z.strictObject({
+  locale: z.enum(["zh-CN", "en"]),
+  theme: z.enum(["system", "light", "dark"]),
+  notifications: z.boolean(),
+});
+export type Preferences = z.infer<typeof Preferences>;
+export const UpdatePreferences = Preferences.partial().refine(
+  (patch) => Object.keys(patch).length > 0,
+);
+export type UpdatePreferences = z.infer<typeof UpdatePreferences>;
+
+export const AuthViewer = z.strictObject({
+  id: ProductId,
+  displayName: title,
+  preferences: Preferences,
+});
+export type AuthViewer = z.infer<typeof AuthViewer>;
+
+export const InteractionSpec = z.strictObject({
+  version: z.literal(1),
+  fallback: z
+    .string()
+    .min(1)
+    .max(8192)
+    .refine((text) => !!text.trim() && cardText(text)),
+  component: z.discriminatedUnion("kind", [
+    z.strictObject({ kind: z.literal("decision"), title, options }),
+    z.strictObject({ kind: z.literal("options"), title, options }),
+    z.strictObject({ kind: z.literal("artifact"), title, artifactId: ProductId }),
+  ]),
+});
+export type InteractionSpec = z.infer<typeof InteractionSpec>;
+
+const origin = { messageId: ProductId, blockId: ProductId };
+export const InteractionAction = z.discriminatedUnion("type", [
+  z.strictObject({ type: z.literal("decision.resolve"), ...origin, optionId: ProductId }),
+  z.strictObject({ type: z.literal("option.send"), ...origin, optionId: ProductId }),
+]);
+export type InteractionAction = z.infer<typeof InteractionAction>;
+export const ArtifactOpen = z.strictObject({
+  type: z.literal("artifact.open"),
+  ...origin,
+  artifactId: ProductId,
+});
+export type ArtifactOpen = z.infer<typeof ArtifactOpen>;
+export const InteractionIntent = z.union([InteractionAction, ArtifactOpen]);
+export type InteractionIntent = z.infer<typeof InteractionIntent>;
+
+export const DecisionCard = z
+  .strictObject({
+    id: ProductId,
+    ...origin,
+    title,
+    options,
+    status: z.enum(["pending", "resolved", "dismissed"]),
+    optionId: ProductId.nullable(),
+  })
+  .refine((card) =>
+    card.status === "resolved"
+      ? card.options.some((option) => option.id === card.optionId)
+      : card.optionId === null,
+  );
+export type DecisionCard = z.infer<typeof DecisionCard>;
+
+export const MessagePart = z.discriminatedUnion("type", [
+  z.strictObject({ type: z.literal("markdown"), text: z.string().min(1) }),
+  z.strictObject({ type: z.literal("interaction"), blockId: ProductId, spec: InteractionSpec }),
+]);
+export type MessagePart = z.infer<typeof MessagePart>;
+
+function validReply(parts: MessagePart[]) {
+  const ids = new Set<string>();
+  return parts.every((part) => {
+    if (part.type === "markdown") return cardText(part.text);
+    if (ids.has(part.blockId)) return false;
+    ids.add(part.blockId);
+    return true;
+  });
+}
+
+export const ThreadItem = z
+  .strictObject({
+    id: ProductId,
+    role: z.enum(["user", "assistant"]),
+    status: z.enum(["streaming", "complete", "failed"]),
+    parts: z.array(MessagePart),
+    createdAt: timestamp,
+  })
+  .refine((item) =>
+    item.role === "assistant"
+      ? validReply(item.parts)
+      : item.parts.every((part) => part.type === "markdown"),
+  );
+export type ThreadItem = z.infer<typeof ThreadItem>;
+export const SendMessage = z.strictObject({ text: z.string().trim().min(1).max(32000) });
+export type SendMessage = z.infer<typeof SendMessage>;
+
+export const NotificationItem = z.strictObject({
+  id: ProductId,
+  title,
+  delivery: z.enum(["banner", "silent"]),
+  createdAt: timestamp,
+  readAt: timestamp.nullable(),
+});
+export type NotificationItem = z.infer<typeof NotificationItem>;
+
+export const SaveMemory = z.strictObject({ text: z.string().trim().min(1).max(8192) });
+export type SaveMemory = z.infer<typeof SaveMemory>;
+export const MemoryEntry = SaveMemory.extend({ id: ProductId, updatedAt: timestamp });
+export type MemoryEntry = z.infer<typeof MemoryEntry>;
+
+export const HookTriggerSpec = z.discriminatedUnion("kind", [
+  z.strictObject({
+    kind: z.literal("schedule"),
+    cron: z.string().trim().min(1).max(128),
+    timezone: title,
+  }),
+  z.strictObject({ kind: z.literal("change"), source: z.enum(["memory", "deliverables"]) }),
+  z.strictObject({ kind: z.literal("webhook") }),
+]);
+export type HookTriggerSpec = z.infer<typeof HookTriggerSpec>;
+export const CreateLoop = z.strictObject({ title, trigger: HookTriggerSpec });
+export type CreateLoop = z.infer<typeof CreateLoop>;
+export const UpdateLoop = z.strictObject({ enabled: z.boolean() });
+export type UpdateLoop = z.infer<typeof UpdateLoop>;
+export const LoopSpec = CreateLoop.extend({
+  id: ProductId,
+  enabled: z.boolean(),
+  lastTriggeredAt: timestamp.nullable(),
+});
+export type LoopSpec = z.infer<typeof LoopSpec>;
+
+export const ArtifactRef = z.strictObject({
+  id: ProductId,
+  name: title.regex(/^[^/\\]+$/),
+  mime: title,
+});
+export type ArtifactRef = z.infer<typeof ArtifactRef>;
+
+export const WorkbenchSnapshot = z.strictObject({
+  cursor: Cursor,
+  viewer: AuthViewer,
+  thread: z.array(ThreadItem),
+  decisions: z.array(DecisionCard),
+  notifications: z.array(NotificationItem),
+  memory: z.array(MemoryEntry),
+  loops: z.array(LoopSpec),
+  artifacts: z.array(ArtifactRef),
+});
+export type WorkbenchSnapshot = z.infer<typeof WorkbenchSnapshot>;
+
+export const WorkbenchEvent = z.discriminatedUnion("type", [
+  z.strictObject({ type: z.literal("snapshot"), snapshot: WorkbenchSnapshot }),
+  z.strictObject({
+    type: z.literal("message.delta"),
+    messageId: ProductId,
+    parts: z.array(MessagePart).min(1).refine(validReply),
+  }),
+]);
+export type WorkbenchEvent = z.infer<typeof WorkbenchEvent>;
+
+export const ApiError = z.strictObject({
+  error: z.enum([
+    "unauthorized",
+    "forbidden",
+    "not_found",
+    "invalid_request",
+    "conflict",
+    "rate_limited",
+    "unavailable",
+    "internal",
+  ]),
+});
+export type ApiError = z.infer<typeof ApiError>;
