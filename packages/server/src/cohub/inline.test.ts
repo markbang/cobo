@@ -51,7 +51,19 @@ test("inline replies keep memory acknowledgments and history but reject current 
         throw new Error("Unexpected callback");
       },
     };
-    for (const [task, response, accepted] of [
+    for (const [task, response, accepted, displayed = response] of [
+      [
+        "以后项目周报改成先列风险。",
+        "已记下：以后的周报先列风险，再写结论。",
+        true,
+        "以后的周报先列风险，再写结论。",
+      ],
+      ["有什么建议？", "已保存你的偏好。", true, "好的。"],
+      ["Use lists.", "I'll remember that.", true, "OK."],
+      ["说中文。", "已记下：文件已生成。", false],
+      ["说中文。", "已保存你的偏好文件。", false],
+      ["说中文。", "已写入记忆：plan.md", false],
+      ["Keep it short.", "I’ll remember that. Saved the file.", false],
       ["请记住：我喜欢简短的回答。", "已写入。", true],
       ["保存我的偏好：用中文", "已写入！", true],
       ["Remember I like short answers", "Saved!", true],
@@ -81,12 +93,80 @@ test("inline replies keep memory acknowledgments and history but reject current 
       const state = feed.snapshot();
       expect(state.thread.at(-1), `${task} → ${response}`).toMatchObject({
         status: accepted ? "complete" : "failed",
-        parts: accepted ? [{ type: "markdown", text: response }] : [],
+        parts: accepted ? [{ type: "markdown", text: displayed }] : [],
       });
       expect(state.artifacts).toBeEmpty();
     }
   } finally {
     db.$client.close();
+  }
+});
+
+test("unsolicited memory receipts never reach a frame; the actual answer streams", () => {
+  const db = openDatabase(":memory:");
+  try {
+    const clean = outputFilter(db, "fixture");
+    for (const [task, text, answer] of [
+      [
+        "以后项目周报改成先列风险。",
+        "[answer] 已记下：以后的周报先列风险，再写结论。",
+        "以后的周报先列风险，再写结论。",
+      ],
+      ["我更喜欢中文。", "记住了，下面用中文回答。", "下面用中文回答。"],
+      ["写短点。", "已保存你的偏好。\n先看风险。", "先看风险。"],
+      ["有什么建议？", "已写入记忆，下次会用中文。", "下次会用中文。"],
+      ["Keep it short.", "I’ll remember that. Start with risks.", "Start with risks."],
+      ["I like lists.", "I've saved your preference.\n- One", "- One"],
+      ["我偏好简短的回答。", "我已记下。直接看结论。", "直接看结论。"],
+      ["我偏好列表。", "已记下。", "好的。"],
+      ["以后都说中文。", "已记下。", "好的。"],
+      ["以后都说中文。", "已保存你的偏好", "好的。"],
+      ["Use English.", "Saved your preference.", "OK."],
+    ]) {
+      for (let i = 1; i <= text.length; i++) {
+        const chunk = text.slice(0, i);
+        for (const input of [chunk, clean(chunk, true)]) {
+          const frame = agentText(input, true, task);
+          expect(answer.startsWith(frame), `${input} → ${frame}`).toBeTrue();
+        }
+      }
+      expect(agentText(text, true, task)).toBe(/^(好的。|OK\.)$/.test(answer) ? "" : answer);
+      expect(agentText(text, false, task)).toBe(answer);
+    }
+  } finally {
+    db.$client.close();
+  }
+});
+
+test("a protected file claim cannot reveal a hidden memory receipt", () => {
+  const text = "已写入记忆：[private]";
+  for (let i = 1; i <= text.length; i++)
+    expect(agentText(text.slice(0, i), true, "说中文。")).toBe("");
+});
+
+test("memory requests, literal text and non-receipts stay intact", () => {
+  for (const [task, text] of [
+    ["请记住我喜欢中文", "已记下：你喜欢中文。"],
+    ["你记住了什么？", "已保存你的偏好。"],
+    ["请更新我的记忆", "已更新记忆。"],
+    ["What do you remember about me?", "Saved your preference."],
+    ["你保存了哪些偏好？", "已保存你的偏好：简短回答。"],
+    ["What are my preferences?", "Saved your preferences: lists."],
+    ["Please remember my choice.", "I’ll remember that."],
+    ["把 I’ll remember that 翻译成中文", "记住了。"],
+    ["Translate 记住了 into English.", "I’ll remember that."],
+    ["继续", "记住了没？"],
+    ["继续", "记住了？"],
+    ["继续", "我没记住。"],
+    ["继续", "已记下的决定不再更改。"],
+    ["继续", "已保存你的偏好是什么意思？"],
+    ["继续", "`已记下：` 是前缀。"],
+    ["继续", "“记住了，”他说。"],
+    ["Continue", "I'll remember that decision."],
+    ["Continue", "I won't remember that."],
+  ]) {
+    expect(agentText(text, false, task), task).toBe(text);
+    expect(agentText(text, true, task), task).toBe(text);
   }
 });
 

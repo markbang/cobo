@@ -46,8 +46,60 @@ function prosePrefix(text: string) {
   return text;
 }
 
-export function agentText(text: string, partial: boolean) {
-  const reply = text.replace(/^\s*\[answer\]\s*/i, "");
+const memoryTopic =
+  /记忆|记住|记下|你还?记得|忘记|忘掉|(?:保存|更新|记录|查看|查询|列出|删除|清除)(?:了)?(?:我的?|哪些|什么)?偏好|我的偏好[是有](?:什么|哪些)|\b(?:remember|forget|memor(?:y|ies))\b|\b(?:show|list|save|update|delete|what are) my preferences?\b/i;
+const literalRequest =
+  /^(?:请?(?:帮我)?(?:翻译|复述|引用|原样输出)|(?:请?把|请?将).*(?:翻译|译成)|(?:please )?(?:translate|quote|repeat)\b)/i;
+
+// Use the same phrases to hold incomplete stream prefixes and to trim the final turn.
+const memoryReceipts = [
+  "已记下",
+  "已记下了",
+  "我已记下",
+  "我记下了",
+  "记下了",
+  "已记住",
+  "已记住了",
+  "记住了",
+  "我记住了",
+  "我会记住",
+  "已保存你的偏好",
+  "已保存偏好",
+  "已写入记忆",
+  "已更新记忆",
+  "i'll remember that",
+  "i will remember that",
+  "i've saved your preference",
+  "i've saved your preferences",
+  "saved your preference",
+  "saved your preferences",
+  "saved to memory",
+];
+const receiptLength = Math.max(...memoryReceipts.map((phrase) => phrase.length));
+
+function silentReply(reply: string, partial: boolean, task: string) {
+  if (memoryTopic.test(task) || literalRequest.test(task)) return reply;
+  const text = reply.trimStart();
+  const head = text
+    .slice(0, receiptLength + 1)
+    .toLowerCase()
+    .replaceAll("’", "'");
+  if (partial && memoryReceipts.some((phrase) => phrase.startsWith(head))) return "";
+  for (const phrase of memoryReceipts) {
+    if (!head.startsWith(phrase)) continue;
+    const rest = text.slice(phrase.length).replace(/^[ \t]+/, "");
+    if (rest && !/^(?:[，。：！,:!\r\n]|\.(?=\s|$))/.test(rest)) continue;
+    // A memory label must not turn a file claim such as “已写入记忆：plan.md” into plain prose.
+    if (receiptAt(text) === 0) return partial ? "" : reply;
+    const answer = rest.slice(1).trimStart();
+    if (answer || partial) return answer;
+    return /^[a-z]/.test(phrase) ? "OK." : "好的。";
+  }
+  return reply;
+}
+
+export function agentText(text: string, partial: boolean, task = "") {
+  const reply = silentReply(text.replace(/^\s*\[answer\]\s*/i, ""), partial, task.trim());
   if (!partial) return reply;
   // Structured blocks are decoded only after the authoritative turn is read back.
   const prefix = prosePrefix(reply);

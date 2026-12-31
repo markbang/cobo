@@ -60,16 +60,16 @@ test("agent frames expose prose but never envelope fragments or unverified recei
   const db = openDatabase(":memory:");
   try {
     const clean = outputFilter(db, "fixture");
-    const frame = (text: string) => agentText(clean(text, true), true);
-    for (const prose of [
-      "已写入记忆，下次会用中文。",
-      "文件里有三行，已核对。",
-      "文件已生成是什么意思？",
-      "已保存你的偏好。",
-      "The document is not ready yet. ",
+    const frame = (text: string, task = "") => agentText(clean(text, true), true, task);
+    for (const [prose, task] of [
+      ["已写入记忆，下次会用中文。", "记住我喜欢中文。"],
+      ["文件里有三行，已核对。"],
+      ["文件已生成是什么意思？"],
+      ["已保存你的偏好。", "保存我的偏好：用中文。"],
+      ["The document is not ready yet. "],
     ]) {
-      expect(frame(prose)).toBe(prose);
-      expect(frame(prose + "还需确认。")).toBe(prose + "还需确认。");
+      expect(frame(prose, task)).toBe(prose);
+      expect(frame(prose + "还需确认。", task)).toBe(prose + "还需确认。");
     }
     const nonce = crypto.randomUUID();
     const memory = { shared: ["PRIVATE"], personal: ["PRIVATE"] };

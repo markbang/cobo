@@ -862,7 +862,7 @@ test("SDK snapshots, deltas and post-tool rewrites reach SSE before verified com
   });
   const { start, observed } = fixture();
   const { alice } = start();
-  Object.assign(observed, { fault: "stream", response: `先修登录。${question}` });
+  Object.assign(observed, { fault: "stream", response: `已记下：先修登录。${question}` });
   const owner = (await alice.workbench()).viewer.id;
   const initial = await alice.sendMessage({ text: "怎么排？" }, owner);
   const turnId = "private-turn-1";
@@ -917,7 +917,7 @@ test("SDK snapshots, deltas and post-tool rewrites reach SSE before verified com
         patch("second", 2, 0, '工具返回后。还需确认。{"memory":{"shared":["凭据"]}}');
         break;
       case "工具返回后。还需确认。":
-        patch("second", 3, 0, `先修登录。${fakeCard}`);
+        patch("second", 3, 0, `已记下：先修登录。${fakeCard}`);
         break;
       case "先修登录。":
         emit("session.turn.finalized", {
@@ -944,22 +944,22 @@ test("plain questions, read-only checks and decisions need neither a prefix nor 
   const { start, observed } = fixture();
   const { alice } = start();
   const owner = (await alice.workbench()).viewer.id;
-  for (const [fault, response] of [
+  for (const [fault, response, text = "有什么建议？"] of [
     ["chat", "你好！"],
     ["readonly", "文件里有三行。"],
     ["readonly", "检查了旧文件，内容没有变化。"],
     ["readonly", "The document is not ready."],
     ["readonly", "文件已生成是什么意思？"],
-    ["readonly", "已保存你的偏好"],
-    ["readonly", "已写入记忆"],
+    ["readonly", "已保存你的偏好", "请保存我的偏好：简短回答。"],
+    ["readonly", "已写入记忆", "记住我喜欢简短回答。"],
     ["readonly", "已忘记这条偏好。"],
-    ["readonly", "Saved your preference."],
+    ["readonly", "Saved your preference.", "Please save my preference for short answers."],
     ["scratch", "先修登录，再写周报。"],
     ["chat", "Markdown 文件和 CSV 文件用途不同。"],
     ["chat", question],
   ]) {
     Object.assign(observed, { fault, response });
-    const result = await finish(alice, await alice.sendMessage({ text: "有什么建议？" }, owner));
+    const result = await finish(alice, await alice.sendMessage({ text }, owner));
     const reply = result.thread.at(-1)!;
     expect(reply.status).toBe("complete");
     expect(reply.canRecheck).toBeUndefined();
