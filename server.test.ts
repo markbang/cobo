@@ -8,7 +8,10 @@ const development = { NODE_ENV: "development", COBO_AUTH_MODE: "dev" };
 const api = () => ({ fetch: (request: Request) => new Response(new URL(request.url).pathname) });
 
 test("development runs only the API behind Vite and keeps the event stream open", async () => {
-  const options = await serverOptions(development, api);
+  const options = await serverOptions(development, (env) => {
+    expect(env.COBO_ORIGIN).toBe("http://127.0.0.1:5173");
+    return api();
+  });
   expect(options.hostname).toBe("127.0.0.1");
   expect(options.port).toBe(3000);
   const server = { timeout: mock() };

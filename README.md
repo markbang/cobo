@@ -15,7 +15,7 @@ bun install --frozen-lockfile
 COBO_AUTH_MODE=dev bun run dev
 ```
 
-Open <http://localhost:5173> and sign in. Vite forwards `/api` to `127.0.0.1:3000`. Ask for a weekday briefing, watch the reply stream and choose **08:00** or **09:00**. Edit a memory, reload the page and check that the change remains.
+Open <http://127.0.0.1:5173> and sign in. Vite forwards `/api` to `127.0.0.1:3000`. Ask for a weekday briefing, watch the reply stream and choose **08:00** or **09:00**. Edit a memory, reload the page and check that the change remains.
 
 This is a scripted reply, not a scheduled delivery. The demo uses a local identity, in-memory SQLite and a process-local `FakeCohubAdapter`. Leave `COBO_DB_PATH` unset; restarting the API resets both stores. No live model calls, scheduled runs or hook deliveries take place. Dev auth only works on loopback in development or test.
 

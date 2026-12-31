@@ -70,7 +70,7 @@ export async function serverOptions(
   const port = dev ? 3000 : Number(env.PORT ?? 3000);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("PORT must be 1–65535");
   if (env.COBO_AUTH_MODE === "dev") {
-    const origin = env.COBO_ORIGIN ?? (dev ? "http://localhost:5173" : `http://127.0.0.1:${port}`);
+    const origin = env.COBO_ORIGIN ?? `http://127.0.0.1:${dev ? 5173 : port}`;
     if (!local || !["localhost", "127.0.0.1", "[::1]"].includes(new URL(origin).hostname)) {
       throw new Error(
         "COBO_AUTH_MODE=dev requires local development or test and a loopback COBO_ORIGIN",

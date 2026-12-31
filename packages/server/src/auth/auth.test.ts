@@ -41,6 +41,13 @@ test("dev login requires explicit mode and a local runtime, production fails clo
   );
 });
 
+test("offline auth defaults to the Vite origin and respects an explicit origin", () => {
+  const local = { NODE_ENV: "development", COBO_AUTH_MODE: "dev" };
+  expect(createAuth(db, local).origin).toBe("http://127.0.0.1:5173");
+  const origin = "http://localhost:5173";
+  expect(createAuth(db, { ...local, COBO_ORIGIN: origin }).origin).toBe(origin);
+});
+
 test("offline login uses only a revocable opaque session; user and preferences survive logout", async () => {
   const auth = createAuth(db, dev);
   const app = new Hono().route("/api/auth", auth.routes);

@@ -39,7 +39,7 @@ function configuration(env: Environment) {
     return value;
   };
   const url = new URL(
-    mode === "dev" ? (env.COBO_ORIGIN ?? "http://localhost:5173") : required("COBO_ORIGIN"),
+    mode === "dev" ? (env.COBO_ORIGIN ?? "http://127.0.0.1:5173") : required("COBO_ORIGIN"),
   );
   if (
     (!local && url.protocol !== "https:") ||
