@@ -2,9 +2,12 @@
 
 [简体中文](./README.zh-CN.md)
 
-Cobo gives each user one personal assistant. Streaming replies, decisions, files, notifications, background tasks (Loops) and editable memory share one workbench. The browser uses only Cobo’s same-origin `/api/*`; the server handles Cohub access.
+Cobo gives you a personal team. Start with **CoS** or talk to a specialist directly. Each teammate has a separate conversation, files and recurring tasks (Loops). One Inbox brings together decisions and updates.
 
-**Status:** M2 adds plan comparisons, multi-select, editable confirmations, private file previews and Loop runs to M1’s managed setup and memory pass. These paths are tested locally, not against live Logto, Cohub, an issuer or a model. No platform rollout or production release has taken place.
+- **CoS · Chief of Staff** prepares briefs, weighs priorities and summarizes delegated work. CoS leaves detailed product specs, milestones and sprint tracking to PM. You make the final call.
+- **PM · Product & Project Manager** trims scope, writes requirements and acceptance checks, and tracks project risks. PM refers personal schedules and competing priorities across projects back to CoS.
+
+**M3 is local only.** The offline demo uses deterministic rules, not a model. Signed callback tests use local fixtures. Live Logto, Cohub, issuer and model integration, platform deployment and production cutover are M4 work.
 
 ## Run locally without credentials
 
@@ -15,13 +18,32 @@ bun install --frozen-lockfile
 COBO_AUTH_MODE=dev bun run dev
 ```
 
-Open <http://127.0.0.1:5173> and sign in. Vite forwards `/api` to `127.0.0.1:3000`. Switch to English in Settings if needed.
+Open <http://127.0.0.1:5173> and sign in. Vite forwards `/api` to `127.0.0.1:3000`. Choose English or Simplified Chinese in **Settings → Language**.
 
-- **Conversation:** ask for a weekday briefing and choose **08:00** or **09:00**. Send `Compare plans`, `Multi-select` or `Confirm briefing` as separate messages. Make a choice, pick several sections or edit time and frequency before confirming. Reload to check the results. Confirming a card sends a reply; it does not schedule a job.
-- **Loops → New loop:** create a schedule in your browser’s time zone, a file watch (Memory or Deliverables) or an external webhook. **Run now** checks once without changing the schedule. Pause to disable triggers and trials. Only changed, nonempty completed summaries create quiet Inbox updates; unread updates fold by loop.
-- **Files:** create both file watches. Send `Deliverables` to preview and download Markdown, JSON, WebP and static HTML. The four registrations trigger one check per enabled Deliverables watch, not Memory. Edit a memory to test the other watch.
+### Try a handoff
 
-Dev auth only works on loopback in development or test. Leave `COBO_DB_PATH` unset: the local identity, in-memory SQLite and `FakeCohubAdapter` reset on API restart. Replies are scripted. Development checks local schedules every minute; test mode has no automatic clock. Product edits and signed requests simulate hook delivery locally. No live model, platform schedule or external hook service is involved.
+1. Send CoS `Plan a product roadmap for a team feedback inbox with milestones and acceptance criteria`. Expand **CoS → PM** in either chat. The assignment runs in the background. Wait for **Reported** and read CoS’s recommendation: start with in-app results and reconsider email if authors have to chase outcomes.
+2. Open the report or **View chat with PM**. PM writes and registers three files you can preview and download: `Feedback inbox PRD.md`, `Acceptance checklist.csv` and `Milestones.html`. Check how the plan handles offline retries and two people claiming the same report.
+3. Switch to CoS and open **Decisions** (the Inbox button when a choice is pending). Answer PM’s one question: **Email authors on closure in the first release?** The reply goes to PM, just as it would from the original card. Switch back to PM and reload to check the result.
+4. Send PM `Review feedback inbox progress and risks every Friday`. Check the proposed **Friday 16:00, Asia/Shanghai**. Edit the time or choose Monday, weekdays or daily. **The PM Loop starts only after you confirm the original tracking card.** Open **Loops** to run it now or pause it. The demo counts PM’s registered files and open decisions across projects, excluding schedule confirmations. Counts alone do not establish progress or acceptance.
+
+For a direct request, send PM `Write a feedback inbox PRD`, `Scope the first feedback inbox release. What can wait?` or `Compare feedback inbox milestones` separately to try a spec, multi-select or comparison.
+
+### Switch and customize
+
+- Select a teammate in the desktop sidebar or use the arrow beside the current name on mobile. **Deliverables** and **Loops** show the current teammate by default; choose **All bots** to see the team. **Inbox** always shows the team with each item’s owner.
+- Edit the current profile or choose **New teammate**. Pick an avatar, name, permanent handle (e.g. `editor`), one-line role, instructions and **What not to do**. Try an editor who shortens drafts but never publishes. A handle is unique within your team: 2–32 lowercase letters, digits or hyphens, starting with a letter and not ending in a hyphen.
+- In **Memory**, add, edit or forget a **Shared** preference or a teammate-only note. Save your time zone as shared and an acceptance checklist format for PM only, then switch to CoS to compare.
+
+### More examples
+
+- **CoS:** send `Set up a weekday briefing` and choose **08:00** or **09:00**. Send `Compare plans`, `Multi-select` or `Confirm briefing` separately. Choose a plan, pick several sections or edit time and frequency. Reload to check the results. These briefing cards send replies, not scheduled jobs.
+- **Loops → New loop:** create a schedule in your browser’s time zone, a file watch (Memory or Deliverables) or an external webhook for the selected teammate. **Run now** checks once without changing the schedule. Pause to disable triggers and trials. Only changed, nonempty completed summaries create quiet Inbox updates; unread updates fold by loop.
+- **Files:** create both file watches for CoS. Send CoS `Deliverables` to preview and download Markdown, JSON, WebP and static HTML. The batch triggers each enabled CoS Deliverables watch once, not Memory. Edit a shared note or a CoS note to test the Memory watch.
+
+Dev login requires loopback and development or test mode. Development checks local schedules every minute; test mode has no automatic clock. Product edits and signed requests simulate hook delivery locally. No external scheduler or hook service is involved.
+
+Leave `COBO_DB_PATH` unset for a fresh in-memory database on API restart. A file-backed dev database can restore product rows, session bindings and schedules on sign-in, **not** the `FakeCohubAdapter`’s in-process files or turns. Memory contents and downloadable bytes are lost on restart even if file references remain.
 
 ## Verify
 
@@ -32,12 +54,13 @@ bun run typecheck
 bun run check-server-boundary
 bun run check-contrast
 bun run build
+bun run check-server-boundary --built
 bun audit --prod
 bunx playwright install --with-deps chromium
 CI=true bun run e2e --retries=0
 ```
 
-Playwright starts the built app on `127.0.0.1:4173` with zero retries. Keep that port free. For a manual single-process preview after building, run the following instead of `bun run start`, which forces production mode:
+The build already runs the `--built` boundary check; the explicit command repeats it on the browser bundle. Playwright starts the built app on `127.0.0.1:4173` with zero retries. Keep that port free. To preview the build on that single port instead, run this command and open <http://127.0.0.1:4173>. Do not use `bun run start` for dev login: it forces production mode.
 
 ```sh
 NODE_ENV=test COBO_AUTH_MODE=dev COBO_DB_PATH=:memory: \
@@ -48,7 +71,9 @@ To repeat just the M1 integration checks, run `bun test packages/server/src/prov
 
 For focused M2 coverage, run `bun test packages/server/src/{cards,artifacts,loop-runs,webhooks,db/loop-upgrade}.test.ts` in Bash. The full browser suite shares one offline user across file previews, decisions and Loops. The signed relay test uses a loopback SDK endpoint; acceptance in this fixture does not verify a live issuer or hook.
 
-## Configure a live integration
+For focused M3 checks in Bash, run `bun test packages/server/src/{db/team-upgrade,team,handoffs,provision/scoped-hooks}.test.ts packages/cobo-cli/src/index.test.ts`. These cover migration and reopening, per-teammate routing, signed handoffs, file watches and the CLI. They do not verify live callback delivery.
+
+## Integration prerequisites for M4
 
 ### Logto and platform Mod
 
@@ -63,17 +88,29 @@ COBO_ORIGIN=https://cobo.example.org bun packages/cobo-cli/build-mod.ts "$stage"
 
 Copy the **contents** of `$stage` to the root of a mountable Cohub Mod Space, including `.cohub/setup.sh`, `AGENTS.md` and `.agents/skills/`. Preserve executable bits. Set `COBO_PLATFORM_MOD_SPACE_ID` on the server to that Space’s ID. Deploy the matching Mod before the server. The sandbox needs a read-only `/mods/cobo`, a writable `/workspace`, Node.js 24, `sh`, `flock`, `cmp` and `sha256sum`. Enable command execution, file events and hook execution. The server also needs access to list scheduled jobs, even if the list is empty.
 
-Setup requires no dependency download. It installs `bin/cobo`, `lib/cobo.mjs`, `package.json`, managed instructions and the `cobo-memory` and `cobo-delivery` skills under `.cohub/cobo/`. `install.json` there tracks file hashes. Re-running setup updates unchanged managed copies but stops on conflicting local edits. It does not replace the user's root instructions or skills. Hooks use the mounted executable.
+Setup requires no dependency download. It installs `bin/cobo`, `lib/cobo.mjs`, `package.json`, managed instructions and three skills under `.cohub/cobo/`: [cobo-team](./packages/cobo-cli/mod/.agents/skills/cobo-team/SKILL.md) for handoffs, [cobo-memory](./packages/cobo-cli/mod/.agents/skills/cobo-memory/SKILL.md) for durable facts and [cobo-delivery](./packages/cobo-cli/mod/.agents/skills/cobo-delivery/SKILL.md) for cards and files. `install.json` there tracks file hashes. Re-running setup updates unchanged managed copies but stops on conflicting local edits. It does not replace the user's root instructions or skills. Hooks use the mounted executable.
 
 ### Single-process server
 
 Set `COBO_AUTH_MODE=logto` (default) and inject `LOGTO_APP_ID`, `LOGTO_APP_SECRET`, a stable random `LOGTO_COOKIE_SECRET` (at least 32 characters) and the platform’s matching `COHUB_EXECUTION_SIGNING_KEY` on the server only. `COHUB_BASE_URL` optionally overrides the SDK endpoint.
 
-The platform must supply short-lived `COHUB_EXECUTION_TOKEN` grants for `POST /api/internal/agent/*`. Never put signing keys or long-lived credentials in the Mod or workspace. Confirm the [local grant policy](./packages/server/src/auth/execution.md) with the issuer before rollout. Cobo assumes HS256 JWTs, Unix seconds, matching actor and workspace, `turn` or `hook` sources, and `space.view` + `file.view`. All but the base file sync also require `session.view` + `session.prompt.fullaccess`. Turn callbacks require the main session and turn; a finalized-turn hook must bind both IDs or neither. A space-wide hook does not sign an individual event. Check signature, time and owner on 401; check source, scopes and bindings on 403.
+The platform must supply short-lived `COHUB_EXECUTION_TOKEN` grants for `POST /api/internal/agent/*`. Never put signing keys or long-lived credentials in the Mod or workspace. Confirm the [local grant policy](./packages/server/src/auth/execution.md) with the issuer before rollout. Cobo assumes HS256 JWTs, Unix seconds, matching actor and workspace, `turn` or `hook` sources, and `space.view` + `file.view`. All but the base file sync also require `session.view` + `session.prompt.fullaccess`. Turn callbacks require a signed session and turn. Only `bot-scope` accepts a memory session as well as a main session. A finalized-turn hook must bind both IDs or neither. A space-wide hook does not sign an individual event. Check signature, time and owner on 401; check source, scopes and bindings on 403.
 
 Set `COBO_DB_PATH` to a file in an existing writable, persistent local directory (default file: `cobo.sqlite`). Run `bun run build` then `bun run start`. One Bun process serves the API, SSR and assets on `0.0.0.0:$PORT` (default `3000`). Terminate HTTPS at the proxy and disable buffering for `/api/events` (SSE).
 
 Set the proxy’s upstream read timeout for `GET /api/workbench` above Bun’s 180-second idle timeout for this route (for example, 200 seconds). First use can wait for setup, the command probe and hook delivery before sending any response bytes.
+
+### Sandbox handoffs
+
+Inside an authorized main turn, pass one JSON object on stdin to `/mods/cobo/bin/cobo <command>`. Check the exit status and the single JSON response for `ok: true`. The CLI uses `COHUB_TURN_ID` for retry keys. The server derives the caller from the signed grant and stored binding, never the input or profile.
+
+1. `bot list` with `{}` returns your `botId` and the team’s handles, names, roles and exclusions.
+2. `bot tell` with `{"toBotId":"pm","goal":"Plan the feedback inbox","context":"Return milestones, acceptance checks and one scope choice."}` assigns work asynchronously. The goal appears in both chats (up to 500 characters); optional context stays private (up to 8,000). A `handoffId` means accepted, not completed.
+3. Only the assigned target turn can `bot report` once, e.g. `{"handoffId":"ASSIGNED_ID","report":"Plan ready. Decide whether to email authors.","artifactIds":["REGISTERED_ID"]}`. Substitute the actual handoff ID and up to 12 distinct IDs registered by `artifact` in that turn, or omit `artifactIds`. The report (up to 2,000 characters) wakes the sender to summarize it.
+
+Delegate only one level, to another teammate of the same user. Neither assigned nor summary turns can delegate. Retry a lost receipt only in the original turn with identical input. Changing `deliveryKey` does not create a second assignment for the same target and goal.
+
+Completion requires the sender’s summary to finish. A failed turn or missing report can interrupt the handoff. If it stays in progress, check finalized-turn hook delivery. Restarting does not replay work. Read any existing report before reassigning.
 
 ### Loops and signed webhooks
 
@@ -85,32 +122,34 @@ The server forwards only `eventId` through the SDK’s anonymous `space.webhooks
 
 ### Private files and proxy limits
 
-The assistant follows [cobo-delivery](./packages/cobo-cli/mod/.agents/skills/cobo-delivery/SKILL.md). Only the `artifact` CLI command registers a finished file under `deliverables/`. Preview and download require the owner and original message/block. The server reads the entire source into a private, immediately unlinked file and checks its SHA-256 against registration **before sending the first byte**. Changed content returns 409; register the new version separately.
+In the sandbox, use `deliverable write` under `bots/<slug>/deliverables/`, verify the file and register it with `artifact`. Only CoS can also use legacy `deliverables/`. Preview and download require the owner and original message/block. The server reads the entire source into a private, immediately unlinked file and checks its SHA-256 against registration **before sending the first byte**. Changed content returns 409; register the new version separately.
 
 - Provide a writable POSIX `TMPDIR` with at least **1 GiB free** plus headroom per process. Registration and file reads share eight slots; downloads and registration are capped at 128 MiB per file. A ninth concurrent operation returns 429.
 - Previews allow up to 12 MiB for PNG, JPEG, GIF or WebP and 2 MiB for supported text, code, Markdown or HTML. HTML is a sandboxed static rendering of text and basic structure, without original styles, scripts, interactive links or external resources. Download the original for unsupported previews.
 - Allow 60 seconds for source ingestion, 90 seconds for the registration callback and 300 seconds total for preview/download snapshots and streaming. Set proxy upstream timeouts above 90 seconds for `POST /api/internal/agent/artifact` and above 300 seconds for `/api/artifacts/*`. Disable response buffering for file streams and SSE.
 
-### Readiness and recovery
+### Migration, readiness and recovery
 
-Before upgrading, back up SQLite consistently, including WAL state. Startup migration `0001_loop_run` adds nullable `loops.run_json` without rewriting schedules or existing decision JSON. Open the workbench as the owner to complete the setup upgrade before enabling senders; callbacks cannot perform this step.
+Back up SQLite consistently, including WAL state, before upgrading. Drizzle runs migrations at startup. `0001_loop_run` adds nullable `loops.run_json`. [0002_team](./packages/server/src/db/migrations/0002_team.sql) seeds `cos` and `pm` for existing and new users. CoS mirrors the original `assistants` binding. Earlier messages, decisions, notifications, Loops and artifact references gain `bot_id = 'cos'` without losing IDs, history, schedules, paths or links. Shared memory stays in place.
 
-The first authenticated workspace request provisions a new assistant or upgrades an M0 or M1 binding (setup version 1 or 2). It reuses saved workspace and session IDs, checks that the main and memory sessions are distinct, refreshes the managed CLI and skills, and compares the installed CLI to the mount. Missing `AGENTS.md`, `memory/entries.json`, `goals/` and `deliverables/` are initialized without replacing existing user content.
+Before enabling senders, have the owner open the workbench. The first authenticated workspace request initializes a team or upgrades setup versions 1–3. It reuses the workspace and saved sessions, refreshes the managed CLI and skills, compares the installed CLI to the mount and seeds missing root `AGENTS.md` and `memory/entries.json` without replacing user content.
 
-1. The server writes and reads back `.cohub/hooks/00-turn-settled.yml` and `10-fs-sync.yml`, checks their bytes in the sandbox and runs `/mods/cobo/bin/cobo probe`. A fresh `.cohub/cobo/probe.json` must report success and the pinned origin.
+1. The server writes and reads back `.cohub/hooks/00-turn-settled.yml`, `10-fs-sync.yml` and enabled file watches (`trigger-<id>.yml`), checks their bytes in the sandbox and runs `/mods/cobo/bin/cobo probe`. A fresh `.cohub/cobo/probe.json` must report success and the pinned origin.
 2. The server writes a fresh nonce to the reserved `goals/cobo-probe.json` and waits up to 15 seconds for `.cohub/cobo/hook-probe.json`. Only the base `fs-sync` event records the nonce, event ID, hook path, origin, timestamp and SHA-256 of both YAML files. A probe-only event needs no HTTP callback. This checks file event delivery, not live callback authorization.
-3. `cronJobs.list` must match each stored scheduled job, including paused jobs, by ID, session, expression, time zone and enabled state. Setup creates no test schedules.
+3. `cronJobs.list` must match each stored scheduled job, including paused jobs, by ID, owning teammate’s session, expression, time zone and enabled state. Setup creates no test schedules.
+4. Each teammate needs a distinct main and memory session. Setup verifies saved sessions, checkpoints missing bindings as it creates them and reads back profiles and memory.
 
-Only then does SQLite record `ready` and `SETUP_VERSION = 3`. Manifest and probe **formats** remain version 1. Current ready bindings skip setup, including after restart. A callback cannot provision or upgrade. After failure, check mount contents, pinned origin, conflicting managed edits, hook events and job bindings. Preserve personal edits before reconciling conflicts. Reopen the workbench to retry from the saved binding with a new challenge; do not fabricate receipts or manually mark it ready.
+Only then does SQLite record `ready` and `SETUP_VERSION = 4`. Manifest and probe **formats** remain version 1. Current ready bindings skip full setup outside the dev simulator. Callbacks cannot provision or upgrade. After failure, check mount contents, pinned origin, conflicting managed edits, session bindings, hook events and jobs. Preserve personal edits before reconciling conflicts. Reopen the workbench to resume from saved bindings with a new challenge. Do not fabricate receipts, manually mark it ready or downgrade a newer setup.
 
 ### Memory pass
 
-For a completed main conversation turn, the server fetches the original exchange and submits a deduplicated prompt to the memory session. Its own finalized events do not recurse. `compactFirst` compares time since the last eligible memory turn finished with the provider/model’s prompt-cache TTL in seconds (`long` for `cacheTtl: "1h"`, otherwise `short`). Missing, invalid or unavailable TTL metadata falls back to `COBO_MEMORY_IDLE_MINUTES` (default `45`, non-negative; `0` means compact immediately when eligible). It skips compaction while work is active or when no reliable completion time is available. A failed history read or rejected submission allows redelivery with the same message ID.
+For a completed user conversation turn, the server fetches the original exchange and submits a deduplicated prompt to that teammate’s memory session. Its own finalized events, assignments, reports and Loops do not trigger memory passes. `compactFirst` compares time since the last eligible memory turn finished with the provider/model’s prompt-cache TTL in seconds (`long` for `cacheTtl: "1h"`, otherwise `short`). Missing, invalid or unavailable TTL metadata falls back to `COBO_MEMORY_IDLE_MINUTES` (default `45`, non-negative; `0` means compact immediately when eligible). It skips compaction while work is active or when no reliable completion time is available. A failed history read or rejected submission allows redelivery with the same message ID.
 
 ## Data and workspace layout
 
-- **SQLite** (Drizzle on `bun:sqlite`) migrates at startup. Persist the directory, including WAL sidecars. It holds AES-GCM-encrypted Logto sessions, users, assistant bindings, messages, decisions, notifications, Loops, artifact references and callback deduplication records. The browser gets only an HttpOnly session ID cookie.
-- **SpaceFS** owns `AGENTS.md`, `memory/`, `goals/` and `deliverables/`. The server checks file versions and retries conflicts; the sandbox CLI uses `flock` and atomic replacement.
+- **Browser:** `@cobo/sdk` talks only to Cobo’s same-origin `/api/*`. One team snapshot and SSE stream carry public workbench state, not platform bindings or private handoff context. The server routes decisions by owner, original message and block, not the open chat.
+- **SQLite** (Drizzle on `bun:sqlite`): persist the directory, including WAL sidecars. It holds AES-GCM-encrypted Logto sessions, users, team profiles and bindings, messages, decisions, notifications, Loops, artifact references, handoffs and callback deduplication records. The browser gets only an HttpOnly session ID cookie.
+- **SpaceFS:** one private workspace per user. Root `AGENTS.md` and `memory/entries.json` are shared. Each `bots/<slug>/` contains a profile (`AGENTS.md`) and `memory/entries.json`, with `goals/` and `deliverables/` used as needed. Legacy root `goals/` and `deliverables/` belong to CoS. Memory watches include shared notes and the owner’s notes; deliverable watches follow the author. The server checks file versions and retries conflicts; the sandbox CLI uses `flock` and atomic replacement.
 
 | Path | Responsibility |
 | --- | --- |
