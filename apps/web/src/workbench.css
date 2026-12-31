@@ -468,6 +468,18 @@ nav button:last-child {
   border-radius: var(--panel-radius);
   background: var(--tint);
 }
+.image-review .image-prompt {
+  white-space: pre-wrap;
+  margin-block: 12px;
+}
+.image-review .actions {
+  margin-block-start: 16px;
+}
+.image-review button {
+  min-block-size: 44px;
+  max-inline-size: 100%;
+  white-space: normal;
+}
 .caption,
 .resolved {
   display: flex;

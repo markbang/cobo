@@ -83,6 +83,14 @@ NODE_ENV=test COBO_AUTH_MODE=dev COBO_DB_PATH=:memory: \
 
 试试 PM 的示例任务，在「交付物」中打开结果。原生 Agent 只接收当前角色、任务与本次随机交付目标（`mode: agent`，`accessMode: full_access`），不会降级为直聊。只有确属本次任务且已完成的执行记录、工具调用证据和指定路径的原生写入记录全部匹配，才可生成文件卡。服务端回读单个不超过 2 MiB 的非空 UTF-8 Markdown 文件，预览和下载时重新核对哈希。证据缺失或文件改变则拒绝交付。答疑和决策可不附文件。不开放回调、派活、Webhook、盯办或长期记忆。`bun test packages/server/src/agent.test.ts` 使用本地 HTTP 夹具，不调用真实 Agent。
 
+### 单张文生图
+
+先部署服务端。旧 `cobo-delivery-v1` Save 仍可用于普通任务。将 `packages/cobo-cli/platform-mod/.` 复制到空的暂存目录 `$stage`，再执行 `bun packages/cobo-cli/build-platform-cli.ts "$stage"`，把含 `tools/cobo` 和隐藏目录的完整内容一起发布为一个 Save。沙箱需提供 Node 24 和原生 CLI。回滚先恢复旧 Save，保留原数据库与生图回执。
+
+请成员画一张插画。Agent 用只读 Cobo CLI 查模型、提方案。只有完成的原任务与成功工具回执匹配，Cobo 才会用当前账号的 SDK 复核模型和费用。核对原卡的完整提示词、模型和预估费用，只有点「按预计 $… 生成 1 张」才会经 Cobo 提交；取消不下单。报价五分钟有效，变化或过期需重新确认，价格不明不提交。预估不锁价，实际扣款以账单为准。每次确认先持久化消费再提交；提交结果不明请先核对账单，Cobo 不会自动重发。已取得回执的任务在重新打开原对话后恢复检查。
+
+本人需有查看模型和会话明细、`generation.create`、读取任务及 `file.edit` 权限。通过核验的 PNG、JPEG 或 WebP（上限 12 MiB、2400 万像素）会导入「交付物」。远程结果须有大小及 MIME 元数据且由官方工作区导入服务接受。导入失败可在原卡重试，不重新下单。Cobo 不直接抓取模型返回的网址，也不安装工作区生图钩子。原卡确认约束的是 **Cobo 提交通道**，并不限制完整权限 Agent 或其他客户端的所有原生能力。`bun test packages/server/test/image.test.ts` 用本地回环夹具验证，不实际生成。
+
 ## 直聊模式
 
 显式设置 `COBO_INTEGRATION=direct`，仅支持 Logto。使用 `https://auth.neta.art/` 上获准访问 Cohub 的传统 Web 应用，精确注册回调地址 `${COBO_ORIGIN}/api/auth/callback`。能登录不等于能对话：用户需要带 `talesofai_uuid` 的 `https://api.talesofai` 资源访问令牌，以及创建和查看私有工作区与会话、发送只读对话和使用模型的权限。

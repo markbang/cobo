@@ -1,4 +1,4 @@
-import type { DecisionCard, HookTriggerSpec, LoopRun, ThreadItem } from "@cobo/protocol";
+import type { DecisionCard, HookTriggerSpec, ImageCard, LoopRun, ThreadItem } from "@cobo/protocol";
 import { sql } from "drizzle-orm";
 import {
   type AnySQLiteColumn,
@@ -159,6 +159,16 @@ export const messages = sqliteTable(
   },
   (t) => [botReference(t.userId, t.botId), index("messages_thread").on(t.userId, t.createdAt)],
 );
+
+export const imageOrders = sqliteTable("image_orders", {
+  messageId: text("message_id")
+    .primaryKey()
+    .references(() => messages.id, { onDelete: "cascade" }),
+  cohubSpaceId: text("cohub_space_id").notNull(),
+  cohubTurnId: text("cohub_turn_id").notNull().unique(),
+  taskId: text("task_id").unique(),
+  card: text("card", { mode: "json" }).$type<ImageCard>().notNull(),
+});
 
 type Brief = Extract<DecisionCard, { kind: "brief" }>;
 type Resolution =

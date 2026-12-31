@@ -12,6 +12,7 @@ import {
   artifacts,
   decisions,
   handoffs,
+  imageOrders,
   loops,
   messages,
   notifications,
@@ -57,9 +58,22 @@ function workload(state: WorkbenchSnapshot) {
   }
   for (const item of state.thread) {
     if (item.role !== "assistant") continue;
+    const image = item.image?.status;
+    const failed =
+      item.status === "failed" ||
+      (image && ["unknown", "failed", "importFailed", "unavailable"].includes(image));
     const active =
-      item.status === "streaming" ? (item.parts.length ? "working" : "thinking") : undefined;
-    record(item.botId!, item.createdAt, item.status === "failed", active);
+      image === "pending"
+        ? "working"
+        : item.status === "streaming"
+          ? item.parts.length
+            ? "working"
+            : "thinking"
+          : undefined;
+    record(item.botId!, item.createdAt, !!failed, active);
+    const bot = profiles.get(item.botId!);
+    if (bot && (image === "quoted" || image === "changed") && bot.status === "done")
+      bot.status = "waiting";
   }
   for (const transfer of state.handoffs ?? []) {
     for (const slug of [transfer.fromBotId, transfer.toBotId])
@@ -137,13 +151,21 @@ export class Feed {
         .all(),
       memory: this.memory,
       thread: db
-        .select()
+        .select({
+          id: messages.id,
+          itemJson: messages.itemJson,
+          botId: messages.botId,
+          cohubTurnId: messages.cohubTurnId,
+          image: imageOrders.card,
+        })
         .from(messages)
+        .leftJoin(imageOrders, eq(messages.id, imageOrders.messageId))
         .where(eq(messages.userId, userId))
-        .orderBy(messages.createdAt, sql`rowid`)
+        .orderBy(messages.createdAt, sql`${messages}.rowid`)
         .all()
-        .map(({ itemJson, id, botId, cohubTurnId }) => ({
+        .map(({ itemJson, id, botId, cohubTurnId, image }) => ({
           ...itemJson,
+          ...(this.integration === "agent" && image && { image }),
           id,
           botId,
           ...(this.integration === "agent" &&

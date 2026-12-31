@@ -5,6 +5,7 @@ import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { PreviewResized } from "./artifact";
 import { actionError, useAction, useCobo } from "./connection";
 import { Handoff } from "./handoff";
+import { ImageReview } from "./image-review";
 import { Interaction } from "./interactions";
 import { Prose } from "./prose";
 import { timeline, type Member } from "./team-model";
@@ -87,6 +88,9 @@ function Message({
           </time>
         </div>
       )}
+      {snapshot!.agent && item.image && (
+        <ImageReview key={item.image.quoteId} messageId={item.id} card={item.image} />
+      )}
       {item.parts.map((part, index) =>
         part.type === "interaction" ? (
           <Interaction
@@ -95,7 +99,7 @@ function Message({
             blockId={part.blockId}
             spec={part.spec}
           />
-        ) : item.role === "user" ? (
+        ) : item.image && snapshot!.agent ? null : item.role === "user" ? (
           <p key={index}>{part.text}</p>
         ) : (
           <Prose
@@ -230,7 +234,11 @@ export function Conversation({ bot }: { bot: Member }) {
   const { text: draft, busy, error } = drafts[botId] ?? { text: "" };
   const input = useRef<HTMLTextAreaElement>(null);
   const empty = !thread.length;
-  const available = !busy && bot.status !== "thinking" && bot.status !== "working";
+  const available =
+    !busy &&
+    (snapshot!.agent
+      ? !thread.some((item) => "role" in item && item.status === "streaming")
+      : bot.status !== "thinking" && bot.status !== "working");
   const canSend = available && !!draft.trim();
   function update(edit: (current: Draft) => Draft) {
     setDrafts((previous) => ({ ...previous, [botId]: edit(previous[botId] ?? { text: "" }) }));

@@ -5,7 +5,13 @@ import { InteractionParser } from "../../protocol/src";
 
 const root = join(import.meta.dir, "../platform-mod");
 const system = ".cohub/APPEND_SYSTEM.md";
-const skills = ["cobo-acceptance", "cobo-decision", "cobo-delivery", "cobo-tradeoffs"];
+const skills = [
+  "cobo-acceptance",
+  "cobo-decision",
+  "cobo-delivery",
+  "cobo-image",
+  "cobo-tradeoffs",
+];
 const skillPath = (name: string) => `.agents/skills/${name}/SKILL.md`;
 const read = (path: string) =>
   new TextDecoder("utf-8", { fatal: true }).decode(readFileSync(join(root, path)));
@@ -32,6 +38,17 @@ test("every routed native skill has matching YAML discovery metadata and instruc
     expect(Bun.YAML.parse(yaml)).toEqual({ name, description: expect.stringMatching(/\S/) });
     expect(body.trim()).not.toBe("");
   }
+});
+
+test("the image skill uses one exact proposal command and never orders media", () => {
+  const skill = read(skillPath("cobo-image"));
+  expect(read(system)).toContain("cobo-image");
+  expect(skill).toContain("node /mods/cobo/tools/cobo models image");
+  expect(skill).toContain(`node /mods/cobo/tools/cobo image propose <<'COBO'
+{"model":"MODEL_ID","prompt":"FULL_PROMPT"}
+COBO`);
+  expect(skill).toContain("[image]");
+  expect(skill).not.toContain("cohub generate");
 });
 
 test("the decision skill example renders an actionable card with a Markdown fallback", () => {

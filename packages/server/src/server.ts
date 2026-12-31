@@ -96,6 +96,7 @@ export async function serverOptions(
           env.COBO_INTEGRATION === "agent" &&
           (path === "/api/messages" ||
             path === "/api/interactions" ||
+            path === "/api/images" ||
             /^\/api\/messages\/[\w-]+\/recheck$/.test(path))
         )
           server.timeout(request, 180);

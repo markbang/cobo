@@ -1,4 +1,9 @@
-import type { InteractionAction, SendMessage, WorkbenchSnapshot } from "@cobo/protocol";
+import type {
+  ImageAction,
+  InteractionAction,
+  SendMessage,
+  WorkbenchSnapshot,
+} from "@cobo/protocol";
 import { CoboError, createCoboClient } from "@cobo/sdk";
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { newer, translator, type Locale } from "./model";
@@ -57,15 +62,18 @@ export function useConnection() {
       // Private browsing may limit consent to this tab.
     }
   }
-  function consent() {
-    if (!consentKey) return;
-    let approved = allowed === consentKey;
+  function approved() {
+    if (!consentKey) return false;
     try {
-      approved = localStorage.getItem(consentKey) === "yes";
+      return localStorage.getItem(consentKey) === "yes";
     } catch {
-      // Storage-disabled tabs can only reuse their own in-memory choice.
+      return allowed === consentKey;
     }
-    if (!approved) {
+  }
+  function requestConsent() {
+    if (!consentKey) return false;
+    if (approved()) setAllowed(consentKey);
+    else {
       if (
         !window.confirm(
           t(
@@ -74,9 +82,14 @@ export function useConnection() {
           ),
         )
       )
-        throw new Cancelled();
+        return false;
       rememberConsent(true);
     }
+    return true;
+  }
+  function consent() {
+    if (!consentKey) return;
+    if (!requestConsent()) throw new Cancelled();
     return snapshot!.viewer.id;
   }
 
@@ -145,6 +158,15 @@ export function useConnection() {
     revokeAgent: () => rememberConsent(false),
     sendMessage: (input: SendMessage) => api.sendMessage(input, consent()),
     interact: (input: InteractionAction) => api.interact(input, consent()),
+    requestConsent,
+    image(action: ImageAction) {
+      if (action.type !== "image.generateOne") return api.image(action);
+      if (!approved()) {
+        setAllowed(undefined);
+        throw new Cancelled();
+      }
+      return api.image(action, snapshot!.viewer.id);
+    },
     locale,
     setLanguage,
     snapshot,

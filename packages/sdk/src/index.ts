@@ -3,6 +3,7 @@ import {
   BotId,
   CreateBot,
   CreateLoop,
+  ImageAction,
   InteractionAction,
   ProductId,
   SaveMemory,
@@ -72,6 +73,9 @@ export function createCoboClient(options: ClientOptions = {}) {
     },
     async sendMessage(input: SendMessage, allowAgentFor?: string) {
       return mutate("POST", "/messages", validate(SendMessage, input), allowAgentFor);
+    },
+    async image(action: ImageAction, allowAgentFor?: string) {
+      return mutate("POST", "/images", validate(ImageAction, action), allowAgentFor);
     },
     async recheckFile(messageId: string) {
       return mutate("POST", `/messages/${id(messageId)}/recheck`);

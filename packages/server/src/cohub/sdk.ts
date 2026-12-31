@@ -7,6 +7,7 @@ import {
   type CohubClient,
 } from "@neta-art/cohub";
 import { prepareAgent } from "./agent";
+import { imageService } from "./images";
 import { readPromptCache } from "./prompt-cache";
 import { agentResult, streamReply, textOf } from "./stream";
 import type { AssistantSpace, CohubAdapter, SpaceFiles } from "./types";
@@ -71,6 +72,7 @@ function bind(client: CohubClient, space: Space, user: string): AssistantSpace {
   return {
     id: space.id,
     files: filesFor(space),
+    images: imageService(client, space, user),
     async createSession(role) {
       const { session } = await space.sessions.create({
         title: role === "main" ? "Cobo" : "Cobo Memory",
@@ -204,7 +206,24 @@ export class SdkCohubAdapter implements CohubAdapter {
     this.owned = typeof credential === "string";
     this.client =
       typeof credential === "string"
-        ? createCohubClient({ baseUrl, getAccessToken: () => credential })
+        ? createCohubClient({
+            baseUrl,
+            // A fixed Logto token cannot be refreshed here. Never replay a billed POST on 401 or redirect.
+            getAccessToken: (options) => (options?.forceRefresh ? null : credential),
+            fetch: Object.assign(
+              (url: RequestInfo | URL, init?: RequestInit) => {
+                if (init?.method === "POST" && String(url).endsWith("/api/generations"))
+                  return fetch(url, {
+                    ...init,
+                    keepalive: false,
+                    redirect: "error",
+                    signal: AbortSignal.timeout(60_000),
+                  });
+                return fetch(url, init);
+              },
+              { preconnect: fetch.preconnect },
+            ),
+          })
         : credential;
   }
 

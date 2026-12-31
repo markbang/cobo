@@ -2,6 +2,7 @@ import {
   BotId,
   CreateBot,
   CreateLoop,
+  ImageAction,
   InteractionAction,
   ProductId,
   SaveMemory,
@@ -22,6 +23,7 @@ import { artifacts, loops, messages, notifications } from "./db";
 import { demoArtifacts } from "./demo-artifacts";
 import { filesChanged } from "./demo-loops";
 import { body, errorResponse, fail, parse, unwrap } from "./errors";
+import { actOnImage } from "./images";
 import { runLoop } from "./loop-runs";
 import { createLoop, updateLoop, webhookConfig } from "./loops";
 import { recheckFile } from "./recheck";
@@ -206,6 +208,21 @@ export function createApiRuntime(env: Environment = process.env) {
   );
   const runtime = { app, service, close: () => service.close() };
   if (auth.integration === "agent") {
+    app.post(
+      "/images",
+      product(
+        async (ctx, c) => {
+          const action = await body(c.req.raw, ImageAction);
+          if (
+            action.type === "image.generateOne" &&
+            c.req.header("x-cobo-allow-agent") !== ctx.userId
+          )
+            fail("forbidden");
+          return actOnImage(owner(ctx, messages, action.messageId), action);
+        },
+        { existingOnly: true },
+      ),
+    );
     app.post(
       "/messages/:id/recheck",
       product(

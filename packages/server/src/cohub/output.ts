@@ -1,5 +1,5 @@
 import { eq } from "drizzle-orm";
-import { assistants, bots, handoffs, messages, type CoboDatabase } from "../db";
+import { assistants, bots, handoffs, imageOrders, messages, type CoboDatabase } from "../db";
 
 const privateEnvelope =
   /(?:\[cobo-|(?:<!--\s*)?\bcobo:profile\b|\/mods\/cobo\/bin\/cobo|\bcobo\s+(?:bot|memory|artifact|decision|notification|hook)\b|\bbot\s+(?:list|tell|report)\b|"(?:deliveryKey|payload|toBotId|handoffId|worktree(?:[_-]?(?:Path|Dir))?|\w*(?:space|session|turn|cohub[_-]?user|cohub[_-]?cron[_-]?job)[_-]?ids?|CO(?:BO|HUB)_\w+)"\s*:)[\s\S]*/i;
@@ -54,14 +54,16 @@ export function outputFilter(db: CoboDatabase, userId: string, turnId?: string) 
     ids.add(row.target);
     ids.add(row.report);
   }
-  const turns = new Set(
-    db
-      .select({ id: messages.cohubTurnId })
-      .from(messages)
-      .where(eq(messages.userId, userId))
-      .all()
-      .map((row) => row.id),
-  );
+  const turns = new Set<string | null>();
+  for (const { id, taskId } of db
+    .select({ id: messages.cohubTurnId, taskId: imageOrders.taskId })
+    .from(messages)
+    .leftJoin(imageOrders, eq(imageOrders.messageId, messages.id))
+    .where(eq(messages.userId, userId))
+    .all()) {
+    turns.add(id);
+    ids.add(taskId);
+  }
   const privateIds = [...ids]
     .filter((id): id is string => !!id)
     .sort((a, b) => b.length - a.length);
@@ -70,6 +72,7 @@ export function outputFilter(db: CoboDatabase, userId: string, turnId?: string) 
     text = text.replace(/[\w-]+/g, (token) => (turns.has(token) ? "[private]" : token));
     for (const id of privateIds) text = text.replaceAll(id, "[private]");
     return text
+      .replace(/\b(?:taskRunIds?|generationTaskId)\b["']?\s*[:=]\s*[^\n]*/gi, "[private]")
       .replace(privateEnvelope, "[private]")
       .replace(privatePath, "[private]")
       .replace(privateField, "[private]")

@@ -14,6 +14,7 @@ import type { Prompt } from "./cohub";
 import { outputFilter } from "./cohub/output";
 import { decisions, messages } from "./db";
 import { fail } from "./errors";
+import { proposeImage } from "./images";
 import type { Workspace } from "./service";
 import { agentTask, botPrompt, chatSystem, forBot } from "./team";
 
@@ -378,12 +379,28 @@ async function stream(ctx: Workspace, item: ThreadItem, prompt: Prompt) {
       previous = text;
       if (reply.done) {
         append(parse.finish());
+        const propose =
+          prompt.deliveryPath && reply.image
+            ? await proposeImage(ctx, item.id, reply.turnId, reply.image)
+            : undefined;
+        if (prompt.deliveryPath && reply.image !== undefined) {
+          const en = readViewer(ctx.db, ctx.userId).preferences.locale === "en";
+          const text = propose
+            ? en
+              ? "Text to image"
+              : "文生图"
+            : en
+              ? "Could not verify the image proposal. Nothing submitted."
+              : "未能核实生图方案，未提交。";
+          draft = [{ type: "markdown", text }];
+        }
         const register =
           prompt.deliveryPath && reply.delivered
             ? await registerArtifact(ctx, reply.turnId, prompt.deliveryPath, "text/markdown")
             : undefined;
         ctx.db.transaction(() => {
           finish(ctx, { ...item, parts: draft }, reply.turnId);
+          propose?.();
           register?.();
         });
         ctx.feed.publish();

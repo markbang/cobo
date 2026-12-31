@@ -230,6 +230,46 @@ function validReply(parts: MessagePart[]) {
   });
 }
 
+export const ImageCard = z.strictObject({
+  quoteId: z.uuidv4(),
+  model: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/),
+  prompt: z.string().min(1).max(4000).refine(cardText),
+  amountUsd: z.number().nonnegative().nullable(),
+  expiresAt: timestamp,
+  billing: z
+    .strictObject({
+      status: z.enum(["recorded", "overage", "skipped"]),
+      amountUsd: z.number().nonnegative(),
+    })
+    .optional(),
+  status: z.enum([
+    "quoted",
+    "changed",
+    "unavailable",
+    "cancelled",
+    "unknown",
+    "pending",
+    "failed",
+    "importFailed",
+    "complete",
+  ]),
+});
+export type ImageCard = z.infer<typeof ImageCard>;
+
+const imageOrigin = { messageId: ProductId, botId: BotId, quoteId: z.uuidv4() };
+export const ImageAction = z.discriminatedUnion("type", [
+  z.strictObject({
+    ...imageOrigin,
+    type: z.literal("image.generateOne"),
+    amountUsd: z.number().nonnegative(),
+  }),
+  z.strictObject({
+    ...imageOrigin,
+    type: z.enum(["image.cancel", "image.estimate", "image.check"]),
+  }),
+]);
+export type ImageAction = z.infer<typeof ImageAction>;
+
 export const ThreadItem = z
   .strictObject({
     id: ProductId,
@@ -237,9 +277,14 @@ export const ThreadItem = z
     role: z.enum(["user", "assistant"]),
     status: z.enum(["streaming", "complete", "failed"]),
     canRecheck: z.literal(true).optional(),
+    image: ImageCard.optional(),
     parts: z.array(MessagePart),
     createdAt: timestamp,
   })
+  .refine(
+    (item) =>
+      !item.image || (item.role === "assistant" && item.status === "complete" && !!item.botId),
+  )
   .refine((item) =>
     item.role === "assistant"
       ? validReply(item.parts)

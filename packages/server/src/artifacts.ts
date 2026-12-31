@@ -57,11 +57,12 @@ export async function registerArtifact(
   path: string,
   mime: string,
   attach: (card: MessagePart) => void = (card) => addMessage(ctx, "assistant", [card], turnId),
+  image?: { size: number; hash?: string },
 ) {
   if (forBot(ctx, ctx.botId).mainSessionId !== ctx.mainSessionId) fail("forbidden");
   const title = path.split("/").at(-1)!;
   if (!isDeliverablePath(path, ctx.botId) || title.length > 256) fail("invalid_request");
-  const hash = await artifactHash(ctx, path, turnId);
+  const hash = await artifactHash(ctx, path, turnId, image && { ...image, mime });
   const id = randomBytes(16).toString("base64url");
   return () => {
     if (ctx.feed.integration === "agent" && registration(ctx, turnId, eq(artifacts.path, path)))

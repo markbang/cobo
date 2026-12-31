@@ -4,6 +4,7 @@ import {
   type ContentBlock,
   type SessionTurnRecord,
 } from "@neta-art/cohub";
+import { imageProposal } from "./image-proposal";
 import type { FileRecheck, Prompt, Reply } from "./types";
 
 type Space = ReturnType<CohubClient["space"]>;
@@ -69,7 +70,13 @@ export async function agentResult(
       reply: { ...reply, text: reply.text.replace(/^\[answer\]\s+/, ""), delivered: false },
     };
   const calls = turn.intermediateSummary?.toolCallCount;
-  if (!calls || !Number.isSafeInteger(calls) || calls < 1) throw new Error("Missing tool evidence");
+  const evidence = !!calls && Number.isSafeInteger(calls) && calls >= 1;
+  if (reply.text.trim() === "[image]") {
+    if ("pathFor" in input) throw new Error("Not a file delivery");
+    const image = evidence ? await imageProposal(space, turn, signal).catch(() => null) : null;
+    return { reply: { ...reply, text: "", image, delivered: false } };
+  }
+  if (!evidence) throw new Error("Missing tool evidence");
   // The SDK returns a bounded recent list, not a cursor. Never guess on a miss.
   const changes = await target.files({ signal });
   const files = changes.files.filter((file) => file.path === deliveryPath);

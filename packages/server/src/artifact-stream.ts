@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { open, unlink, type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { maxImageBytes, validateImage } from "./cohub/image-import";
 import { outputFilter } from "./cohub/output";
 import { fail } from "./errors";
 import type { Workspace } from "./service";
@@ -59,11 +60,22 @@ async function ingest(
   return { hash: hash.digest("hex"), size, prefix };
 }
 
-export async function artifactHash(ctx: Workspace, path: string, turnId?: string) {
+export async function artifactHash(
+  ctx: Workspace,
+  path: string,
+  turnId?: string,
+  image?: { mime: string; size: number; hash?: string },
+) {
   reserve();
   try {
     if (ctx.feed.integration !== "agent") return (await ingest(ctx, path, ctx.signal)).hash;
     const chunks: Buffer[] = [];
+    if (image) {
+      const { hash, size } = await ingest(ctx, path, ctx.signal, undefined, maxImageBytes, chunks);
+      if (image.size !== size || (image.hash && image.hash !== hash)) fail("conflict");
+      await validateImage(Buffer.concat(chunks), image.mime);
+      return hash;
+    }
     const { hash } = await ingest(ctx, path, ctx.signal, undefined, 2 * 1024 * 1024, chunks);
     const text = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks));
     if (

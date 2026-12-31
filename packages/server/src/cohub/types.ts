@@ -1,3 +1,5 @@
+import type { ImageCard } from "@cobo/protocol";
+
 export type SpaceVersion = { mtimeMs: number; size: number };
 export type SpaceText = SpaceVersion & { content: string };
 export interface SpaceFiles {
@@ -28,8 +30,31 @@ export type FileRecheck = {
   pathFor: (source: string) => string;
 };
 export type SettledTurn = { prompt: string; text: string; failed?: boolean };
+export type ImageRequest = { model: string; prompt: string };
+export interface Images {
+  estimate(input: ImageRequest, signal: AbortSignal): Promise<number>;
+  create(input: ImageRequest): Promise<string>;
+  read(
+    id: string,
+    input: ImageRequest,
+    signal: AbortSignal,
+  ): Promise<
+    | "pending"
+    | "failed"
+    | {
+        billing?: ImageCard["billing"];
+        save(dir: string): Promise<{ path: string; mime: string; size: number; hash?: string }>;
+      }
+  >;
+}
 // Full snapshots, not deltas: a new model round can replace earlier text.
-export type Reply = { turnId: string; text: string; done: boolean; delivered?: boolean };
+export type Reply = {
+  turnId: string;
+  text: string;
+  done: boolean;
+  delivered?: boolean;
+  image?: ImageRequest | null;
+};
 export type Mount = { id: string; modSpaceId: string; mountSlug: string; enabled: boolean };
 export type CronSpec = {
   sessionId: string;
@@ -46,6 +71,7 @@ export type CronJob = Omit<CronSpec, "text" | "sessionId"> & {
 export interface AssistantSpace {
   readonly id: string;
   readonly files: SpaceFiles;
+  readonly images?: Images;
   createSession(role: "main" | "memory"): Promise<string>;
   checkSession(sessionId: string): Promise<void>;
   prepareAgent?(sessionId: string, modSpaceId: string, busy: boolean): Promise<void>;
