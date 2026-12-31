@@ -74,6 +74,10 @@ function Message({ item, previous }: { item: ThreadItem; previous?: ThreadItem }
   );
 }
 
+function hasOpenPreview(viewport: HTMLElement) {
+  return viewport.querySelector(".artifact dialog[open]") !== null;
+}
+
 function History({ thread }: { thread: ThreadItem[] }) {
   const { t } = useCobo();
   const viewport = useRef<HTMLDivElement>(null);
@@ -87,10 +91,14 @@ function History({ thread }: { thread: ThreadItem[] }) {
     setPosition(reading ? "preview" : remaining < 40 ? "latest" : "history");
   }, []);
   useLayoutEffect(() => {
+    // The dialog can close between this commit and ResizeObserver delivery.
+    if (hasOpenPreview(viewport.current!)) syncPosition();
+  }, [thread, syncPosition]);
+  useLayoutEffect(() => {
     if (position === "history") return;
     const el = viewport.current!;
     const follow = () => {
-      if (position === "preview" || el.querySelector(".artifact dialog[open]")) syncPosition();
+      if (position === "preview" || hasOpenPreview(el)) syncPosition();
       else el.scrollTop = el.scrollHeight;
     };
     follow();
