@@ -16,20 +16,23 @@ export type Prompt = {
   text: string;
   clientMessageId?: string;
   chatSystem?: string;
-  deliveryPath?: string;
+  task?: string;
+  outputDir?: string;
+  onFile?: () => void;
   onAccepted?: (turnId: string) => void;
   compactFirst?: boolean;
   signal?: AbortSignal;
 };
 
+export type DeliveryTarget = { outputDir: string; legacyPath?: string };
 export type FileRecheck = {
   sessionId: string;
   signal: AbortSignal;
-  pathFor: (source: string) => string;
+  targetFor: (source: string) => DeliveryTarget;
 };
 export type SettledTurn = { prompt: string; text: string; failed?: boolean };
 // Full snapshots, not deltas: a new model round can replace earlier text.
-export type Reply = { turnId: string; text: string; done: boolean; delivered?: boolean };
+export type Reply = { turnId: string; text: string; done: boolean; deliveryPath?: string };
 export type Mount = { id: string; modSpaceId: string; mountSlug: string; enabled: boolean };
 export type CronSpec = {
   sessionId: string;

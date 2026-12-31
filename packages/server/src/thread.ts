@@ -8,14 +8,15 @@ import {
   type MessagePart,
 } from "@cobo/protocol";
 import { and, eq } from "drizzle-orm";
-import { registerArtifact } from "./artifacts";
+import { registerAgentArtifact } from "./artifacts";
 import { readViewer } from "./auth";
 import type { Prompt } from "./cohub";
+import { agentText, assertInlineReply } from "./cohub/inline";
 import { outputFilter } from "./cohub/output";
 import { decisions, messages } from "./db";
 import { fail } from "./errors";
 import type { Workspace } from "./service";
-import { agentTask, botPrompt, chatSystem, forBot } from "./team";
+import { agentTask, botPrompt, chatSystem, digest, forBot } from "./team";
 
 type Card = Extract<MessagePart, { type: "interaction" }>;
 type Choice = Exclude<InteractionSpec["component"], { kind: "options" | "artifact" }>;
@@ -234,7 +235,7 @@ export function send(ctx: Workspace, input: string | InteractionAction) {
     const reply = addMessage(ctx, "assistant", []);
     const task =
       ctx.feed.integration === "agent"
-        ? agentTask(ctx, text, reply.createdAt)
+        ? agentTask(ctx, text)
         : ctx.feed.integration === "direct"
           ? { text, chatSystem: chatSystem(ctx) }
           : { text: ctx.offline ? text : botPrompt(ctx, `[cobo-user] ${JSON.stringify(text)}`) };
@@ -254,10 +255,15 @@ export function send(ctx: Workspace, input: string | InteractionAction) {
   return snapshot;
 }
 
-function write(ctx: Workspace, item: ThreadItem, turnId?: string) {
+function write(ctx: Workspace, item: ThreadItem, turnId?: string, agentPromptHash?: string) {
   ctx.db
     .update(messages)
-    .set({ itemJson: ThreadItem.parse(item), updatedAt: Date.now(), cohubTurnId: turnId })
+    .set({
+      itemJson: ThreadItem.parse(item),
+      updatedAt: Date.now(),
+      cohubTurnId: turnId,
+      agentPromptHash,
+    })
     .where(
       and(eq(messages.userId, ctx.userId), eq(messages.botId, ctx.botId), eq(messages.id, item.id)),
     )
@@ -291,6 +297,7 @@ function finish(ctx: Workspace, item: ThreadItem, turnId: string) {
       saveDecision(ctx, item.id, turnId, part.blockId, part.spec.component);
   }
   write(ctx, { ...item, parts, status: "complete" }, turnId);
+  return parts;
 }
 
 export function protect(ctx: Workspace, turnId: string, text: string) {
@@ -314,11 +321,11 @@ async function stream(ctx: Workspace, item: ThreadItem, prompt: Prompt) {
   let turnId: string | undefined;
   let filter: ReturnType<typeof outputFilter> | undefined;
   let draft: MessagePart[] = [];
+  let fileAttempt = false;
   function append(parts: MessagePart[]) {
     const id = turnId;
     if (!parts.length || !id) return;
     draft = appendParts(draft, parts);
-    if (prompt.deliveryPath) return;
     // Until the final reply is committed a rewrite can invalidate any earlier block.
     const visible = parts.map((part): MessagePart => ({
       type: "markdown",
@@ -333,10 +340,13 @@ async function stream(ctx: Workspace, item: ThreadItem, prompt: Prompt) {
   try {
     const source = ctx.space.stream({
       ...prompt,
+      onFile: () => {
+        fileAttempt = true;
+      },
       onAccepted: (id) => {
         // Record the correlation before waiting for a first text chunk: hooks can arrive first.
         if (
-          prompt.deliveryPath &&
+          prompt.outputDir &&
           ctx.db
             .select({ id: messages.id })
             .from(messages)
@@ -356,16 +366,37 @@ async function stream(ctx: Workspace, item: ThreadItem, prompt: Prompt) {
             ),
           )
           .run();
-        write(ctx, item, id);
+        write(ctx, item, id, prompt.outputDir ? digest(prompt.text) : undefined);
       },
     });
     for await (const reply of source) {
       if (!reply.turnId || (turnId && turnId !== reply.turnId)) fail("unavailable");
       turnId = reply.turnId;
       filter ??= outputFilter(ctx.db, ctx.userId, turnId);
-      const text = filter(reply.text, !reply.done);
-      if (prompt.deliveryPath && (!reply.done || reply.delivered === undefined))
-        fail("unavailable");
+      const filtered = filter(reply.text, !reply.done);
+      const text = prompt.outputDir ? agentText(filtered, !reply.done) : filtered;
+      if (prompt.outputDir && reply.done) {
+        // Rebuild from the verified final turn: a tool round can replace all earlier text.
+        draft = [];
+        if (reply.deliveryPath) {
+          const register = await registerAgentArtifact(
+            ctx,
+            reply.turnId,
+            reply.deliveryPath,
+            (card) => {
+              write(ctx, { ...item, status: "complete", parts: [card] }, reply.turnId);
+            },
+          );
+          ctx.db.transaction(register);
+        } else {
+          const final = parser(ctx);
+          const parts = appendParts(final.push(text), final.finish());
+          assertInlineReply(parts);
+          draft = ctx.db.transaction(() => finish(ctx, { ...item, parts }, reply.turnId));
+        }
+        ctx.feed.publish();
+        return;
+      }
       if (!text.startsWith(previous)) {
         parse = parser(ctx);
         previous = "";
@@ -378,22 +409,16 @@ async function stream(ctx: Workspace, item: ThreadItem, prompt: Prompt) {
       previous = text;
       if (reply.done) {
         append(parse.finish());
-        const register =
-          prompt.deliveryPath && reply.delivered
-            ? await registerArtifact(ctx, reply.turnId, prompt.deliveryPath, "text/markdown")
-            : undefined;
-        ctx.db.transaction(() => {
-          finish(ctx, { ...item, parts: draft }, reply.turnId);
-          register?.();
-        });
+        ctx.db.transaction(() => finish(ctx, { ...item, parts: draft }, reply.turnId));
         ctx.feed.publish();
         return;
       }
     }
   } catch {
-    // Keep any readable prefix, including the parser's localized fallback on interruption.
+    // Never present an unverified agent draft as the result of a failed turn.
   }
-  append(parse.finish());
+  if (prompt.outputDir) item = { ...item, parts: [], canRecheck: fileAttempt ? true : undefined };
+  else append(parse.finish());
   write(ctx, { ...item, status: "failed" }, turnId);
   ctx.feed.publish();
 }

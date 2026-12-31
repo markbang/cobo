@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import { createCoboClient } from "../../../sdk/src";
-import { openDatabase } from "../db";
+import { assistants, messages, openDatabase, users } from "../db";
 import { createApiRuntime } from "../index";
+import { agentText } from "./inline";
 import { outputFilter } from "./output";
 
 test("public product names survive both prose and Markdown at every boundary", () => {
@@ -12,6 +13,108 @@ test("public product names survive both prose and Markdown at every boundary", (
     expect(clean(input)).toBe(input);
     for (let i = 1; i < input.length; i++)
       expect(input.startsWith(clean(input.slice(0, i), true))).toBeTrue();
+  } finally {
+    db.$client.close();
+  }
+});
+
+test("public memory IDs bypass only generic UUID masking, never known workspace bindings", () => {
+  const db = openDatabase(":memory:");
+  try {
+    const userId = "alice";
+    db.insert(users)
+      .values({ id: userId, displayName: "Alice", logtoSub: "alice", cohubUserId: "actor" })
+      .run();
+    const cohubSpaceId = crypto.randomUUID(),
+      mainSessionId = crypto.randomUUID(),
+      memorySessionId = crypto.randomUUID(),
+      cohubTurnId = crypto.randomUUID();
+    db.insert(assistants).values({ userId, cohubSpaceId, mainSessionId, memorySessionId }).run();
+    db.insert(messages)
+      .values({
+        id: "reply",
+        userId,
+        cohubTurnId,
+        itemJson: { id: "reply", role: "assistant", status: "complete", parts: [], createdAt: 1 },
+      })
+      .run();
+    const clean = outputFilter(db, userId);
+    const productId = crypto.randomUUID();
+    expect(clean(productId, "product-id")).toBe(productId);
+    expect(clean(productId)).toBe("[private]");
+    for (const id of [cohubSpaceId, mainSessionId, memorySessionId, cohubTurnId])
+      expect(clean(id, "product-id")).toBe("[private]");
+    const data = JSON.stringify({
+      shared: ["Books"],
+      personal: ["Music"],
+      instructions: "Review",
+      bot: "PM",
+    });
+    expect(clean(data)).toBe(data);
+  } finally {
+    db.$client.close();
+  }
+});
+
+test("agent frames expose prose but never envelope fragments or unverified receipts", () => {
+  const db = openDatabase(":memory:");
+  try {
+    const clean = outputFilter(db, "fixture");
+    const frame = (text: string) => agentText(clean(text, true), true);
+    for (const prose of [
+      "已写入记忆，下次会用中文。",
+      "文件里有三行，已核对。",
+      "文件已生成是什么意思？",
+      "已保存你的偏好。",
+      "The document is not ready yet. ",
+    ]) {
+      expect(frame(prose)).toBe(prose);
+      expect(frame(prose + "还需确认。")).toBe(prose + "还需确认。");
+    }
+    const nonce = crypto.randomUUID();
+    const memory = { shared: ["PRIVATE"], personal: ["PRIVATE"] };
+    const envelope = JSON.stringify({
+      bot: { slug: "pm", instructions: "PRIVATE" },
+      task: "PRIVATE",
+      outputDir: `bots/pm/deliverables/${nonce}`,
+      memory,
+    });
+    for (const ref of [
+      envelope,
+      JSON.stringify(envelope),
+      JSON.stringify({ memory }),
+      "Memory pass: PRIVATE",
+      `outputDir=bots/pm/deliverables/${nonce}`,
+      nonce,
+      "[answer]",
+      "[file]",
+      "已交付，请查收。",
+      "已写入 plan.md",
+      "已生成 文件。",
+      "文件已生成。",
+      "File created!",
+      "I saved the file.",
+    ]) {
+      for (let i = 1; i <= ref.length; i++) {
+        const partial = frame(`先确认。${ref.slice(0, i)}`);
+        expect(partial, ref).not.toMatch(
+          /PRIVATE|outputDir|instructions|personal|shared|Memory pass|\[answer|\[file|已交付|已写入|已生成|文件已生成|File created|saved the file|\{|bots\//i,
+        );
+        expect(partial).not.toContain(nonce);
+      }
+    }
+    for (const source of [
+      envelope,
+      JSON.stringify(envelope),
+      JSON.stringify({ memory }),
+      nonce,
+      "Memory pass: PRIVATE",
+    ]) {
+      expect(clean(source)).not.toMatch(
+        /PRIVATE|outputDir|instructions|personal|shared|Memory pass/,
+      );
+      expect(clean(source)).not.toContain(nonce);
+    }
   } finally {
     db.$client.close();
   }

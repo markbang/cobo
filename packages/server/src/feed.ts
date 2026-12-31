@@ -142,14 +142,19 @@ export class Feed {
         .where(eq(messages.userId, userId))
         .orderBy(messages.createdAt, sql`rowid`)
         .all()
-        .map(({ itemJson, id, botId, cohubTurnId }) => ({
+        .map(({ itemJson, id, botId, cohubTurnId, agentPromptHash }) => ({
           ...itemJson,
           id,
           botId,
-          ...(this.integration === "agent" &&
+          canRecheck:
+            this.integration === "agent" &&
             cohubTurnId &&
             itemJson.role === "assistant" &&
-            itemJson.status === "failed" && { canRecheck: true }),
+            itemJson.status === "failed" &&
+            !itemJson.parts.length &&
+            (agentPromptHash === null || itemJson.canRecheck)
+              ? true
+              : undefined,
         })),
       decisions: db
         .select()
@@ -227,7 +232,7 @@ export class Feed {
     this.memoryLoaded = true;
     const clean = outputFilter(this.db, this.userId);
     const visible = entries
-      .filter((entry) => clean(entry.id) === entry.id)
+      .filter((entry) => clean(entry.id, "product-id") === entry.id)
       .map((entry) => ({ ...entry, text: clean(entry.text).slice(0, 8192) }));
     if (JSON.stringify(visible) === JSON.stringify(this.memory)) return;
     this.memory = visible;

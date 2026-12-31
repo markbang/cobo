@@ -102,9 +102,11 @@ function legacyState(path: string, dir: string) {
     sqlite.run("INSERT INTO logto_sessions VALUES ('legacy','opaque',2,123456)");
     return [...attributed, ...unchanged].map((table) => ({
       table,
-      expected: rows(sqlite, table).map((row) =>
-        attributed.includes(table) ? { ...row, bot_id: "cos" } : row,
-      ),
+      expected: rows(sqlite, table).map((row) => ({
+        ...row,
+        ...(attributed.includes(table) && { bot_id: "cos" }),
+        ...(table === "messages" && { agent_prompt_hash: null }),
+      })),
     }));
   } finally {
     sqlite.close();

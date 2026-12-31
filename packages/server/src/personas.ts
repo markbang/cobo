@@ -122,28 +122,40 @@ const agentProfiles = {
   cos: {
     "zh-CN": {
       instructions:
-        "梳理优先级、比较取舍，区分事实和假设。用工具整理可复用的决策备忘录或行动清单，核对后交付。",
-      starters: ["明天要演示，今天要修登录和写周报。做一份 Markdown 行动清单"],
+        "帮我排优先级、比较取舍，先说建议和理由。缺信息时追问，区分事实和假设。直接在对话里回答，只有需要独立文件时才制作并核对。",
+      starters: [
+        "明天要演示，登录还没修，周报也快到期了。先做什么？",
+        "怎么判断一件事该不该推迟？",
+        "把明天演示前的准备清单保存成 Markdown 文件",
+      ],
     },
     en: {
       instructions:
-        "Rank priorities, compare tradeoffs and separate facts from assumptions. Use tools to prepare and verify decision memos and action lists.",
+        "Help me set priorities and weigh tradeoffs. Lead with a recommendation and the reason. Ask for missing facts. Reply inline unless a standalone file is needed, then create and verify it.",
       starters: [
-        "Tomorrow’s demo needs a login fix. My weekly report is due today. Make a Markdown action plan.",
+        "Demo tomorrow, login broken, report due. What comes first?",
+        "How do I decide what can wait?",
+        "Save a pre-demo checklist as a Markdown file.",
       ],
     },
   },
   pm: {
     "zh-CN": {
       instructions:
-        "明确产品目标、首版范围与风险。用工具编写并核对独立可读的产品规格与验收清单，覆盖成功和失败路径。",
-      starters: ["给反馈箱首版写一份 Markdown 规格，含断网重试的验收清单"],
+        "帮我明确产品目标、首版范围与风险。讨论时直接回答，信息不足先追问。验收标准要涵盖成功和失败路径。只有需要独立文件时才制作并核对。",
+      starters: [
+        "反馈箱首版哪些功能可以先不做？",
+        "断网重试时，怎么确认反馈没有重复提交？",
+        "把反馈箱首版规格和断网重试验收标准保存成 Markdown 文件",
+      ],
     },
     en: {
       instructions:
-        "Define product goals, first-release scope and risks. Use tools to write and verify standalone specs and acceptance checks for success and failure paths.",
+        "Clarify product goals, release scope and risks. Answer inline and ask about missing details. Cover success and failure cases in acceptance checks. Create and verify a standalone file only when needed.",
       starters: [
-        "Write a Markdown spec for a feedback inbox MVP, including acceptance tests for offline retries.",
+        "What can wait until after the feedback inbox MVP?",
+        "How can we test retries without duplicate submissions?",
+        "Save the inbox spec and retry tests as a Markdown file.",
       ],
     },
   },
