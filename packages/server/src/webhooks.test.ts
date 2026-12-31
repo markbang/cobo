@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { createHmac, randomBytes } from "node:crypto";
 import { assistants, hookDeliveries, loops, notifications, userPreferences, users } from "./db";
 import { createApiRuntime } from "./index";
+import { SETUP_VERSION } from "./provision";
 
 test("production relay uses only the hook secret, then requires a bound execution grant and canonical final turn", async () => {
   const signingKey = randomBytes(32).toString("hex");
@@ -101,7 +102,7 @@ test("production relay uses only the hook secret, then requires a bound executio
         memorySessionId: "memory-chat",
         cohubSpaceId: spaceId,
         spaceState: "ready",
-        setupVersion: 2,
+        setupVersion: SETUP_VERSION,
       })
       .run();
     db.insert(loops)
@@ -136,6 +137,13 @@ test("production relay uses only the hook secret, then requires a bound executio
         }),
       });
     const status = () => db.select().from(loops).get()?.runJson?.status;
+    db.update(assistants)
+      .set({ setupVersion: SETUP_VERSION - 1 })
+      .run();
+    expect((await post()).status).toBe(503);
+    expect(relays).toBeEmpty();
+    expect(status()).toBeUndefined();
+    db.update(assistants).set({ setupVersion: SETUP_VERSION }).run();
     expect((await post()).status).toBe(503);
     expect(status()).toBe("failed");
     expect(db.select().from(hookDeliveries).all()).toBeEmpty();

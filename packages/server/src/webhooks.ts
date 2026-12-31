@@ -8,7 +8,7 @@ import { delivered, deliveryId } from "./delivery";
 import { fail, parse } from "./errors";
 import type { Feed } from "./feed";
 import { finishOffline, recordRun, runTrigger } from "./loop-runs";
-import { generateHooks } from "./provision";
+import { generateHooks, SETUP_VERSION } from "./provision";
 import type { Environment, Service, Workspace } from "./service";
 
 const maxBytes = 64 * 1024;
@@ -105,6 +105,7 @@ export async function acceptWebhook(service: Service, request: Request, id: stri
         loop: loops,
         spaceId: assistants.cohubSpaceId,
         state: assistants.spaceState,
+        setupVersion: assistants.setupVersion,
         cohubUserId: users.cohubUserId,
       })
       .from(loops)
@@ -131,6 +132,7 @@ export async function acceptWebhook(service: Service, request: Request, id: stri
       current.spaceId !== spaceId ||
       current.loop.userId !== userId ||
       current.state !== "ready" ||
+      current.setupVersion !== SETUP_VERSION ||
       current.loop.triggerJson.kind !== "webhook" ||
       current.loop.hookName !== name
     )
