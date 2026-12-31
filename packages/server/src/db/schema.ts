@@ -1,7 +1,9 @@
 import type { DecisionCard, HookTriggerSpec, LoopRun, ThreadItem } from "@cobo/protocol";
 import { sql } from "drizzle-orm";
 import {
+  type AnySQLiteColumn,
   check,
+  foreignKey,
   index,
   integer,
   primaryKey,
@@ -81,18 +83,81 @@ export const assistants = sqliteTable(
   ],
 );
 
+export const bots = sqliteTable(
+  "bots",
+  {
+    userId: userId(),
+    slug: text("slug").notNull(),
+    name: text("name"),
+    role: text("role"),
+    instructions: text("instructions"),
+    antiJobs: text("anti_jobs"),
+    avatar: text("avatar", { enum: ["cos", "pm", "mint", "plum", "coral", "indigo"] }),
+    isPrimary: integer("is_primary", { mode: "boolean" }).notNull().default(false),
+    mainSessionId: text("main_session_id"),
+    memorySessionId: text("memory_session_id"),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.userId, t.slug] }),
+    check("bots_primary", sql`${t.isPrimary} = (${t.slug} = 'cos')`),
+    uniqueIndex("bots_main_session").on(t.userId, t.mainSessionId),
+    uniqueIndex("bots_memory_session").on(t.userId, t.memorySessionId),
+  ],
+);
+
+const botId = () => text("bot_id").notNull().default("cos");
+const botReference = (owner: AnySQLiteColumn, slug: AnySQLiteColumn) =>
+  foreignKey({ columns: [owner, slug], foreignColumns: [bots.userId, bots.slug] });
+
+export const handoffs = sqliteTable(
+  "handoffs",
+  {
+    id: text("id").primaryKey(),
+    userId: userId(),
+    fromBotId: text("from_bot_id").notNull(),
+    toBotId: text("to_bot_id").notNull(),
+    goal: text("goal").notNull(),
+    status: text("status", { enum: ["running", "completed", "failed"] })
+      .notNull()
+      .default("running"),
+    report: text("report"),
+    artifactIds: text("artifact_ids", { mode: "json" }).$type<string[]>().notNull().default([]),
+    deliveryKey: text("delivery_key").notNull(),
+    sourceTurnId: text("source_turn_id").notNull(),
+    targetTurnId: text("target_turn_id"),
+    reportTurnId: text("report_turn_id"),
+    depth: integer("depth").notNull().default(1),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    botReference(t.userId, t.fromBotId),
+    botReference(t.userId, t.toBotId),
+    check("handoffs_distinct", sql`${t.fromBotId} <> ${t.toBotId}`),
+    check("handoffs_status", sql`${t.status} in ('running', 'completed', 'failed')`),
+    uniqueIndex("handoffs_delivery").on(t.userId, t.fromBotId, t.sourceTurnId, t.deliveryKey),
+    uniqueIndex("handoffs_task").on(t.userId, t.fromBotId, t.sourceTurnId, t.toBotId, t.goal),
+    uniqueIndex("handoffs_target").on(t.userId, t.toBotId, t.targetTurnId),
+    uniqueIndex("handoffs_report").on(t.userId, t.fromBotId, t.reportTurnId),
+    index("handoffs_thread").on(t.userId, t.createdAt),
+  ],
+);
+
 export const messages = sqliteTable(
   "messages",
   {
     id: text("id").primaryKey(),
     userId: userId(),
+    botId: botId(),
     cohubSessionId: text("cohub_session_id"),
     cohubTurnId: text("cohub_turn_id"),
     itemJson: text("item_json", { mode: "json" }).$type<ThreadItem>().notNull(),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
-  (t) => [index("messages_thread").on(t.userId, t.createdAt)],
+  (t) => [botReference(t.userId, t.botId), index("messages_thread").on(t.userId, t.createdAt)],
 );
 
 type Brief = Extract<DecisionCard, { kind: "brief" }>;
@@ -106,6 +171,7 @@ export const decisions = sqliteTable(
   {
     id: text("id").primaryKey(),
     userId: userId(),
+    botId: botId(),
     messageId: text("message_id").notNull(),
     blockId: text("block_id").notNull(),
     cohubSessionId: text("cohub_session_id").notNull(),
@@ -124,6 +190,7 @@ export const decisions = sqliteTable(
     resolvedAt: integer("resolved_at"),
   },
   (t) => [
+    botReference(t.userId, t.botId),
     uniqueIndex("decisions_message_block").on(t.userId, t.messageId, t.blockId),
     uniqueIndex("decisions_origin").on(t.userId, t.cohubSessionId, t.cohubTurnId, t.blockId),
     check("decisions_status", sql`${t.status} in ('pending', 'resolved', 'dismissed')`),
@@ -135,6 +202,7 @@ export const notifications = sqliteTable(
   {
     id: text("id").primaryKey(),
     userId: userId(),
+    botId: botId(),
     eventId: text("event_id").notNull(),
     collapseKey: text("collapse_key"),
     title: text("title").notNull(),
@@ -143,8 +211,9 @@ export const notifications = sqliteTable(
     readAt: integer("read_at"),
   },
   (t) => [
-    uniqueIndex("notifications_event").on(t.userId, t.eventId),
-    index("notifications_inbox").on(t.userId, t.readAt, t.collapseKey),
+    botReference(t.userId, t.botId),
+    uniqueIndex("notifications_event").on(t.userId, t.botId, t.eventId),
+    index("notifications_inbox").on(t.userId, t.botId, t.readAt, t.collapseKey),
     check("notifications_delivery", sql`${t.delivery} in ('banner', 'silent')`),
   ],
 );
@@ -154,6 +223,7 @@ export const loops = sqliteTable(
   {
     id: text("id").primaryKey(),
     userId: userId(),
+    botId: botId(),
     title: text("title").notNull(),
     triggerJson: text("trigger_json", { mode: "json" }).$type<HookTriggerSpec>().notNull(),
     scheduleCron: text("schedule_cron"),
@@ -170,7 +240,7 @@ export const loops = sqliteTable(
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
-  (t) => [index("loops_owner").on(t.userId)],
+  (t) => [botReference(t.userId, t.botId), index("loops_owner").on(t.userId, t.botId)],
 );
 
 export const artifacts = sqliteTable(
@@ -178,6 +248,7 @@ export const artifacts = sqliteTable(
   {
     id: text("artifact_id").primaryKey(),
     userId: userId(),
+    botId: botId(),
     cohubSpaceId: text("cohub_space_id").notNull(),
     path: text("path").notNull(),
     mime: text("mime").notNull(),
@@ -185,7 +256,7 @@ export const artifacts = sqliteTable(
     visibility: text("visibility").notNull().default("private"),
     createdAt: createdAt(),
   },
-  (t) => [index("artifacts_owner").on(t.userId)],
+  (t) => [botReference(t.userId, t.botId), index("artifacts_owner").on(t.userId, t.botId)],
 );
 
 export const hookDeliveries = sqliteTable(

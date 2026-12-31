@@ -15,6 +15,13 @@
       "when": 1798712400000,
       "tag": "0001_loop_run",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1798726680283,
+      "tag": "0002_team",
+      "breakpoints": true
     }
   ]
 }
