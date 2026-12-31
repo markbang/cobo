@@ -1,7 +1,15 @@
+.artifact-continuation {
+  margin-block-start: -18px;
+}
+.history:has(> .jump) .artifact {
+  scroll-margin-block-end: 60px;
+}
 .artifact {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: center;
   inline-size: min(100%, 460px);
+  scroll-margin-block-end: 12px;
   border-radius: var(--radius);
   background: var(--soft);
   line-height: 1.5;
@@ -17,11 +25,20 @@
   font-size: 0.875rem;
   border-radius: var(--radius);
 }
-.artifact > button {
-  flex: 1;
+.artifact > button[aria-haspopup] {
   text-align: start;
   gap: 12px;
   padding: 10px 8px 10px 16px;
+}
+.artifact > .artifact-toggle {
+  inline-size: 5.6em;
+  white-space: nowrap;
+  min-block-size: 44px;
+  gap: 3px;
+  border-radius: 8px;
+}
+.artifact-toggle[aria-expanded="true"] svg {
+  rotate: 180deg;
 }
 .artifact-info {
   flex: 1;
@@ -44,9 +61,9 @@
   border-radius: 8px;
 }
 @media (max-width: 640px) {
-  .artifact > button {
+  .artifact > button[aria-haspopup] {
     gap: 8px;
-    padding-inline-start: 12px;
+    padding-inline: 12px 4px;
   }
   .artifact-info {
     font-size: 0.875rem;
@@ -85,6 +102,16 @@
 }
 .artifact-contents .prose h2 {
   font-size: 1.5rem;
+}
+.artifact-inline {
+  grid-column: 1 / -1;
+  block-size: min(12rem, 26dvh);
+  margin: 0 16px 14px;
+  font-size: 0.9375rem;
+  scrollbar-gutter: stable;
+}
+.artifact-inline .prose h2 {
+  font-size: 1.125rem;
 }
 .artifact-contents > pre {
   margin: 0;

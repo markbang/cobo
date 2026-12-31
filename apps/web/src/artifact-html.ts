@@ -46,5 +46,11 @@ time { font-variant-numeric: tabular-nums; color: light-dark(#416747, #a4cea7); 
 pre { white-space: pre-wrap; }
 table { border-collapse: collapse; }
 th, td { text-align: start; padding: .4em; border-bottom: 1px solid; }
+@media (max-height: 14rem) {
+  body { font-size: .875rem; line-height: 1.45; }
+  h1 { font-size: 1.25rem; margin-bottom: .5rem; }
+  p { margin-block: .45rem; }
+  time { margin-right: .7em; }
+}
 </style></head><body>${content}</body></html>`;
 }

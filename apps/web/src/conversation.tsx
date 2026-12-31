@@ -1,19 +1,36 @@
 import type { ThreadItem } from "@cobo/protocol";
 import { Button, CoboMark } from "@cobo/ui";
 import { ArrowDown, ArrowUp, CalendarDays, ListChecks, LoaderCircle, PenLine } from "lucide-react";
-import { useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import { PreviewResized } from "./artifact";
 import { useAction, useCobo } from "./connection";
 import { Interaction } from "./interactions";
 import { Prose } from "./prose";
 import { Landscape } from "./landscape";
 
-function Message({ item }: { item: ThreadItem }) {
+function isFile(item: ThreadItem) {
+  const [part] = item.parts;
+  return (
+    item.role === "assistant" &&
+    item.status === "complete" &&
+    item.parts.length === 1 &&
+    part.type === "interaction" &&
+    part.spec.component.kind === "artifact"
+  );
+}
+
+function Message({ item, previous }: { item: ThreadItem; previous?: ThreadItem }) {
   const { t, locale } = useCobo();
+  const grouped =
+    previous && isFile(item) && isFile(previous) && item.createdAt - previous.createdAt <= 30_000;
   const streaming = item.status === "streaming";
   const date = new Date(item.createdAt);
   return (
-    <article className={item.role}>
-      {item.role === "assistant" && (
+    <article
+      className={grouped ? "assistant artifact-continuation" : item.role}
+      aria-label={grouped ? "Cobo" : undefined}
+    >
+      {item.role === "assistant" && !grouped && (
         <div className="byline">
           <CoboMark size={26} />
           <strong>Cobo</strong>
@@ -61,41 +78,45 @@ function History({ thread }: { thread: ThreadItem[] }) {
   const { t } = useCobo();
   const viewport = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
-  const [following, setFollowing] = useState(true);
+  const [position, setPosition] = useState<"latest" | "preview" | "history">("latest");
+  const syncPosition = useCallback(() => {
+    const el = viewport.current!;
+    const remaining = el.scrollHeight - el.clientHeight - el.scrollTop;
+    const reading =
+      remaining > 1 && remaining < el.clientHeight / 2 && el.querySelector(".artifact-inline");
+    setPosition(reading ? "preview" : remaining < 40 ? "latest" : "history");
+  }, []);
   useLayoutEffect(() => {
-    if (!following) return;
+    if (position === "history") return;
     const el = viewport.current!;
     const follow = () => {
-      el.scrollTop = el.scrollHeight;
+      if (position === "preview" || el.querySelector(".artifact dialog[open]")) syncPosition();
+      else el.scrollTop = el.scrollHeight;
     };
     follow();
     const observer = new ResizeObserver(follow);
     observer.observe(el);
     observer.observe(content.current!);
     return () => observer.disconnect();
-  }, [following]);
+  }, [position, syncPosition]);
   return (
     <section className="history" aria-label={t("对话", "Conversation")}>
-      <div
-        className="scroll"
-        ref={viewport}
-        onScroll={({ currentTarget: el }) =>
-          setFollowing(el.scrollHeight - el.clientHeight - el.scrollTop < 40)
-        }
-      >
+      <div className="scroll" ref={viewport} onScroll={syncPosition}>
         <div ref={content} className="messages">
-          {thread.map((item) => (
-            <Message key={item.id} item={item} />
-          ))}
+          <PreviewResized value={syncPosition}>
+            {thread.map((item, index) => (
+              <Message key={item.id} item={item} previous={thread[index - 1]} />
+            ))}
+          </PreviewResized>
         </div>
       </div>
-      {!following && (
+      {position === "history" && (
         <div className="jump">
           <Button
             icon
             tone="soft"
             aria-label={t("回到最新消息", "Jump to latest")}
-            onClick={() => setFollowing(true)}
+            onClick={() => setPosition("latest")}
           >
             <ArrowDown size={18} />
           </Button>
