@@ -54,6 +54,73 @@ const confirmation = z.strictObject({
     .refine(uniqueIds),
 });
 
+const reservedBotIds = new Set([
+  "constructor",
+  "prototype",
+  "system",
+  "root",
+  "admin",
+  "internal",
+  "api",
+  "bots",
+  "shared",
+  "memory",
+  "goals",
+  "deliverables",
+]);
+export const BotId = z
+  .string()
+  .regex(/^[a-z][a-z0-9-]{0,30}[a-z0-9]$/)
+  .refine((slug) => !reservedBotIds.has(slug));
+export type BotId = z.infer<typeof BotId>;
+export const BotAvatarPreset = z.enum(["cos", "pm", "mint", "plum", "coral", "indigo"]);
+export type BotAvatarPreset = z.infer<typeof BotAvatarPreset>;
+
+const line = z
+  .string()
+  .trim()
+  .min(1)
+  .regex(/^[^\r\n\u2028\u2029]+$/);
+const instructions = z.string().trim().min(1).max(4000);
+export const CreateBot = z.strictObject({
+  slug: BotId,
+  name: line.max(48),
+  role: line.max(160),
+  instructions,
+  antiJobs: instructions,
+  avatar: BotAvatarPreset,
+});
+export type CreateBot = z.infer<typeof CreateBot>;
+export const UpdateBot = CreateBot.omit({ slug: true })
+  .partial()
+  .refine((patch) => Object.values(patch).some((value) => value !== undefined));
+export type UpdateBot = z.infer<typeof UpdateBot>;
+export const BotProfile = CreateBot.extend({
+  isPrimary: z.boolean(),
+  starters: z.array(z.string().trim().min(1)).max(4),
+  status: z.enum(["thinking", "working", "waiting", "done", "error"]),
+  pendingCount: z.int().nonnegative(),
+});
+export type BotProfile = z.infer<typeof BotProfile>;
+
+export const BotHandoff = z
+  .strictObject({
+    id: ProductId,
+    fromBotId: BotId,
+    toBotId: BotId,
+    goal: z.string().trim().min(1).max(500).refine(cardText),
+    status: z.enum(["running", "completed", "failed"]),
+    report: z.string().trim().min(1).max(2000).refine(cardText).nullable(),
+    artifactIds: z
+      .array(ProductId)
+      .max(12)
+      .refine((ids) => new Set(ids).size === ids.length),
+    createdAt: timestamp,
+    updatedAt: timestamp,
+  })
+  .refine((handoff) => handoff.fromBotId !== handoff.toBotId);
+export type BotHandoff = z.infer<typeof BotHandoff>;
+
 export const Preferences = z.strictObject({
   locale: z.enum(["zh-CN", "en"]),
   theme: z.enum(["system", "light", "dark"]),
@@ -110,6 +177,7 @@ export type InteractionIntent = z.infer<typeof InteractionIntent>;
 
 const decision = {
   id: ProductId,
+  botId: BotId.optional(),
   ...origin,
   status: z.enum(["pending", "resolved", "dismissed"]),
 };
@@ -165,6 +233,7 @@ function validReply(parts: MessagePart[]) {
 export const ThreadItem = z
   .strictObject({
     id: ProductId,
+    botId: BotId.optional(),
     role: z.enum(["user", "assistant"]),
     status: z.enum(["streaming", "complete", "failed"]),
     parts: z.array(MessagePart),
@@ -176,11 +245,15 @@ export const ThreadItem = z
       : item.parts.every((part) => part.type === "markdown"),
   );
 export type ThreadItem = z.infer<typeof ThreadItem>;
-export const SendMessage = z.strictObject({ text: z.string().trim().min(1).max(32000) });
+export const SendMessage = z.strictObject({
+  text: z.string().trim().min(1).max(32000),
+  botId: BotId.optional(),
+});
 export type SendMessage = z.infer<typeof SendMessage>;
 
 export const NotificationItem = z.strictObject({
   id: ProductId,
+  botId: BotId.optional(),
   title,
   delivery: z.enum(["banner", "silent"]),
   createdAt: timestamp,
@@ -190,7 +263,11 @@ export type NotificationItem = z.infer<typeof NotificationItem>;
 
 export const SaveMemory = z.strictObject({ text: z.string().trim().min(1).max(8192) });
 export type SaveMemory = z.infer<typeof SaveMemory>;
-export const MemoryEntry = SaveMemory.extend({ id: ProductId, updatedAt: timestamp });
+export const MemoryEntry = SaveMemory.extend({
+  id: ProductId,
+  botId: BotId.optional(),
+  updatedAt: timestamp,
+});
 export type MemoryEntry = z.infer<typeof MemoryEntry>;
 
 export const HookTriggerSpec = z.discriminatedUnion("kind", [
@@ -203,7 +280,11 @@ export const HookTriggerSpec = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("webhook") }),
 ]);
 export type HookTriggerSpec = z.infer<typeof HookTriggerSpec>;
-export const CreateLoop = z.strictObject({ title, trigger: HookTriggerSpec });
+export const CreateLoop = z.strictObject({
+  title,
+  trigger: HookTriggerSpec,
+  botId: BotId.optional(),
+});
 export type CreateLoop = z.infer<typeof CreateLoop>;
 export const UpdateLoop = z.strictObject({ enabled: z.boolean() });
 export type UpdateLoop = z.infer<typeof UpdateLoop>;
@@ -227,6 +308,7 @@ export type WebhookConfig = z.infer<typeof WebhookConfig>;
 
 export const ArtifactRef = z.strictObject({
   id: ProductId,
+  botId: BotId.optional(),
   name: title.regex(/^[^/\\]+$/),
   mime: title,
 });
@@ -235,6 +317,8 @@ export type ArtifactRef = z.infer<typeof ArtifactRef>;
 export const WorkbenchSnapshot = z.strictObject({
   cursor: Cursor,
   viewer: AuthViewer,
+  bots: z.array(BotProfile).optional(),
+  handoffs: z.array(BotHandoff).optional(),
   thread: z.array(ThreadItem),
   decisions: z.array(DecisionCard),
   notifications: z.array(NotificationItem),
