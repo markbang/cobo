@@ -52,6 +52,7 @@ export interface AssistantSpace {
   recheckFile?(turnId: string, input: FileRecheck): Promise<string>;
   stream(input: Prompt): AsyncIterable<Reply>;
   submit(input: Prompt): Promise<string>;
+  memoryPass?(input: Prompt): Promise<string>;
   promptCache(sessionId: string): Promise<PromptCache | null>;
   settled(sessionId: string, turnId: string): Promise<SettledTurn | null>;
   openFile(path: string, signal: AbortSignal): Promise<ReadableStream<Uint8Array> | null>;

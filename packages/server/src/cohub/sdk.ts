@@ -1,15 +1,17 @@
 import { createHash } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   createCohubClient,
   HttpError,
   isAgentTurn,
   SETTLED_TURN_STATUSES,
   type CohubClient,
+  type SessionTurnResponse,
 } from "@neta-art/cohub";
 import { prepareAgent } from "./agent";
 import { readPromptCache } from "./prompt-cache";
 import { agentResult, streamReply, textOf } from "./stream";
-import type { AssistantSpace, CohubAdapter, SpaceFiles } from "./types";
+import type { AssistantSpace, CohubAdapter, Prompt, SpaceFiles } from "./types";
 
 type Space = ReturnType<CohubClient["space"]>;
 
@@ -50,6 +52,71 @@ function conversationText(prompt: string) {
   const text: unknown = JSON.parse(match[1]);
   if (typeof text !== "string") throw new Error("Invalid user turn");
   return text;
+}
+
+async function memoryPass(space: Space, user: string, input: Prompt) {
+  const { sessionId, clientMessageId, compactFirst, text } = input;
+  const target = space.session(sessionId);
+  const timeout = AbortSignal.timeout(120_000);
+  const signal = input.signal ? AbortSignal.any([input.signal, timeout]) : timeout;
+  signal.throwIfAborted();
+  const owns = (session: SessionTurnResponse["session"]) =>
+    session.id === sessionId && session.spaceId === space.id && session.userUuid === user;
+  const { session } = await target.get();
+  if (!owns(session) || session.archivedAt || session.activeTurn)
+    throw new Error("Memory session unavailable");
+
+  function verify({ session, turn }: SessionTurnResponse, id: string) {
+    if (
+      !owns(session) ||
+      !id ||
+      turn.id !== id ||
+      turn.sessionId !== sessionId ||
+      turn.userUuid !== user ||
+      turn.executionKind !== "agent" ||
+      turn.intent === "compact" ||
+      (turn.meta?.mode != null && turn.meta.mode !== "agent") ||
+      (turn.meta?.accessMode != null && turn.meta.accessMode !== "read_only") ||
+      (turn.meta?.harness != null && turn.meta.harness !== "cohub") ||
+      !["queued", "running", "completed"].includes(turn.status)
+    )
+      throw new Error("Unverified memory turn");
+  }
+
+  signal.throwIfAborted();
+  const accepted = await space.prompt({
+    sessionId,
+    clientMessageId,
+    compactFirst,
+    mode: "agent",
+    harness: "cohub",
+    accessMode: "read_only",
+    contextWindow: 100_000,
+    thinkingLevel: "low",
+    content: [{ type: "text", text }],
+  });
+  if (accepted.mode !== "immediate") throw new Error("Memory prompt rejected");
+  const id = accepted.turn.id;
+  verify(accepted, id);
+  // Re-read even synchronous completions. Interim text never enters the Cobo feed.
+  for (;;) {
+    const result = await target.turns.get(id, { signal });
+    verify(result, id);
+    const { turn } = result;
+    if (turn.status === "completed") {
+      if (
+        (turn.userText ?? textOf(turn.userContent)) !== text ||
+        turn.intermediateSummary?.toolCallCount !== 0 ||
+        turn.assistantContent?.some(({ type }) => type !== "text" && type !== "thinking")
+      )
+        throw new Error("Unexpected memory evidence");
+      return turn.assistantContent?.length
+        ? textOf(turn.assistantContent)
+        : (turn.assistantText ?? "");
+    }
+    if (accepted.turn.status === "completed") throw new Error("Unsettled memory turn");
+    await delay(2000, undefined, { signal });
+  }
 }
 
 function bind(client: CohubClient, space: Space, user: string): AssistantSpace {
@@ -109,6 +176,7 @@ function bind(client: CohubClient, space: Space, user: string): AssistantSpace {
         throw new Error("Prompt rejected");
       return result.turn.id;
     },
+    memoryPass: (input) => memoryPass(space, user, input),
     promptCache: (sessionId) => readPromptCache(client, space.id, sessionId),
     async settled(sessionId, turnId) {
       const { session, turn } = await space.session(sessionId).turns.get(turnId);
