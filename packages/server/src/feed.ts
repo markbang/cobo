@@ -210,6 +210,10 @@ export class Feed {
     return workload(state);
   }
 
+  get memoryEntries(): readonly MemoryEntry[] {
+    return this.memory;
+  }
+
   setMemoryScope(botId: string | undefined, entries: MemoryEntry[]) {
     const scopes = [undefined, ...botProfiles(this.db, this.userId).map((bot) => bot.slug)];
     this.setMemory(
@@ -227,7 +231,7 @@ export class Feed {
     this.memoryLoaded = true;
     const clean = outputFilter(this.db, this.userId);
     const visible = entries
-      .filter((entry) => clean(entry.id) === entry.id)
+      .filter((entry) => clean(entry.id, "product-id") === entry.id)
       .map((entry) => ({ ...entry, text: clean(entry.text).slice(0, 8192) }));
     if (JSON.stringify(visible) === JSON.stringify(this.memory)) return;
     this.memory = visible;

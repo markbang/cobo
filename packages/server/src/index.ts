@@ -13,6 +13,7 @@ import {
 import { and, eq } from "drizzle-orm";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
+import { changeAgentMemory, refreshAgentMemory } from "./agent-memory";
 import { openArtifact } from "./artifacts";
 import { readViewer, updatePreferences } from "./auth";
 import { callback } from "./callbacks";
@@ -56,6 +57,15 @@ function publicFields(ctx: Workspace, values: object) {
 
 async function memory(ctx: Workspace, scope: string | undefined, id?: string, text?: string) {
   if (scope) ctx = forBot(ctx, scope);
+  if (ctx.feed.integration === "agent") {
+    await changeAgentMemory(
+      ctx,
+      scope,
+      { action: !id ? "remember" : text ? "edit" : "forget", id, text },
+      true,
+    );
+    return ctx.feed.snapshot();
+  }
   publicFields(ctx, { text });
   const entryId = id ?? crypto.randomUUID();
   const updatedAt = Date.now();
@@ -93,13 +103,19 @@ export function createApiRuntime(env: Environment = process.env) {
   });
   app.route("/auth", auth.routes);
 
-  function product(work: (ctx: Workspace, c: Context) => unknown, options: RunOptions = {}) {
+  function product(
+    work: (ctx: Workspace, c: Context) => unknown,
+    options: RunOptions & { sameOrigin?: boolean } = {},
+  ) {
     return async (c: Context) => {
       const req = c.req.raw;
       const source = req.headers.get("origin");
       const site = req.headers.get("sec-fetch-site");
       if ((source && source !== auth.origin) || site === "cross-site") fail("forbidden");
-      if (options.existingOnly && (source !== auth.origin || (site && site !== "same-origin")))
+      if (
+        (options.existingOnly || options.sameOrigin) &&
+        (source !== auth.origin || (site && site !== "same-origin"))
+      )
         fail("forbidden");
       const principal = await auth.readPrincipal(req);
       if (!principal) fail("unauthorized");
@@ -124,6 +140,7 @@ export function createApiRuntime(env: Environment = process.env) {
         env.COBO_PLATFORM_MOD_SPACE_ID!.trim(),
         !!active.length,
       );
+      await refreshAgentMemory(ctx);
     } else {
       if (consent !== undefined) fail("conflict");
       if (auth.direct) await ctx.space.checkSession(ctx.mainSessionId);
@@ -226,6 +243,29 @@ export function createApiRuntime(env: Environment = process.env) {
     "/artifacts/:id/preview",
     product((ctx, c) => openArtifact(owner(ctx, artifacts, id(c)), id(c), c.req.raw, true)),
   );
+  const memoryOptions = { sameOrigin: auth.integration === "agent" };
+  for (const path of ["/memory", "/bots/:slug/memory"]) {
+    const scope = (c: Context) => (path === "/memory" ? undefined : slug(c));
+    app.post(
+      path,
+      product(
+        async (ctx, c) =>
+          memory(ctx, scope(c), undefined, (await body(c.req.raw, SaveMemory)).text),
+        memoryOptions,
+      ),
+    );
+    app.put(
+      `${path}/:id`,
+      product(
+        async (ctx, c) => memory(ctx, scope(c), id(c), (await body(c.req.raw, SaveMemory)).text),
+        memoryOptions,
+      ),
+    );
+    app.delete(
+      `${path}/:id`,
+      product((ctx, c) => memory(ctx, scope(c), id(c)), memoryOptions),
+    );
+  }
   if (auth.direct) return runtime;
   app.post("/webhooks/triggers/:triggerId", async (c) => {
     await acceptWebhook(service, c.req.raw, parse(ProductId, c.req.param("triggerId")));
@@ -234,25 +274,6 @@ export function createApiRuntime(env: Environment = process.env) {
   app.post("/internal/agent/:route", async (c) =>
     c.json(await callback(service, c.req.raw, c.req.param("route"))),
   );
-  for (const path of ["/memory", "/bots/:slug/memory"]) {
-    const scope = (c: Context) => (path === "/memory" ? undefined : slug(c));
-    app.post(
-      path,
-      product(async (ctx, c) =>
-        memory(ctx, scope(c), undefined, (await body(c.req.raw, SaveMemory)).text),
-      ),
-    );
-    app.put(
-      `${path}/:id`,
-      product(async (ctx, c) =>
-        memory(ctx, scope(c), id(c), (await body(c.req.raw, SaveMemory)).text),
-      ),
-    );
-    app.delete(
-      `${path}/:id`,
-      product((ctx, c) => memory(ctx, scope(c), id(c))),
-    );
-  }
   app.post(
     "/loops",
     product(async (ctx, c) => {

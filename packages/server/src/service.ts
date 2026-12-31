@@ -1,4 +1,5 @@
 import { eq } from "drizzle-orm";
+import { initializeAgentMemory } from "./agent-memory";
 import { createAuth, type Auth, type Principal } from "./auth";
 import { FakeCohubAdapter, SdkCohubAdapter, type AssistantSpace } from "./cohub";
 import { messages, openDatabase, type CoboDatabase } from "./db";
@@ -184,8 +185,10 @@ export class Service {
             void job.catch(() => {}).finally(() => this.jobs.delete(job));
           },
         };
-        if (!this.auth.direct && !("grant" in caller) && (!feed.memoryLoaded || refreshMemory))
-          await refreshTeamMemory(ctx);
+        if (!existingOnly && !("grant" in caller) && (!feed.memoryLoaded || refreshMemory)) {
+          if (feed.integration === "agent") await initializeAgentMemory(ctx);
+          else if (feed.integration === "full") await refreshTeamMemory(ctx);
+        }
         return await work(ctx);
       } finally {
         if (!deferred) await adapter.close();

@@ -7,6 +7,7 @@ import {
   type UpdateBot,
 } from "@cobo/protocol";
 import { and, desc, eq, or } from "drizzle-orm";
+import { initializeAgentMemory } from "./agent-memory";
 import type { Auth } from "./auth";
 import { readViewer } from "./auth/users";
 import type { AssistantSpace } from "./cohub";
@@ -85,9 +86,13 @@ export function forBot(ctx: Workspace, botId: string): Workspace {
   if (!row) fail("not_found");
   const { mainSessionId, memorySessionId } = row;
   if (!mainSessionId || mainSessionId === memorySessionId) fail("unavailable");
-  if (ctx.feed.integration !== "full" ? memorySessionId !== null : !memorySessionId)
-    fail("unavailable");
-  return { ...ctx, botId, mainSessionId, memorySessionId };
+  if (ctx.feed.integration === "full" && !memorySessionId) fail("unavailable");
+  return {
+    ...ctx,
+    botId,
+    mainSessionId,
+    memorySessionId: ctx.feed.integration === "direct" ? null : memorySessionId,
+  };
 }
 
 export function botForSession(ctx: Workspace, sessionId: string) {
@@ -227,8 +232,11 @@ export async function createBot(ctx: Workspace, input: CreateBot) {
     .returning()
     .get();
   if (!row) fail("conflict");
-  if (ctx.feed.integration !== "full") await ensureDirectTeam(db, userId, space);
-  else {
+  if (ctx.feed.integration !== "full") {
+    const agent = ctx.feed.integration === "agent";
+    await ensureDirectTeam(db, userId, space, agent);
+    if (agent) await initializeAgentMemory(ctx);
+  } else {
     await ensureTeam(db, userId, space);
     await refreshTeamMemory(ctx);
   }
