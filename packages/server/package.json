@@ -1,0 +1,16 @@
+{
+  "name": "@cobo/server",
+  "private": true,
+  "type": "module",
+  "exports": "./src/index.ts",
+  "dependencies": {
+    "@cobo/protocol": "workspace:*",
+    "@logto/node": "4.0.3",
+    "@neta-art/cohub": "13.60.0",
+    "drizzle-orm": "0.45.4",
+    "hono": "4.13.28",
+    "neverthrow": "8.2.0",
+    "yaml": "2.9.1",
+    "zod": "4.6.7"
+  }
+}

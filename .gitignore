@@ -1,0 +1,15 @@
+node_modules/
+dist/
+.tanstack/
+.output/
+*.tsbuildinfo
+coverage/
+test-results/
+playwright-report/
+blob-report/
+*.sqlite
+*.sqlite-*
+.env
+.env.*
+!.env.example
+.DS_Store

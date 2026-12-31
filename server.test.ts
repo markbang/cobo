@@ -1,0 +1,85 @@
+import { expect, mock, test } from "bun:test";
+import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { serverOptions } from "./server";
+
+const development = { NODE_ENV: "development", COBO_AUTH_MODE: "dev" };
+const api = () => ({ fetch: (request: Request) => new Response(new URL(request.url).pathname) });
+
+test("development runs only the API behind Vite and keeps the event stream open", async () => {
+  const options = await serverOptions(development, (env) => {
+    expect(env.COBO_ORIGIN).toBe("http://127.0.0.1:5173");
+    return api();
+  });
+  expect(options.hostname).toBe("127.0.0.1");
+  expect(options.port).toBe(3000);
+  const server = { timeout: mock() };
+  const get = (path: string) => options.fetch(new Request(`http://localhost${path}`), server);
+  expect((await get("/")).status).toBe(404);
+  expect(await (await get("/api/workbench")).text()).toBe("/api/workbench");
+  expect(server.timeout).not.toHaveBeenCalled();
+  const request = new Request("http://localhost/api/events?cursor=1");
+  await options.fetch(request, server);
+  expect(server.timeout).toHaveBeenCalledWith(request, 0);
+});
+
+test("offline auth requires explicit local development or test", async () => {
+  for (const env of [
+    { ...development, NODE_ENV: "production" },
+    { ...development, COBO_ORIGIN: "https://example.org" },
+    { COBO_AUTH_MODE: "dev" },
+  ]) {
+    await expect(serverOptions(env, api)).rejects.toThrow("COBO_AUTH_MODE");
+  }
+  await expect(serverOptions({ PORT: "65536" }, api)).rejects.toThrow("PORT");
+});
+
+test("the built app serves API, client assets and sanitized SSR from one listener", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "cobo-assets-"));
+  try {
+    await Bun.write(join(dir, "main-1x2Y3z4_.js"), "export {}");
+    await Bun.write(join(dir, "style.css"), "body {}");
+    await Bun.write(join(dir, "main.js.map"), "private");
+    symlinkSync("main.js.map", join(dir, "link.js"));
+    const ssr = {
+      fetch(request: Request) {
+        const path = new URL(request.url).pathname;
+        if (path === "/error") throw new Error("private");
+        if (path === "/failure") return new Response("private", { status: 500 });
+        return new Response("rendered");
+      },
+    };
+    const options = await serverOptions({ NODE_ENV: "test", PORT: "4173" }, api, async () => ({
+      ssr,
+      dir,
+    }));
+    expect(options.port).toBe(4173);
+    expect(options.hostname).toBe("127.0.0.1");
+    using server = Bun.serve({ ...options, port: 0 });
+    const get = (path: string, method = "GET") => fetch(new URL(path, server.url), { method });
+    expect(await (await get("/api")).text()).toBe("/api");
+    const page = await get("/apiary");
+    expect(await page.text()).toBe("rendered");
+    expect(page.headers.get("cache-control")).toBe("no-store");
+    const script = await get("/assets/main-1x2Y3z4_.js?v=1");
+    expect(await script.text()).toBe("export {}");
+    expect(script.headers.get("content-type")).toContain("javascript");
+    expect(script.headers.get("cache-control")).toContain("immutable");
+    const style = await get("/assets/style.css", "HEAD");
+    expect(style.headers.get("content-type")).toContain("text/css");
+    expect(style.headers.get("cache-control")).toBe("no-cache");
+    expect(await style.text()).toBe("");
+    expect((await get("/assets/style.css", "POST")).status).toBe(405);
+    for (const file of ["missing.js", "main.js.map", "link.js", "..%2Fserver%2Fserver.js"]) {
+      expect((await get(`/assets/${file}`)).status).toBe(404);
+    }
+    for (const path of ["/error", "/failure"]) {
+      const response = await get(path);
+      expect(response.status).toBe(500);
+      expect(await response.text()).toBe("Internal Server Error");
+    }
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});

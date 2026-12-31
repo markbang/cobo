@@ -1,0 +1,10 @@
+{
+  "name": "@cobo/cli",
+  "private": true,
+  "type": "module",
+  "exports": "./src/index.ts",
+  "bin": { "cobo": "./src/index.ts" },
+  "dependencies": {
+    "zod": "4.6.7"
+  }
+}

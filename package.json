@@ -1,0 +1,32 @@
+{
+  "name": "cobo",
+  "private": true,
+  "type": "module",
+  "packageManager": "bun@1.5.0",
+  "engines": { "bun": ">=1.5.0" },
+  "workspaces": ["apps/*", "packages/*"],
+  "scripts": {
+    "dev": "bun run --parallel dev:api dev:web",
+    "dev:api": "NODE_ENV=development bun --watch server.ts",
+    "dev:web": "bun run --cwd apps/web dev",
+    "start": "NODE_ENV=production bun server.ts",
+    "build": "bun run --cwd apps/web build && bun scripts/check-server-boundary.ts --built",
+    "typecheck": "bun check -b",
+    "lint": "oxlint",
+    "format": "oxfmt",
+    "check-server-boundary": "bun scripts/check-server-boundary.ts",
+    "check-contrast": "bun scripts/check-contrast.ts",
+    "e2e": "playwright test --project=chromium --retries=0"
+  },
+  "dependencies": {
+    "@cobo/server": "workspace:*"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.1",
+    "@types/bun": "1.5.0",
+    "oxc-parser": "0.165.1",
+    "oxfmt": "0.85.0",
+    "oxlint": "1.100.0",
+    "typescript": "7.1.2"
+  }
+}
