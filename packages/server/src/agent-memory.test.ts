@@ -351,17 +351,36 @@ test("a broken personal file drops stale notes without blocking native replies o
   });
   const state = await api.workbench();
   expect(state.thread[0]).toEqual(item);
-  expect(state.thread.at(-1)).toMatchObject({ status: "complete", parts: [{ text: "Ready" }] });
+  expect(state.thread).toHaveLength(2);
+  expect(state.thread.at(-1)).toMatchObject({
+    role: "user",
+    status: "complete",
+    parts: [{ text: "I like lists. Share with the team: We use UTC." }],
+  });
   expect(state.memory.map((entry) => entry.text)).toEqual(["Start early", "We use UTC"]);
   expect(state.memoryUnavailable).toBeUndefined();
   expect(writes).toEqual([shared]);
+});
+
+test("restart closes an interrupted private turn on the user item, without an assistant or recheck", async () => {
+  const { service, principal, start } = fixture();
+  const sent = await service.run(principal, (ctx) =>
+    addMessage(ctx, "user", [{ type: "markdown", text: "Pending work" }]),
+  );
+  expect(sent.status).toBe("streaming");
+  const restored = await start().api.workbench();
+  expect(restored.thread).toEqual([item, { ...sent, status: "failed" }]);
+  expect(restored.bots?.find((bot) => bot.slug === sent.botId)?.status).toBe("error");
 });
 
 test("restart discards agent drafts and rechecks a bound reply in place, but preserves direct drafts", async () => {
   const { service, principal, start, db } = fixture();
   const draft = [{ type: "markdown" as const, text: "Unverified draft" }];
   const { id, source } = await service.run(principal, (ctx) => {
-    const source = agentTask(ctx, "Export").text;
+    const source = JSON.stringify({
+      ...JSON.parse(agentTask(ctx, "Export").text),
+      delivery: undefined,
+    });
     addMessage(ctx, "user", [{ type: "markdown", text: "Export" }], "turn-1");
     const { id } = addMessage(ctx, "assistant", draft);
     db.$client.run("UPDATE messages SET cohub_turn_id = ?, agent_prompt_hash = ? WHERE id = ?", [

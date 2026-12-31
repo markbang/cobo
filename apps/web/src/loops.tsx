@@ -10,8 +10,8 @@ import { schedule, scheduleLabel, schedules } from "./model";
 import "./loops.css";
 
 function Loop({ loop, team }: { loop: LoopSpec; team: boolean }) {
-  const { t, locale } = useCobo();
-  const { api, busy, run, error } = useAction();
+  const { t, locale, updateLoop, runLoop } = useCobo();
+  const { busy, run, error } = useAction();
   const heading = useId();
   const { trigger } = loop;
   const label =
@@ -35,7 +35,7 @@ function Loop({ loop, team }: { loop: LoopSpec; team: boolean }) {
           label={`${loop.enabled ? t("暂停", "Pause") : t("启用", "Resume")} ${loop.title}`}
           checked={loop.enabled}
           disabled={busy}
-          onCheckedChange={(enabled) => run(() => api.updateLoop(loop.id, { enabled }))}
+          onCheckedChange={(enabled) => run(() => updateLoop(loop.id, { enabled }))}
         />
       </div>
       <LatestRun loop={loop} locale={locale} />
@@ -43,7 +43,7 @@ function Loop({ loop, team }: { loop: LoopSpec; team: boolean }) {
         <Button
           disabled={!loop.enabled || busy}
           aria-label={`${t("立即试跑", "Run now")} ${loop.title}`}
-          onClick={() => run(() => api.runLoop(loop.id))}
+          onClick={() => run(() => runLoop(loop.id))}
         >
           <Play size={15} />
           {t("立即试跑", "Run now")}
@@ -56,8 +56,8 @@ function Loop({ loop, team }: { loop: LoopSpec; team: boolean }) {
 }
 
 function NewLoop({ close }: { close: () => void }) {
-  const { t, botId, locale } = useCobo();
-  const { api, busy, run, error } = useAction();
+  const { t, botId, locale, createLoop } = useCobo();
+  const { busy, run, error } = useAction();
   const [kind, setKind] = useState<HookTriggerSpec["kind"]>("schedule");
   const [title, setTitle] = useState("");
   const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -79,7 +79,7 @@ function NewLoop({ close }: { close: () => void }) {
         } else if (kind === "change") {
           trigger = { kind, source: data.get("source") === "memory" ? "memory" : "deliverables" };
         } else trigger = { kind };
-        if (await run(() => api.createLoop({ title, trigger, botId }))) close();
+        if (await run(() => createLoop({ title, trigger, botId }))) close();
       }}
     >
       <label>

@@ -75,9 +75,7 @@ function Desk() {
   const panels = {
     feed: { title: t("动态", "Inbox"), icon: pending ? ListChecks : Bell, content: <Feed /> },
     ...(!snapshot!.chatOnly && {
-      ...(!snapshot!.agent && {
-        loops: { title: t("盯办", "Loops"), icon: Repeat2, content: <Loops /> },
-      }),
+      loops: { title: t("盯办", "Loops"), icon: Repeat2, content: <Loops /> },
       deliverables: {
         title: t("交付物", "Deliverables"),
         icon: FolderOpen,

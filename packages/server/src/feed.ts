@@ -56,9 +56,16 @@ function workload(state: WorkbenchSnapshot) {
     }
   }
   for (const item of state.thread) {
-    if (item.role !== "assistant") continue;
-    const active =
-      item.status === "streaming" ? (item.parts.length ? "working" : "thinking") : undefined;
+    if (item.role === "user" && !state.agent) continue;
+    let active: "thinking" | "working" | undefined;
+    if (item.status === "streaming")
+      active = item.role === "assistant" && item.parts.length ? "working" : "thinking";
+    else if (
+      state.agent &&
+      item.role === "assistant" &&
+      profiles.get(item.botId!)?.status === "thinking"
+    )
+      active = "working";
     record(item.botId!, item.createdAt, item.status === "failed", active);
   }
   for (const transfer of state.handoffs ?? []) {

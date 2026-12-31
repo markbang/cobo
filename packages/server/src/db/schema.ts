@@ -145,6 +145,32 @@ export const handoffs = sqliteTable(
   ],
 );
 
+export const workers = sqliteTable(
+  "workers",
+  {
+    id: text("id").primaryKey(),
+    userId: userId(),
+    botId: text("bot_id").notNull(),
+    cohubSpaceId: text("cohub_space_id").notNull(),
+    ownerSessionId: text("owner_session_id").notNull(),
+    sessionId: text("session_id").notNull(),
+    spawnKey: text("spawn_key").notNull(),
+    turnId: text("turn_id"),
+    wakeTurnId: text("wake_turn_id"),
+    status: text("status", { enum: ["running", "reported", "completed", "failed"] }).notNull(),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    botReference(t.userId, t.botId),
+    check("workers_distinct", sql`${t.ownerSessionId} <> ${t.sessionId}`),
+    check("workers_status", sql`${t.status} in ('running', 'reported', 'completed', 'failed')`),
+    uniqueIndex("workers_spawn").on(t.userId, t.spawnKey),
+    uniqueIndex("workers_session").on(t.userId, t.sessionId),
+    uniqueIndex("workers_wake").on(t.userId, t.botId, t.wakeTurnId),
+  ],
+);
+
 export const messages = sqliteTable(
   "messages",
   {

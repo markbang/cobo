@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { SessionFileRecord } from "@neta-art/cohub";
@@ -94,7 +93,7 @@ function memoryFiles(workspace: string) {
 
 export type MemoryStep = {
   task: string;
-  tool?: { action: "remember" | "forget"; text: string };
+  tool?: { action: "learn" | "remember" | "forget"; text: string };
   pass?: { scope: "shared" | "personal"; text: string }[];
   core?: { shared: string[]; personal: string[] };
 };
@@ -104,48 +103,30 @@ type MainTurn = {
   sequence: number;
   sessionId: string;
   userText: string;
-  intermediateSummary?: { toolCallCount: number };
 };
 
-function runTool(
-  workspace: string,
-  turn: MainTurn,
-  { action, text }: NonNullable<MemoryStep["tool"]>,
-) {
-  const { bot, outputDir } = JSON.parse(turn.userText);
-  const cli = join(import.meta.dir, "../../cobo-cli/platform-mod/tools/cobo.ts");
-  function call(op: object) {
-    const input = JSON.stringify({ bot: bot.slug, outputDir, scope: "shared", ...op });
-    return JSON.parse(
-      execFileSync("node", [cli, "memory"], { cwd: workspace, input, encoding: "utf8" }),
-    );
-  }
+type RunCli = (args: string[]) => Promise<{
+  changed?: boolean;
+  entries?: { id: string; text: string }[];
+}>;
+
+async function runTool(run: RunCli, { action, text }: NonNullable<MemoryStep["tool"]>) {
+  const shared = ["--scope", "shared"];
   if (action === "forget") {
-    const entry = call({ action: "list" }).entries.find(
-      (item: { text: string }) => item.text === text,
-    );
+    const { entries } = await run(["memory", "list", ...shared]);
+    const entry = entries?.find((item) => item.text === text);
     assert.ok(entry);
-    assert.equal(call({ action, id: entry.id }).changed, true);
-  } else assert.equal(call({ action, text }).changed, true);
-  turn.intermediateSummary = { toolCallCount: action === "forget" ? 2 : 1 };
-  const timestamp = new Date().toISOString();
-  return {
-    path: "memory/cobo.json",
-    kinds: ["write"],
-    lastKind: "write",
-    changeCount: 1,
-    firstChangedAt: timestamp,
-    lastChangedAt: timestamp,
-    lastTurnId: turn.id,
-    lastTurnSequence: turn.sequence,
-  } satisfies SessionFileRecord;
+    assert.equal((await run(["memory", "forget", entry.id, ...shared])).changed, true);
+  } else {
+    const args = action === "learn" ? [] : shared;
+    assert.equal((await run(["memory", action, text, ...args])).changed, true);
+  }
 }
 
 export function agentMemoryFixture({
   workspace,
   space,
   sessions,
-  files,
   script,
 }: {
   workspace: string;
@@ -169,30 +150,34 @@ export function agentMemoryFixture({
       db = database;
       if (upgraded) legacy(db, userId, space.id, sessions);
     },
-    main(turn: MainTurn) {
+    async main(turn: MainTurn, run: RunCli) {
       if (upgraded) assert.equal(turn.sessionId, "old-cos");
       const step = script[turn.sequence - 1];
       const { core, tool } = step;
       if (tool?.action !== "forget") expectedPasses.set(step.task, step);
+      const { delivery, memory } = JSON.parse(turn.userText);
+      assert.equal(delivery, "cli");
       if (core) {
-        const { memory } = JSON.parse(turn.userText);
-        assert.deepEqual(memory.shared.sort(), [...core.shared].sort());
-        assert.deepEqual(memory.personal.sort(), [...core.personal].sort());
+        for (const scope of ["shared", "personal"] as const) {
+          const expected = [...core[scope]].sort();
+          assert.deepEqual(memory[scope].sort(), expected);
+          const { entries } = await run(["memory", "list", "--scope", scope]);
+          assert.deepEqual(entries?.map(({ text }) => text).sort(), expected);
+        }
       }
-      if (tool) files.push(runTool(workspace, turn, tool));
+      if (tool) await runTool(run, tool);
     },
     async handle(req: Request) {
       const { pathname } = new URL(req.url);
       if (pathname === `${root}/fs/file` || pathname === `${root}/fs/files`)
         return fs(req, pathname.endsWith("/files"));
       if (pathname === `${root}/prompt`) {
-        const { accessMode, mode, harness, sessionId, content, thinkingLevel } = await req
-          .clone()
-          .json();
+        const { accessMode, mode, harness, sessionId, content, thinkingLevel, contextWindow } =
+          await req.clone().json();
         if (accessMode === "full_access") return;
         assert.deepEqual(
-          [mode, harness, accessMode, thinkingLevel],
-          ["agent", "cohub", "read_only", "low"],
+          [mode, harness, accessMode, thinkingLevel, contextWindow],
+          ["agent", "cohub", "read_only", "low", 100_000],
         );
         const owner = db.select().from(assistants).get()!;
         assert.equal(sessionId, owner.memorySessionId);
@@ -204,17 +189,17 @@ export function agentMemoryFixture({
         const step = expectedPasses.get(payload.user);
         assert.ok(step, "Unexpected memory pass");
         expectedPasses.delete(step.task);
-        assert.deepEqual(payload, {
-          user: step.task,
-          ...(step.core?.personal.length &&
-            "personal" in payload && { personal: step.core.personal }),
-        });
+        const personal = [...(step.core?.personal ?? [])];
+        if (step.tool?.action === "learn") personal.unshift(step.tool.text);
+        assert.deepEqual(payload, { user: step.task, ...(personal.length && { personal }) });
         const session = { id: sessionId, spaceId, userUuid };
         const turn = {
           id: crypto.randomUUID(),
           sessionId,
           userUuid,
           userText,
+          userContent: content,
+          meta: { mode, harness, accessMode },
           sequence: turns.size + 1,
           status: "completed",
           executionKind: "agent",

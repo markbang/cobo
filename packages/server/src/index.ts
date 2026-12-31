@@ -17,6 +17,8 @@ import { changeAgentMemory, refreshAgentMemory } from "./agent-memory";
 import { openArtifact } from "./artifacts";
 import { readViewer, updatePreferences } from "./auth";
 import { callback } from "./callbacks";
+import { agentWebhook, setupAutomation } from "./cli/automation";
+import { cliCallback } from "./cli/router";
 import { MemoryFiles } from "./cohub/fake";
 import { outputFilter } from "./cohub/output";
 import { artifacts, loops, messages, notifications } from "./db";
@@ -105,7 +107,7 @@ export function createApiRuntime(env: Environment = process.env) {
 
   function product(
     work: (ctx: Workspace, c: Context) => unknown,
-    options: RunOptions & { sameOrigin?: boolean } = {},
+    options: RunOptions & { sameOrigin?: boolean; agentConsent?: boolean } = {},
   ) {
     return async (c: Context) => {
       const req = c.req.raw;
@@ -113,36 +115,38 @@ export function createApiRuntime(env: Environment = process.env) {
       const site = req.headers.get("sec-fetch-site");
       if ((source && source !== auth.origin) || site === "cross-site") fail("forbidden");
       if (
-        (options.existingOnly || options.sameOrigin) &&
+        (options.existingOnly || options.sameOrigin || options.agentConsent) &&
         (source !== auth.origin || (site && site !== "same-origin"))
       )
         fail("forbidden");
       const principal = await auth.readPrincipal(req);
       if (!principal) fail("unauthorized");
+      if (options.agentConsent && req.headers.get("x-cobo-allow-agent") !== principal.userId)
+        fail("forbidden");
       const value = await service.run(principal, (ctx) => work(ctx, c), options);
       return value instanceof Response ? value : c.json(value);
     };
   }
+  async function prepareAgent(ctx: Workspace) {
+    if (auth.integration !== "agent") return;
+    if (!ctx.space.prepareAgent) fail("forbidden");
+    const active = ctx.feed.snapshot().thread.filter((item) => item.status === "streaming");
+    if (active.some((item) => item.botId === ctx.botId)) fail("conflict");
+    await ctx.space.prepareAgent(
+      ctx.mainSessionId,
+      env.COBO_PLATFORM_MOD_SPACE_ID!.trim(),
+      !!active.length,
+    );
+    await setupAutomation(ctx);
+    await refreshAgentMemory(ctx);
+  }
+  const agentOptions = { agentConsent: auth.integration === "agent" };
   async function submit(ctx: Workspace, c: Context, input: string | InteractionAction) {
-    const consent = c.req.header("x-cobo-allow-agent");
     if (auth.integration === "agent") {
-      if (
-        consent !== ctx.userId ||
-        c.req.header("origin") !== auth.origin ||
-        !ctx.space.prepareAgent
-      )
-        fail("forbidden");
       if (typeof input !== "string") cardFor(ctx, input.messageId, input.blockId);
-      const active = ctx.feed.snapshot().thread.filter((item) => item.status === "streaming");
-      if (active.some((item) => item.botId === ctx.botId)) fail("conflict");
-      await ctx.space.prepareAgent(
-        ctx.mainSessionId,
-        env.COBO_PLATFORM_MOD_SPACE_ID!.trim(),
-        !!active.length,
-      );
-      await refreshAgentMemory(ctx);
+      await prepareAgent(ctx);
     } else {
-      if (consent !== undefined) fail("conflict");
+      if (c.req.header("x-cobo-allow-agent") !== undefined) fail("conflict");
       if (auth.direct) await ctx.space.checkSession(ctx.mainSessionId);
     }
     return send(ctx, input);
@@ -190,14 +194,14 @@ export function createApiRuntime(env: Environment = process.env) {
         return ctx.feed.snapshot();
       }
       return submit(ctx, c, text);
-    }),
+    }, agentOptions),
   );
   app.post(
     "/interactions",
     product(async (ctx, c) => {
       const action = await body(c.req.raw, InteractionAction);
       return submit(owner(ctx, messages, action.messageId), c, action);
-    }),
+    }, agentOptions),
   );
   app.patch(
     "/preferences",
@@ -223,6 +227,9 @@ export function createApiRuntime(env: Environment = process.env) {
   );
   const runtime = { app, service, close: () => service.close() };
   if (auth.integration === "agent") {
+    app.post("/internal/cli/:action", async (c) =>
+      c.json(await cliCallback(service, c.req.raw, c.req.param("action"), env)),
+    );
     app.post(
       "/messages/:id/recheck",
       product(
@@ -266,41 +273,50 @@ export function createApiRuntime(env: Environment = process.env) {
       product((ctx, c) => memory(ctx, scope(c), id(c)), memoryOptions),
     );
   }
-  if (auth.direct) return runtime;
+  const webhook = auth.integration === "agent" ? agentWebhook : acceptWebhook;
   app.post("/webhooks/triggers/:triggerId", async (c) => {
-    await acceptWebhook(service, c.req.raw, parse(ProductId, c.req.param("triggerId")));
+    await webhook(service, c.req.raw, parse(ProductId, c.req.param("triggerId")));
     return c.json({ ok: true }, 202);
   });
-  app.post("/internal/agent/:route", async (c) =>
-    c.json(await callback(service, c.req.raw, c.req.param("route"))),
-  );
+  if (auth.integration === "full") {
+    app.post("/internal/agent/:route", async (c) =>
+      c.json(await callback(service, c.req.raw, c.req.param("route"))),
+    );
+  }
   app.post(
     "/loops",
     product(async (ctx, c) => {
       const input = await body(c.req.raw, CreateLoop);
       publicFields(ctx, { title: input.title });
-      await createLoop(forBot(ctx, input.botId ?? "cos"), input);
+      const bot = forBot(ctx, input.botId ?? "cos");
+      await prepareAgent(bot);
+      await createLoop(bot, input);
       return ctx.feed.publish();
-    }),
+    }, agentOptions),
   );
   app.post(
     "/loops/:id/run",
-    product((ctx, c) => runLoop(owner(ctx, loops, id(c)), id(c))),
+    product(async (ctx, c) => {
+      const bot = owner(ctx, loops, id(c));
+      await prepareAgent(bot);
+      return runLoop(bot, id(c));
+    }, agentOptions),
   );
   app.post(
     "/loops/:id/webhook",
-    product((ctx, c) => webhookConfig(owner(ctx, loops, id(c)), id(c))),
+    product((ctx, c) => webhookConfig(owner(ctx, loops, id(c)), id(c)), {
+      existingOnly: auth.integration === "agent",
+    }),
   );
   app.patch(
     "/loops/:id",
     product(async (ctx, c) => {
-      await updateLoop(
-        owner(ctx, loops, id(c)),
-        id(c),
-        (await body(c.req.raw, UpdateLoop)).enabled,
-      );
+      const bot = owner(ctx, loops, id(c));
+      const { enabled } = await body(c.req.raw, UpdateLoop);
+      if (enabled) await prepareAgent(bot);
+      await updateLoop(bot, id(c), enabled);
       return ctx.feed.publish();
-    }),
+    }, agentOptions),
   );
   return runtime;
 }

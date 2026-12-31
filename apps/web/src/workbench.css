@@ -398,10 +398,19 @@ nav button:last-child {
 .user {
   align-self: flex-end;
   max-inline-size: 85%;
+}
+.user .bubble {
+  inline-size: fit-content;
+  margin-inline-start: auto;
   background: var(--soft);
   border-radius: 21px 21px 6px 21px;
   white-space: pre-wrap;
   padding: 12px 18px;
+}
+.user [role="alert"] {
+  margin-block-start: 6px;
+  text-align: end;
+  text-wrap: balance;
 }
 .assistant {
   display: grid;
@@ -423,7 +432,7 @@ nav button:last-child {
   flex: none;
   margin-inline-start: 4px;
 }
-.thinking {
+.assistant .thinking {
   letter-spacing: 0.28em;
   color: var(--accent);
 }
@@ -673,7 +682,7 @@ dialog textarea {
   .opening {
     padding-block-end: 8dvh;
   }
-  .user {
+  .user .bubble {
     padding: 10px 15px;
   }
   .decision {
@@ -721,8 +730,9 @@ dialog textarea {
   .spin {
     animation: rotate 1.4s linear infinite;
   }
-  .thinking,
-  .working::before {
+  .assistant .thinking,
+  .status.thinking::before,
+  .status.working::before {
     animation: breathe 1.4s ease-in-out infinite alternate;
   }
   .toggle span {

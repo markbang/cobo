@@ -66,6 +66,11 @@
   border: 2px solid var(--paper);
   border-radius: 50%;
 }
+.portrait[data-state="waiting"]::after,
+.status.waiting::before {
+  border-radius: 2px;
+  rotate: 45deg;
+}
 .portrait[data-state="error"]::after {
   background: var(--danger);
 }

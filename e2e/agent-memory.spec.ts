@@ -7,6 +7,7 @@ import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import type { WorkbenchSnapshot } from "../packages/protocol/src";
+import { createCoboClient } from "../packages/sdk/src";
 import type { MemoryStep } from "../packages/server/test/agent-memory-fixture";
 
 const button = (root: Page | Locator, name: string) =>
@@ -15,7 +16,7 @@ const first = "我喜欢先看结论";
 const second = "我习惯上午开会";
 const fresh = "我偏好下午写作";
 const personal = "复盘先列风险";
-type Step = MemoryStep & { answer: string };
+type Step = MemoryStep & { answer: string; expectedAnswer?: string };
 const edits: Step[] = [
   {
     task: `团队共享：请记住：${first}。团队共享：${second}。`,
@@ -75,7 +76,75 @@ async function start(script: Step[], legacy = false) {
   return { dir, db, server, disk };
 }
 
-test("a scheduling question gets one direct reply while a silent pass saves the routine for the next turn", async ({
+const privateData =
+  /PRIVATE_|Memory pass:|(?:space|session|turn|worker)Id|old-cos|old-pm|personal-alice|cobo\.json|COHUB_|\.cohub|\.agents|\/workspace\/|\/mods\//i;
+
+async function send(page: Page, { task, answer, expectedAnswer = answer, tool }: Step) {
+  const origin = new URL(page.url()).origin;
+  await page.getByRole("textbox", { name: "消息" }).fill(task);
+  const sent = page.waitForResponse(`${origin}/api/messages`);
+  await button(page, "发送").click();
+  const response = await sent;
+  expect(response.ok()).toBe(true);
+  const initial: WorkbenchSnapshot = await response.json();
+  const index = initial.thread.length - 1;
+  const user = initial.thread[index];
+  expect(initial.agent).toBe(true);
+  expect(user).toMatchObject({
+    role: "user",
+    botId: "cos",
+    status: "streaming",
+    parts: [{ type: "markdown", text: task }],
+  });
+  expect(JSON.stringify(initial)).not.toMatch(privateData);
+
+  // Replay from the POST cursor to inspect even transient frames without refreshing the panel.
+  const client = createCoboClient({ origin });
+  const reply = {
+    role: "assistant",
+    botId: "cos",
+    status: "complete",
+    parts: [{ type: "markdown", text: expectedAnswer }],
+  };
+  let cursor = initial.cursor;
+  let delivered = false;
+  let completed = false;
+  for await (const state of client.watch(initial, AbortSignal.timeout(10_000))) {
+    expect(state.cursor).toBe(++cursor);
+    expect(state.notifications).toEqual([]);
+    expect(JSON.stringify(state)).not.toMatch(privateData);
+    const current = state.thread[index];
+    const replies = state.thread.slice(index + 1);
+    expect(current).toMatchObject({ id: user.id, role: "user", parts: user.parts });
+    if (replies.length) {
+      expect(replies).toMatchObject([reply]);
+      if (tool) {
+        const entries = state.memory.filter((entry) => entry.text === tool.text);
+        if (tool.action === "forget") expect(entries).toEqual([]);
+        else {
+          expect(entries).toHaveLength(1);
+          expect(entries[0].botId).toBe(tool.action === "learn" ? "cos" : undefined);
+        }
+      }
+      if (current.status === "streaming") delivered = true;
+    }
+    if (current.status === "complete") {
+      expect(replies).toMatchObject([reply]);
+      completed = true;
+      break;
+    }
+    expect(current.status).toBe("streaming");
+  }
+  expect({ delivered, completed }).toEqual({ delivered: true, completed: true });
+  const messages = page.locator(".messages");
+  await expect(messages.locator("article.assistant").last().locator(".prose")).toHaveText(
+    expectedAnswer,
+  );
+  await expect(messages).not.toContainText(privateData);
+  await expect(messages.getByRole("link", { name: /^下载 / })).toHaveCount(0);
+}
+
+test("a scheduling question gets one CLI reply while a silent pass saves the routine for the next turn", async ({
   page,
 }) => {
   const routine = "我每周三下午固定带团队复盘";
@@ -84,9 +153,13 @@ test("a scheduling question gets one direct reply while a silent pass saves the 
     answer: "周一对齐目标，周三下午团队复盘，周五验收。",
     pass: [{ scope: "personal", text: routine }],
   };
+  const clientHours = "我习惯下午见客户";
+  const suggestion = "周三下午有团队复盘，建议改约周四。";
   const followUp: Step = {
-    task: "周三下午适合约客户吗？",
-    answer: "周三下午有团队复盘，建议改约周四。",
+    task: `${clientHours}。周三下午适合约客户吗？`,
+    answer: `记住了。${suggestion}`,
+    expectedAnswer: suggestion,
+    tool: { action: "learn", text: clientHours },
     core: { shared: [], personal: [routine] },
   };
   const { dir, server, disk } = await start([question, followUp]);
@@ -102,14 +175,9 @@ test("a scheduling question gets one direct reply while a silent pass saves the 
     await page.goto(origin);
     expect((await events).headers()["content-type"]).toContain("text/event-stream");
     const replies = page.locator(".messages article.assistant");
-    async function send({ task, answer }: Step) {
-      await page.getByRole("textbox", { name: "消息" }).fill(task);
-      await button(page, "发送").click();
-      await expect(replies.last().locator(".prose")).toHaveText(answer);
-      await expect(page.getByRole("dialog")).toHaveCount(0);
-      expect(dialogs).toEqual([expect.stringMatching(/^允许所有成员在你的专属工作区执行命令/)]);
-    }
-    await send(question);
+    await send(page, question);
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    expect(dialogs).toEqual([expect.stringMatching(/^允许所有成员在你的专属工作区执行命令/)]);
     await expect(replies).toHaveCount(1);
     expect((await disk("cos")).entries).toEqual([]);
     await button(page, "记忆").click();
@@ -126,7 +194,16 @@ test("a scheduling question gets one direct reply while a silent pass saves the 
     await button(drawer, "关闭").click();
     await expect(replies).toHaveCount(1);
     await expect(replies.locator(".prose")).toHaveText([question.answer]);
-    await send(followUp);
+    await send(page, followUp);
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    expect(dialogs).toHaveLength(1);
+    expect((await disk("cos")).entries).toMatchObject([{ text: routine }, { text: clientHours }]);
+    expect((await disk()).entries).toEqual([]);
+    await button(page, "记忆").click();
+    await drawer.getByRole("radio", { name: /CoS/ }).check();
+    await expect(drawer.getByRole("article").filter({ hasText: clientHours })).toBeVisible();
+    expect(requests).not.toContain("/api/workbench");
+    await button(drawer, "关闭").click();
     await expect(replies).toHaveCount(2);
     await expect(page.locator(".messages")).not.toContainText(
       /记忆|记住|已保存|Memory pass:|cobo\.json/,
@@ -140,10 +217,16 @@ test("a scheduling question gets one direct reply while a silent pass saves the 
       state.thread.filter(({ role }) => role === "assistant").map(({ parts }) => parts),
     ).toEqual([
       [{ type: "markdown", text: question.answer }],
-      [{ type: "markdown", text: followUp.answer }],
+      [{ type: "markdown", text: suggestion }],
     ]);
+    expect(state.thread.every((item) => item.status === "complete")).toBe(true);
+    expect(JSON.stringify(state)).not.toMatch(privateData);
+    expect(state.notifications).toEqual([]);
     expect(state.artifacts).toEqual([]);
-    expect(state.memory).toMatchObject([{ botId: "cos", text: routine }]);
+    expect(state.memory).toMatchObject([
+      { botId: "cos", text: routine },
+      { botId: "cos", text: clientHours },
+    ]);
     expect(await page.pageErrors()).toEqual([]);
   } finally {
     server.kill();
@@ -196,20 +279,12 @@ test("legacy Agent chats upgrade in place; CLI and read-only passes update open 
       await button(note(text), "确认忘记").click();
       await expect(note(text)).toHaveCount(0);
     }
-    async function send({ task, answer }: (typeof edits)[number]) {
-      await page.getByRole("textbox", { name: "消息" }).fill(task);
-      await button(page, "发送").click();
-      await expect(messages.locator("article.assistant").last().locator(".prose")).toHaveText(
-        answer,
-      );
-      await expect(messages.getByRole("link", { name: /^下载 / })).toHaveCount(0);
-    }
 
     let refreshes = 0;
     page.on("request", (request) => {
       if (new URL(request.url()).pathname === "/api/workbench") refreshes++;
     });
-    await send(edits[0]);
+    await send(page, edits[0]);
     await open();
     await expect(note(first)).toBeVisible();
     await expect(note(second)).toHaveCount(0);
@@ -244,16 +319,19 @@ test("legacy Agent chats upgrade in place; CLI and read-only passes update open 
     await expect(note(second)).toBeVisible();
     await drawer.getByRole("radio", { name: /PM/ }).check();
     await expect(note(personal)).toHaveCount(0);
+    const pmNote = "项目复盘先核对里程碑";
+    await save(pmNote);
+    expect((await disk("pm")).entries).toMatchObject([{ text: pmNote }]);
     await close();
     await button(page, "CoS").click();
 
-    await send(edits[1]);
-    await send(edits[2]);
+    await send(page, edits[1]);
+    await send(page, edits[2]);
     await open();
     await expect(note(first)).toHaveCount(0);
     await forget(second);
     await close();
-    await send(edits[3]);
+    await send(page, edits[3]);
     await open();
     await expect(note(fresh)).toBeVisible();
     await expect(drawer.getByRole("article")).toHaveCount(1);
@@ -262,7 +340,13 @@ test("legacy Agent chats upgrade in place; CLI and read-only passes update open 
     expect(JSON.stringify(shared)).not.toContain(first);
     expect(JSON.stringify(shared)).not.toContain(second);
     await own();
+    await expect(note(pmNote)).toHaveCount(0);
     await forget(personal);
+    await close();
+    await button(page, "PM").click();
+    await open();
+    await drawer.getByRole("radio", { name: /PM/ }).check();
+    await forget(pmNote);
     await page.reload();
     await open();
     await expect(note(fresh)).toBeVisible();
@@ -280,9 +364,7 @@ test("legacy Agent chats upgrade in place; CLI and read-only passes update open 
     );
     expect(state.artifacts).toEqual([]);
     expect(state.memory).toMatchObject([{ text: fresh }]);
-    expect(JSON.stringify(state)).not.toMatch(
-      /Memory pass:|memorySessionId|old-cos|old-pm|cobo\.json/,
-    );
+    expect(JSON.stringify(state)).not.toMatch(privateData);
     expect(await page.pageErrors()).toEqual([]);
   } finally {
     server.kill();

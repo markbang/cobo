@@ -2,11 +2,10 @@ import type {
   BotHandoff,
   BotProfile,
   CreateBot,
-  ThreadItem,
   UpdateBot,
   WorkbenchSnapshot,
 } from "@cobo/protocol";
-import { agentState, translator, type Locale } from "./model";
+import { agentState, streamStates, translator, type Locale } from "./model";
 
 export type Member = Pick<
   BotProfile,
@@ -32,19 +31,13 @@ export function teamMembers(snapshot: WorkbenchSnapshot): Member[] {
       },
     ];
   }
-  const active = new Set<string>();
-  const streams = new Map<string, ThreadItem>();
-  for (const message of thread) {
-    const slug = message.botId ?? "cos";
-    active.add(slug);
-    if (message.status === "streaming") streams.set(slug, message);
-  }
+  const active = new Set(thread.map((item) => item.botId ?? "cos"));
+  const streams = streamStates(thread);
   for (const job of snapshot.handoffs ?? []) {
     active.add(job.fromBotId);
     active.add(job.toBotId);
   }
   return bots.map(({ slug, name, role, avatar, starters, pendingCount, isPrimary, status }) => {
-    const message = streams.get(slug);
     // Deltas update message parts without refreshing the roster.
     return {
       slug,
@@ -55,7 +48,7 @@ export function teamMembers(snapshot: WorkbenchSnapshot): Member[] {
       pendingCount,
       isPrimary,
       active: active.has(slug),
-      status: message ? (message.parts.length ? "working" : "thinking") : status,
+      status: status === "working" ? status : (streams.get(slug) ?? status),
     };
   });
 }

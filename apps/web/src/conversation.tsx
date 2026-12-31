@@ -60,6 +60,26 @@ function Message({
   bot: Member;
 }) {
   const { t, locale, snapshot } = useCobo();
+  if (item.role === "user") {
+    return (
+      <article className="user">
+        <div className="bubble">
+          {item.parts.map((part, index) =>
+            part.type === "markdown" ? <p key={index}>{part.text}</p> : null,
+          )}
+        </div>
+        {item.status === "failed" && (
+          <p role="alert">
+            {t(
+              "任务中断，请先核对进度再重试。",
+              "Task interrupted. Check progress before retrying.",
+            )}
+          </p>
+        )}
+      </article>
+    );
+  }
+  if (snapshot!.agent && item.status !== "failed" && !item.parts.length) return null;
   const grouped =
     previous &&
     "role" in previous &&
@@ -70,10 +90,10 @@ function Message({
   const date = new Date(item.createdAt);
   return (
     <article
-      className={grouped ? "assistant artifact-continuation" : item.role}
+      className={grouped ? "assistant artifact-continuation" : "assistant"}
       aria-label={grouped ? bot.name : undefined}
     >
-      {item.role === "assistant" && !grouped && (
+      {!grouped && (
         <div className="byline">
           <BotAvatar preset={bot.avatar} size={26} />
           <strong>{bot.name}</strong>
@@ -95,8 +115,6 @@ function Message({
             blockId={part.blockId}
             spec={part.spec}
           />
-        ) : item.role === "user" ? (
-          <p key={index}>{part.text}</p>
         ) : (
           <Prose
             key={index}
@@ -105,17 +123,11 @@ function Message({
           />
         ),
       )}
-      {streaming &&
-        !item.parts.length &&
-        (snapshot!.agent ? (
-          <span className="muted" role="status">
-            {t("正在执行任务…", "Working on your task…")}
-          </span>
-        ) : (
-          <span className="thinking" aria-hidden="true">
-            •••
-          </span>
-        ))}
+      {streaming && !item.parts.length && (
+        <span className="thinking" aria-hidden="true">
+          •••
+        </span>
+      )}
       {item.status === "failed" &&
         (snapshot!.agent && item.canRecheck ? (
           <Recheck messageId={item.id} />

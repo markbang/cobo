@@ -1,0 +1,369 @@
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import {
+  chmodSync,
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { CreateBot, UpdateBot } from "../../protocol/src";
+
+const home = mkdtempSync(join(tmpdir(), "cobo-path-"));
+const mod = join(home, "Mod's files");
+const setup = join(mod, ".cohub/setup.sh");
+const bin = join(home, ".local/bin");
+const env = { PATH: `${bin}:${process.env.PATH}`, HOME: home };
+const calls: { action: string; deliveryKey: string; payload: object }[] = [];
+const responses: Response[] = [];
+const server = Bun.serve({
+  hostname: "127.0.0.1",
+  port: 0,
+  async fetch(request) {
+    const action = new URL(request.url).pathname.match(/^\/api\/internal\/cli\/([a-z-]+)$/)?.[1];
+    if (
+      !action ||
+      request.method !== "POST" ||
+      request.headers.get("content-type") !== "application/json" ||
+      request.headers.get("authorization") !== "Bearer fixture"
+    )
+      return new Response(null, { status: 400 });
+    const body = (await request.json()) as { deliveryKey: string; payload: object };
+    calls.push({ action, ...body });
+    return responses.shift() ?? Response.json({ received: action });
+  },
+});
+
+afterAll(() => {
+  server.stop(true);
+  rmSync(home, { recursive: true, force: true });
+});
+
+function install() {
+  const result = Bun.spawnSync(["/bin/bash", setup], { cwd: home, env });
+  expect(result.stderr.toString()).toBe("");
+  expect(result.exitCode).toBe(0);
+}
+
+beforeAll(() => {
+  cpSync(join(import.meta.dir, "../platform-mod"), mod, { recursive: true });
+  writeFileSync(
+    join(mod, "tools/origin.ts"),
+    `export const origin = ${JSON.stringify(server.url.origin)};`,
+  );
+  chmodSync(setup, 0o444);
+  chmodSync(join(mod, "tools/cli.ts"), 0o444);
+  install();
+});
+
+async function cli(args: string[], stdin = "", extra: Record<string, string> = {}) {
+  const child = Bun.spawn(["/bin/sh", "-c", 'exec cobo "$@"', "sh", ...args], {
+    cwd: home,
+    env: { ...env, COHUB_EXECUTION_TOKEN: "fixture", COBO_ORIGIN: "http://127.0.0.1:1", ...extra },
+    stdin: new Blob([stdin]),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [code, out, err] = await Promise.all([
+    child.exited,
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ]);
+  return { code, out, err };
+}
+
+async function submit(
+  args: string[],
+  action: string,
+  payload: object,
+  stdin = "",
+  hook?: Record<string, string>,
+) {
+  const count = calls.length;
+  const result = await cli(args, stdin, hook);
+  expect(result).toEqual({ code: 0, out: `${JSON.stringify({ received: action })}\n`, err: "" });
+  expect(calls).toHaveLength(count + 1);
+  expect(calls[count]).toEqual({
+    action,
+    payload,
+    deliveryKey: hook?.COHUB_HOOK_EVENT_ID ?? expect.stringMatching(/^[a-f0-9-]{36}$/),
+  });
+}
+
+test("read-only Mod installs an executable on PATH, survives repeat setup and supports offline help", async () => {
+  const target = join(bin, "cobo");
+  const before = statSync(target);
+  install();
+  expect(statSync(target).ino).toBe(before.ino);
+  chmodSync(target, 0o644);
+  install();
+  const where = Bun.spawnSync(["/bin/sh", "-c", "command -v cobo"], { env });
+  expect(where.stdout.toString().trim()).toBe(target);
+  const offline = { COHUB_EXECUTION_TOKEN: "" };
+  const result = await cli(["--help"], "", offline);
+  expect(result.code).toBe(0);
+  expect(result.err).toBe("");
+  for (const command of [
+    "say",
+    "card",
+    "wake",
+    "preferences set",
+    "loop create",
+    "notification read",
+    "worker steer",
+  ])
+    expect(result.out).toContain(`cobo ${command}`);
+  expect((await cli(["memory", "--help"], "", offline)).out).toContain("cobo memory forget");
+  const help = await cli(["bot", "create", "--help"], "", offline);
+  expect(help.out).toContain("antiJobs");
+  expect(help.out).not.toContain("bot update");
+  expect((await cli(["say", "hello"], "", offline)).err).toContain("missing_execution_token");
+});
+
+test("both Bot help examples specify ownership, exclusions and a handoff destination", async () => {
+  for (const operation of ["create", "update"]) {
+    const { out } = await cli(["bot", operation, "--help"], "", { COHUB_EXECUTION_TOKEN: "" });
+    const example = out.match(/cobo bot (?:create|update pm) '(\{.*\})'/)?.[1];
+    const schema = operation === "create" ? CreateBot : UpdateBot;
+    const profile = schema.parse(JSON.parse(example ?? "null"));
+    expect(profile.role).toBeTruthy();
+    expect(profile.instructions).toBeTruthy();
+    expect(profile.antiJobs).toMatch(/Do not .+ to cos\./);
+  }
+});
+
+test("setup leaves unrelated commands and symlinks alone", () => {
+  for (const linked of [false, true]) {
+    const dir = mkdtempSync(join(home, "other-"));
+    const target = join(dir, ".local/bin/cobo");
+    mkdirSync(join(dir, ".local/bin"), { recursive: true });
+    if (linked) symlinkSync(join(bin, "cobo"), target);
+    else writeFileSync(target, "user command");
+    const previous = readFileSync(target, "utf8");
+    const result = Bun.spawnSync(["/bin/bash", setup], { env: { ...env, HOME: dir } });
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stderr.toString()).toContain("Move the existing");
+    expect(readFileSync(target, "utf8")).toBe(previous);
+  }
+});
+
+test("a quoted message and a stdin card use only the pinned route and return JSON receipts", async () => {
+  const message = "中文 ' `echo test` $HOME\n**Markdown**";
+  await submit(["say", message], "say", { text: message });
+  await submit(["say"], "say", { text: message }, `${message}\n`);
+  expect(calls.at(-1)?.deliveryKey).not.toBe(calls.at(-2)?.deliveryKey);
+  await submit(["say", "--", "--help"], "say", { text: "--help" });
+  const spec = {
+    version: 1,
+    fallback: "Ship? Yes",
+    component: { kind: "decision", title: "Ship?", options: [{ id: "yes", label: "Yes" }] },
+  };
+  await submit(["card", "-"], "card", { spec }, JSON.stringify(spec));
+  await submit(["inbox"], "inbox", {});
+  const path = "bots/pm/deliverables/ed27decf-47fa-40f1-bc68-500777777777/周报.csv";
+  await submit(["artifact", path], "artifact", { path });
+  await submit(["artifact", "list"], "artifact-list", {});
+});
+
+test("workbench JSON and scoped memory commands map to distinct operations", async () => {
+  const bot = {
+    slug: "pm",
+    name: "PM",
+    role: "Projects",
+    instructions: "Plan",
+    antiJobs: "Do not deploy",
+    avatar: "pm",
+  };
+  await submit(["bot", "list"], "bot-list", {});
+  await submit(["bot", "create", JSON.stringify(bot)], "bot-create", bot);
+  await submit(
+    ["bot", "update", "pm"],
+    "bot-update",
+    { slug: "pm", patch: { name: "Plan" } },
+    '{"name":"Plan"}',
+  );
+  await submit(["preferences", "get"], "preferences-get", {});
+  await submit(["preferences", "set", '{"notifications":false}'], "preferences-set", {
+    notifications: false,
+  });
+  await submit(["memory", "list"], "memory", { action: "list", scope: "personal" });
+  await submit(["memory", "learn", "我喜欢茶。"], "memory", {
+    action: "learn",
+    scope: "personal",
+    text: "我喜欢茶",
+  });
+  await submit(["memory", "remember", "--scope", "shared", "Green"], "memory", {
+    action: "remember",
+    scope: "shared",
+    text: "Green",
+  });
+  await submit(["memory", "edit", "abc", "Tea"], "memory", {
+    action: "edit",
+    scope: "personal",
+    id: "abc",
+    text: "Tea",
+  });
+  await submit(["memory", "forget", "abc", "--scope", "shared"], "memory", {
+    action: "forget",
+    scope: "shared",
+    id: "abc",
+  });
+  await submit(["memory", "log", "Done"], "memory", {
+    action: "log",
+    scope: "personal",
+    text: "Done",
+  });
+});
+
+test("team delegation and private worker controls carry only product identifiers", async () => {
+  await submit(["tell", "pm", "Plan", "--context", "Today"], "tell", {
+    toBotId: "pm",
+    goal: "Plan",
+    context: "Today",
+  });
+  await submit(["steer", "h1", "Stop"], "steer", { handoffId: "h1", text: "Stop" });
+  await submit(["report", "h1", "Done", "--artifact", "a1", "--artifact", "a2"], "report", {
+    handoffId: "h1",
+    report: "Done",
+    artifactIds: ["a1", "a2"],
+  });
+  await submit(
+    [
+      "spawn",
+      "--model",
+      "gpt-6.3-astra",
+      "--provider",
+      "test",
+      "--thinking-level",
+      "high",
+      "--context-window",
+      "400000",
+    ],
+    "spawn",
+    {
+      task: "Review",
+      model: "gpt-6.3-astra",
+      provider: "test",
+      thinkingLevel: "high",
+      contextWindow: 400000,
+    },
+    "Review",
+  );
+  await submit(["worker", "list"], "worker-list", {});
+  await submit(["worker", "get", "w1"], "worker-get", { workerId: "w1" });
+  await submit(["worker", "steer", "w1", "Stop"], "worker-steer", { workerId: "w1", text: "Stop" });
+  await submit(["wake", "Done"], "wake", { report: "Done" });
+});
+
+test("automation commands send typed switches and normalized platform events with stable event keys", async () => {
+  const loop = { title: "Updates", trigger: { kind: "change", source: "memory" } };
+  await submit(["loop", "list"], "loop-list", {});
+  await submit(["loop", "create", JSON.stringify(loop)], "loop-create", loop);
+  await submit(["loop", "enable", "l1"], "loop-update", { id: "l1", enabled: true });
+  await submit(["loop", "disable", "l1"], "loop-update", { id: "l1", enabled: false });
+  await submit(["loop", "run", "l1"], "loop-run", { id: "l1" });
+  await submit(["loop", "webhook", "l1"], "loop-webhook", { id: "l1" });
+  await submit(["notify", "OK", "--delivery", "silent", "--collapse-key", "key"], "notify", {
+    title: "OK",
+    delivery: "silent",
+    collapseKey: "key",
+  });
+  await submit(["notification", "list"], "notification-list", {});
+  await submit(["notification", "read", "n1"], "notification-read", { id: "n1" });
+  const event = { eventId: "event1", eventType: "space.fs.changed", hookPath: "trigger.yml" };
+  await submit(
+    ["hook", "fs"],
+    "hook-fs",
+    { ...event, paths: ["a", "b"], kinds: ["write"], changeCount: 2 },
+    "",
+    {
+      COHUB_HOOK_EVENT_ID: event.eventId,
+      COHUB_HOOK_EVENT_TYPE: event.eventType,
+      COHUB_HOOK_PATH: event.hookPath,
+      COHUB_HOOK_FS_PATHS: "a\nb\n",
+      COHUB_HOOK_FS_KINDS: '["write"]',
+      COHUB_HOOK_FS_CHANGE_COUNT: "2",
+    },
+  );
+  await submit(
+    ["hook", "webhook"],
+    "hook-webhook",
+    { eventId: "event2", eventType: "webhook", webhookName: "check", body: { value: 1 } },
+    "",
+    {
+      COHUB_HOOK_EVENT_ID: "event2",
+      COHUB_HOOK_EVENT_TYPE: "webhook",
+      COHUB_HOOK_WEBHOOK_NAME: "check",
+      COHUB_HOOK_WEBHOOK_BODY: '{"value":1}',
+    },
+  );
+  await submit(
+    ["hook", "settled"],
+    "hook-settled",
+    { eventId: "event3", eventType: "session.turn.finalized", sessionId: "s", turnId: "t" },
+    "",
+    {
+      COHUB_HOOK_EVENT_ID: "event3",
+      COHUB_HOOK_EVENT_TYPE: "session.turn.finalized",
+      COHUB_HOOK_SESSION_ID: "s",
+      COHUB_HOOK_TURN_ID: "t",
+    },
+  );
+});
+
+test("invalid arguments, unsafe evidence and worker target overrides fail before sending", async () => {
+  const count = calls.length;
+  for (const args of [
+    ["say"],
+    ["say", "a", "b"],
+    ["card", "[1]"],
+    ["bot", "create", "not-json"],
+    ["worker", "get"],
+    ["wake", "Done", "--session", "other"],
+    ["spawn", "a", "--context-window", "1.2"],
+    ["spawn", "a", "--model", "one", "--model", "two"],
+    ["memory", "learn", "我喜欢茶，别记下来"],
+    ["memory", "learn", "--scope", "shared", "Tea"],
+    ["memory", "remember", "password=fixture"],
+    ["hook", "fs"],
+  ]) {
+    const result = await cli(args);
+    expect(result.code).toBe(1);
+    expect(result.out).toBe("");
+    expect(JSON.parse(result.err).error).toBeTruthy();
+    expect(result.err).not.toContain("fixture");
+  }
+  expect(calls).toHaveLength(count);
+});
+
+test("a transient gateway failure reuses one key; denial, redirects and malformed responses never claim success", async () => {
+  const count = calls.length;
+  responses.push(new Response(null, { status: 503 }));
+  expect((await cli(["say", "Once"])).code).toBe(0);
+  expect(calls).toHaveLength(count + 2);
+  expect(calls[count]).toEqual(calls[count + 1]);
+  responses.push(
+    Response.json({ error: "fixture" }, { status: 403 }),
+    Response.redirect(`${server.url.origin}/api/internal/cli/say`, 307),
+    Response.json({ error: "fixture" }),
+    new Response("fixture"),
+  );
+  for (const message of [
+    "Only the main chat",
+    "307",
+    "invalid_callback_response",
+    "invalid_callback_response",
+  ]) {
+    const result = await cli(["say", "Once"]);
+    expect(result.code).toBe(1);
+    expect(result.out).toBe("");
+    expect(result.err).toContain(message);
+    expect(result.err).not.toContain("fixture");
+  }
+  expect(calls).toHaveLength(count + 6);
+});

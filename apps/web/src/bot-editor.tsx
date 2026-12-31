@@ -46,6 +46,22 @@ export function BotEditor({ profile, close }: { profile?: BotProfile; close: () 
     instructions: t("工作指令", "Instructions"),
     antiJobs: t("反职责", "What not to do"),
   };
+  const hints: Partial<Record<Field, string>> = {
+    slug: profile
+      ? undefined
+      : t(
+          "2–32 位，小写字母开头，可含数字和短横线，不能以短横线结尾。创建后不可改。",
+          "2–32 lowercase letters, digits or hyphens. Start with a letter, end with a letter or digit. Permanent.",
+        ),
+    role: t(
+      "主要负责什么？例如：校对文稿。",
+      "What do they own? For example, proofreading drafts.",
+    ),
+    antiJobs: t(
+      "不做什么，该转给谁？例如：不排期，交给 PM。",
+      "What should they hand off, and to whom? For example, leave scheduling to PM.",
+    ),
+  };
   const presets = {
     cos: t("琥珀", "Amber"),
     pm: t("天蓝", "Sky"),
@@ -137,13 +153,7 @@ export function BotEditor({ profile, close }: { profile?: BotProfile; close: () 
         const slug = field === "slug";
         const identifier = `${id}-${field}`;
         const warning = invalid?.field === field ? invalid.message : "";
-        const hint =
-          slug && !profile
-            ? t(
-                "2–32 位，小写字母开头，可含数字和短横线，不能以短横线结尾。创建后不可改。",
-                "2–32 lowercase letters, digits or hyphens. Start with a letter, end with a letter or digit. Permanent.",
-              )
-            : "";
+        const hint = hints[field];
         const props = {
           id: identifier,
           name: field,
@@ -182,15 +192,7 @@ export function BotEditor({ profile, close }: { profile?: BotProfile; close: () 
               </p>
             )}
             {field === "instructions" || field === "antiJobs" ? (
-              <textarea
-                {...props}
-                rows={field === "instructions" ? 5 : 3}
-                placeholder={
-                  field === "antiJobs"
-                    ? t("哪些事应交给其他成员？", "What should another teammate handle?")
-                    : undefined
-                }
-              />
+              <textarea {...props} rows={field === "instructions" ? 5 : 3} />
             ) : (
               <input
                 {...props}

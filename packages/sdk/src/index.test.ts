@@ -147,6 +147,48 @@ test("same-origin HTTP actions submit only product data and return validated sna
   ]);
 });
 
+test("loop consent is scoped to the requesting viewer, including bodyless trial runs", async () => {
+  const calls: unknown[] = [];
+  const client = createCoboClient({
+    async fetch(url, request) {
+      const headers = new Headers(request.headers);
+      expect(request.mode).toBe("same-origin");
+      expect(request.credentials).toBe("same-origin");
+      expect(headers.has("origin")).toBe(false);
+      calls.push([
+        request.method,
+        url,
+        headers.get("x-cobo-allow-agent"),
+        headers.get("content-type"),
+        request.body && JSON.parse(String(request.body)),
+      ]);
+      return Response.json(initial);
+    },
+  });
+  const loop = { title: "Review", trigger: { kind: "webhook" } } as const;
+  await client.createLoop(loop, "alice");
+  await client.updateLoop("l", { enabled: false }, "alice");
+  await client.updateLoop("l", { enabled: true }, "alice");
+  await client.runLoop("l", "alice");
+  await client.runLoop("l");
+  await client.createLoop(loop);
+  await client.updateLoop("l", { enabled: false });
+  await expect(client.runLoop("l", "")).rejects.toMatchObject({ code: "invalid_request" });
+  await expect(client.createLoop(loop, "bad/id")).rejects.toMatchObject({
+    code: "invalid_request",
+  });
+  const json = "application/json";
+  expect(calls).toEqual([
+    ["POST", "/api/loops", "alice", json, loop],
+    ["PATCH", "/api/loops/l", "alice", json, { enabled: false }],
+    ["PATCH", "/api/loops/l", "alice", json, { enabled: true }],
+    ["POST", "/api/loops/l/run", "alice", null, undefined],
+    ["POST", "/api/loops/l/run", null, null, undefined],
+    ["POST", "/api/loops", null, json, loop],
+    ["PATCH", "/api/loops/l", null, json, { enabled: false }],
+  ]);
+});
+
 test("team mutations validate snapshots, scoping memory by route and new work by body", async () => {
   const calls: unknown[] = [];
   const client = createCoboClient({

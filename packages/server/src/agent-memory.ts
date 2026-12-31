@@ -121,13 +121,13 @@ async function load(ctx: Workspace, initialize: boolean): Promise<void> {
 
 // Background passes outlive the request lock. Publish reads in order so a slower
 // refresh can never roll the feed back past an edit or forget.
-const pending = new WeakMap<Feed, Promise<void>>();
-async function ordered(feed: Feed, work: () => Promise<void>) {
+const pending = new WeakMap<Feed, Promise<unknown>>();
+async function ordered<T>(feed: Feed, work: () => Promise<T>) {
   const previous = pending.get(feed) ?? Promise.resolve();
   const job = previous.then(work, work);
   pending.set(feed, job);
   try {
-    await job;
+    return await job;
   } finally {
     if (pending.get(feed) === job) pending.delete(feed);
   }
@@ -147,7 +147,7 @@ export function changeAgentMemory(
   op: MemoryOp,
   explicit: boolean,
   expected?: ScopeSnapshot,
-): Promise<void> {
+): Promise<boolean> {
   return ordered(ctx.feed, async () => {
     if (!scopes(ctx).includes(scope) || (scope !== undefined && scope !== ctx.botId))
       fail("forbidden");
@@ -160,7 +160,7 @@ export function changeAgentMemory(
     const path = pathFor(scope);
     const { files } = ctx.space;
     const tombstones = forgotten.get(ctx.feed);
-    if (!explicit && !tombstones?.has(scope)) return;
+    if (!explicit && !tombstones?.has(scope)) return false;
     function checked(source: string | null) {
       const state = decode(source);
       if (state) return state;
@@ -204,6 +204,7 @@ export function changeAgentMemory(
     tombstones?.set(scope, saved.forgotten);
     ctx.feed.setMemoryScope(scope, visible(saved, scope, clean));
     if (!isDeepStrictEqual(saved, decode(result.value))) fail("conflict");
+    return result.status === "written";
   });
 }
 

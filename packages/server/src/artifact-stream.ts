@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { open, unlink, type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { publicContent } from "./cli/content";
 import { outputFilter } from "./cohub/output";
 import { fail } from "./errors";
 import type { Workspace } from "./service";
@@ -65,11 +66,21 @@ export async function artifactHash(ctx: Workspace, path: string, turnId?: string
     if (ctx.feed.integration !== "agent") return (await ingest(ctx, path, ctx.signal)).hash;
     const chunks: Buffer[] = [];
     const { hash } = await ingest(ctx, path, ctx.signal, undefined, 2 * 1024 * 1024, chunks);
-    const text = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks));
+    const clean = outputFilter(ctx.db, ctx.userId, turnId);
+    let text: string;
+    try {
+      text = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks));
+      if (/\.json$/i.test(path) && !publicContent(JSON.stringify(JSON.parse(text)), clean))
+        fail("invalid_request");
+    } catch {
+      fail("invalid_request");
+    }
+    if (!text.trim() || !publicContent(text, clean)) fail("invalid_request");
     if (
-      !text.trim() ||
-      text.includes("\0") ||
-      outputFilter(ctx.db, ctx.userId, turnId)(text) !== text
+      /\.html$/i.test(path) &&
+      /<\s*(?:script|iframe|object|embed|base)\b|[\s/]on\w+\s*=|javascript\s*:|\bsrcdoc\s*=/i.test(
+        text,
+      )
     )
       fail("invalid_request");
     return hash;

@@ -86,6 +86,52 @@ test("parts-only deltas advance the right teammate without overriding a sibling'
   );
 });
 
+test("agent requests stay busy across complete deliveries, isolated by teammate", () => {
+  const request = {
+    ...initial.thread[0],
+    id: "current",
+    createdAt: 6,
+    status: "streaming" as const,
+  };
+  const delivery = { ...initial.thread[2], id: "first", createdAt: 7 };
+  const other = { ...delivery, id: "other", botId: "pm" };
+  const snapshot: WorkbenchSnapshot = {
+    ...initial,
+    agent: true,
+    bots: [cos, { ...pm, status: "done" }],
+  };
+  const thread = [initial.thread[2], request, other];
+  const statuses = (items: WorkbenchSnapshot["thread"]) =>
+    teamMembers({ ...snapshot, thread: items }).map((bot) => bot.status);
+
+  expect(statuses(thread)).toEqual(["thinking", "done"]);
+  const delegating: WorkbenchSnapshot = {
+    ...snapshot,
+    thread,
+    bots: [cos, pm].map((bot) => ({ ...bot, status: "working" })),
+    handoffs: [{ ...job, status: "running", report: null, artifactIds: [] }],
+  };
+  expect(teamMembers(delegating).map((bot) => bot.status)).toEqual(["working", "working"]);
+  expect(statuses([...thread, delivery])).toEqual(["working", "done"]);
+  expect(statuses([{ ...request, status: "complete" }, delivery])).toEqual(["done", "done"]);
+  expect(timeline({ ...snapshot, thread: [...thread, delivery] }, "cos")).toEqual([
+    initial.thread[2],
+    request,
+    delivery,
+  ]);
+});
+
+test("without a roster, silent agent turns settle without an assistant placeholder", () => {
+  const request = initial.thread[0];
+  const status = (thread: WorkbenchSnapshot["thread"]) =>
+    teamMembers({ ...initial, agent: true, bots: undefined, thread })[0].status;
+  const active = { ...request, status: "streaming" as const };
+  expect(status([active])).toBe("thinking");
+  expect(status([active, initial.thread[2]])).toBe("working");
+  expect(status([request])).toBe("done");
+  expect(status([{ ...request, status: "failed" }])).toBe("error");
+});
+
 test("both parties see the handoff at its original position, legacy messages stay with CoS", () => {
   const snapshot = { ...initial, handoffs: [job] };
   const ids = (slug: string) => timeline(snapshot, slug).map((item) => item.id);

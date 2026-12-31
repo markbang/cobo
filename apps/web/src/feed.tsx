@@ -129,7 +129,7 @@ export function Feed() {
         ) : (
           <p className="empty">
             <Bell />
-            {snapshot!.chatOnly || snapshot!.agent
+            {snapshot!.chatOnly
               ? t("暂无提醒。", "No updates yet.")
               : t(
                   "暂无提醒。盯办有进展时，可以来这里查看。",
@@ -177,12 +177,12 @@ export function Settings() {
           <option value="dark">{t("深色", "Dark")}</option>
         </select>
       </label>
-      {snapshot!.agent ? (
+      {snapshot!.agent && (
         <>
           <p className="muted">
             {t(
-              "成员共用你的工作区。对话后，成员会整理长期偏好。你可以在「记忆」里查看、修改或忘记。成员记忆按角色使用，并非独立存储空间。暂不支持自动盯办或转派。",
-              "Teammates share your workspace and review lasting preferences after each conversation. View, edit or forget them in Memory. Notes are scoped by role, not isolated in separate workspaces. Automatic follow-ups and delegation are unavailable.",
+              "成员共用你的工作区，可以互相派活。对话后，成员会整理长期偏好。记忆按角色区分，并非独立存储。你可以在「记忆」里查看、修改或忘记。",
+              "Teammates share your workspace and can delegate to each other. They review lasting preferences after each conversation. Notes are scoped by role, not stored separately. View, edit or forget them in Memory.",
             )}
           </p>
           {agentAllowed && (
@@ -191,7 +191,8 @@ export function Settings() {
             </Button>
           )}
         </>
-      ) : snapshot!.chatOnly ? (
+      )}
+      {snapshot!.chatOnly ? (
         <p className="muted">
           {t(
             "直聊模式：请分别联系各位成员。暂不支持自动盯办、外部触发或成员间派活。",
