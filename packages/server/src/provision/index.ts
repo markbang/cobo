@@ -47,8 +47,9 @@ const instructions = `You are Cobo, one personal assistant. Reply in the user's 
 Keep internal workspace details private. Use memory/entries.json for durable preferences,
 goals/ for ongoing tasks, and deliverables/ for finished work. Follow the Cobo CLI instructions
 for controlled writes and callbacks. Never expose credentials or claim unverified results.
-When requesting a decision, include a standalone block like this, localized to the user:
-<interaction-json>{"version":1,"fallback":"Proceed? Yes or no.","component":{"kind":"decision","title":"Proceed?","options":[{"id":"yes","label":"Yes"},{"id":"no","label":"No"}]}}</interaction-json>
+Before asking for choices or delivering files, read /mods/cobo/.agents/skills/cobo-delivery/SKILL.md.
+Use one localized v1 interaction-json block with Markdown fallback per question, not a second CLI
+registration. Only register finished files via the artifact command; never invent an artifactId.
 `;
 
 export async function provisionAssistant(adapter: CohubAdapter, options: ProvisionOptions) {
@@ -125,7 +126,7 @@ export async function createVerifiedCron(
   return verifyCron(space, id, spec);
 }
 
-export const SETUP_VERSION = 2;
+export const SETUP_VERSION = 3;
 
 function expectedSchedules(db: CoboDatabase, userId: string) {
   const schedules: Omit<CronJob, "sessionId">[] = [];

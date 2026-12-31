@@ -1,21 +1,60 @@
-import { createHash } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { ArtifactOpen } from "@cobo/protocol";
 import { and, eq } from "drizzle-orm";
+import { artifactHash, verifiedArtifact } from "./artifact-stream";
 import { artifacts } from "./db";
 import { fail, parse } from "./errors";
 import type { Workspace } from "./service";
 import { isDeliverablePath } from "./space-fs";
 import { addMessage, cardFor } from "./thread";
 
-const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+const images = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+const code = new Set([
+  "text/plain",
+  "application/json",
+  "text/javascript",
+  "application/javascript",
+  "text/typescript",
+  "application/typescript",
+  "text/css",
+  "text/x-python",
+  "text/x-shellscript",
+  "text/csv",
+  "application/yaml",
+  "text/yaml",
+  "application/toml",
+  "application/sql",
+]);
+
+function previewKind(mime: string) {
+  if (images.has(mime)) return "image";
+  if (code.has(mime)) return "code";
+  if (mime === "text/markdown" || mime === "text/x-markdown") return "markdown";
+  if (mime === "text/html") return "html";
+  fail("invalid_request");
+}
+
+function imageMatches(mime: string, prefix: Buffer) {
+  const signature = prefix.toString("latin1");
+  switch (mime) {
+    case "image/png":
+      return signature.startsWith("\x89PNG\r\n\x1a\n");
+    case "image/jpeg":
+      return signature.startsWith("\xff\xd8\xff");
+    case "image/gif":
+      return /^GIF8[79]a/.test(signature);
+    case "image/webp":
+      return signature.startsWith("RIFF") && signature.endsWith("WEBP");
+    default:
+      return false;
+  }
+}
 
 export async function registerArtifact(ctx: Workspace, turnId: string, path: string, mime: string) {
   const title = path.split("/").at(-1)!;
   if (!isDeliverablePath(path) || title.length > 256) fail("invalid_request");
-  const bytes = await ctx.space.readBytes(path);
-  if (!bytes) fail("not_found");
-  const hash = digest(bytes);
-  const id = crypto.randomUUID();
+  const hash = await artifactHash(ctx, path);
+  const id = randomBytes(16).toString("base64url");
   return () => {
     ctx.db
       .insert(artifacts)
@@ -40,9 +79,12 @@ export async function registerArtifact(ctx: Workspace, turnId: string, path: str
   };
 }
 
-export async function download(ctx: Workspace, id: string, query: Record<string, string>) {
+export async function openArtifact(ctx: Workspace, id: string, request: Request, preview = false) {
+  const query = new URL(request.url).searchParams;
+  if (query.size !== 2) fail("invalid_request");
   const { messageId, blockId } = parse(ArtifactOpen, {
-    ...query,
+    messageId: query.get("messageId"),
+    blockId: query.get("blockId"),
     type: "artifact.open",
     artifactId: id,
   });
@@ -60,17 +102,34 @@ export async function download(ctx: Workspace, id: string, query: Record<string,
     )
     .get();
   if (!row || !isDeliverablePath(row.path)) fail("not_found");
-  const bytes = await ctx.space.readBytes(row.path);
-  if (!bytes) fail("not_found");
-  if (row.hash !== digest(bytes)) fail("conflict");
-  const filename = encodeURIComponent(row.path.split("/").at(-1)!).replaceAll("'", "%27");
-  return new Response(bytes.slice(), {
-    headers: {
-      "Content-Type": row.mime,
-      "Content-Disposition": `attachment; filename*=UTF-8''${filename}`,
-      "Content-Security-Policy": "default-src 'none'; sandbox",
+  const mime = row.mime.toLowerCase();
+  const kind = preview ? previewKind(mime) : undefined;
+  const limit = preview ? (kind === "image" ? 12 : 2) * 1024 * 1024 : undefined;
+  return verifiedArtifact(ctx, row, request, limit, (prefix) => {
+    const headers = new Headers({
+      "Content-Security-Policy":
+        "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; sandbox",
+      "Cross-Origin-Resource-Policy": "same-origin",
       "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
       "Cache-Control": "private, no-store",
-    },
+    });
+    if (kind) {
+      if (kind === "image" && !imageMatches(mime, prefix)) fail("invalid_request");
+      headers.set("X-Cobo-Preview", kind);
+      headers.set("Content-Type", kind === "image" ? mime : "text/plain; charset=utf-8");
+      headers.set("Content-Disposition", "inline");
+    } else {
+      const filename = encodeURIComponent(row.path.split("/").at(-1)!).replace(
+        /[()'*]/g,
+        (ch) => `%${ch.charCodeAt(0).toString(16)}`,
+      );
+      const safe =
+        ["text/plain", "text/markdown", "application/json"].includes(mime) ||
+        imageMatches(mime, prefix);
+      headers.set("Content-Type", safe ? mime : "application/octet-stream");
+      headers.set("Content-Disposition", `attachment; filename*=UTF-8''${filename}`);
+    }
+    return headers;
   });
 }

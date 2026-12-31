@@ -21,6 +21,7 @@ const root = join(temp, "workspace");
 const upgrade = join(temp, "next/mods/cobo");
 const nextOrigin = "https://cobo.example";
 const memorySkill = ".agents/skills/cobo-memory/SKILL.md";
+const deliverySkill = ".agents/skills/cobo-delivery/SKILL.md";
 const calls: { path: string; method: string; authorization: string | null; body: unknown }[] = [];
 const token = "fixture-grant";
 let respond = () => Response.json({ ok: true });
@@ -52,7 +53,7 @@ beforeAll(() => {
     expect(build.stderr.toString()).toBe("");
     expect(build.exitCode).toBe(0);
     if (source === upgrade) {
-      for (const file of ["AGENTS.md", memorySkill]) {
+      for (const file of ["AGENTS.md", memorySkill, deliverySkill]) {
         writeFileSync(join(source, file), "\nNew release.\n", { flag: "a" });
       }
     }
@@ -132,7 +133,7 @@ test("setup installs and upgrades an offline workspace CLI and Mod docs without 
     "package.json",
     "AGENTS.md",
     memorySkill,
-    ".agents/skills/cobo-delivery/SKILL.md",
+    deliverySkill,
   ];
   const times = () => files.map((file) => statSync(join(managed, file)).mtimeMs);
   const initial = times();

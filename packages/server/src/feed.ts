@@ -70,15 +70,18 @@ export class Feed {
         .where(eq(decisions.userId, userId))
         .orderBy(desc(decisions.createdAt))
         .all()
-        .map(({ id, messageId, blockId, title, optionsJson, status, resolutionJson }) => ({
-          id,
-          messageId,
-          blockId,
-          title,
-          options: optionsJson,
-          status,
-          optionId: resolutionJson?.optionId ?? null,
-        })),
+        .map(({ id, messageId, blockId, kind, title, optionsJson, status, resolutionJson }) => {
+          const card = { id, messageId, blockId, title, status, optionId: null };
+          if (!Array.isArray(optionsJson))
+            return { ...card, kind, ...optionsJson, options: [], confirmation: resolutionJson };
+          return {
+            ...card,
+            ...(kind === "decision" ? {} : { kind }),
+            options: optionsJson,
+            ...(kind === "multi" ? { optionIds: null } : {}),
+            ...resolutionJson,
+          };
+        }),
       notifications: db
         .select()
         .from(notifications)
@@ -96,14 +99,15 @@ export class Feed {
         .select()
         .from(loops)
         .where(eq(loops.userId, userId))
-        .orderBy(desc(loops.createdAt))
+        .orderBy(desc(loops.createdAt), sql`rowid desc`)
         .all()
-        .map(({ id, title, enabled, triggerJson, lastTriggeredAt }) => ({
+        .map(({ id, title, enabled, triggerJson, lastTriggeredAt, runJson }) => ({
           id,
           title,
           enabled,
           trigger: triggerJson,
           lastTriggeredAt,
+          lastRun: runJson && { status: runJson.status, summary: runJson.summary },
         })),
       artifacts: db
         .select()

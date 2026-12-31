@@ -20,6 +20,7 @@ export type Prompt = {
   signal?: AbortSignal;
 };
 
+export type SettledTurn = { prompt: string; text: string; failed?: boolean };
 // Full snapshots, not deltas: a new model round can replace earlier text.
 export type Reply = { turnId: string; text: string; done: boolean };
 export type Mount = { id: string; modSpaceId: string; mountSlug: string; enabled: boolean };
@@ -43,8 +44,8 @@ export interface AssistantSpace {
   stream(input: Prompt): AsyncIterable<Reply>;
   submit(input: Prompt): Promise<string>;
   promptCache(sessionId: string): Promise<PromptCache | null>;
-  settled(sessionId: string, turnId: string): Promise<{ prompt: string; text: string } | null>;
-  readBytes(path: string): Promise<Uint8Array | null>;
+  settled(sessionId: string, turnId: string): Promise<SettledTurn | null>;
+  openFile(path: string, signal: AbortSignal): Promise<ReadableStream<Uint8Array> | null>;
   listMods(): Promise<Mount[]>;
   mountMod(modSpaceId: string): Promise<void>;
   removeMod(id: string): Promise<void>;

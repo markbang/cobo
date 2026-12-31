@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
   createCohubClient,
+  HttpError,
   isAgentTurn,
   SETTLED_TURN_STATUSES,
   type CohubClient,
@@ -104,18 +105,26 @@ function bind(client: CohubClient, space: Space): AssistantSpace {
         throw new Error("Unexpected turn");
       if (!SETTLED_TURN_STATUSES.some((status) => status === turn.status))
         throw new Error("Turn not settled yet");
-      if (turn.status !== "completed" || !isAgentTurn(turn) || turn.intent === "compact")
-        return null;
+      if (!isAgentTurn(turn) || turn.intent === "compact") return null;
+      const prompt = turn.userText ?? textOf(turn.userContent);
+      if (turn.status !== "completed") return { prompt, text: "", failed: true };
       return {
-        prompt: turn.userText ?? textOf(turn.userContent),
+        prompt,
         text: turn.assistantContent?.length
           ? textOf(turn.assistantContent)
           : (turn.assistantText ?? ""),
       };
     },
-    async readBytes(path) {
-      const file = await space.files.get(path);
-      return file ? file.bytes() : null;
+    async openFile(path, signal) {
+      try {
+        const { response } = await space.files.open(path, { signal });
+        if (response.status === 200 && response.body) return response.body;
+        await response.body?.cancel();
+        throw new HttpError("File unavailable", response.status, null);
+      } catch (error) {
+        if (error instanceof HttpError && error.status === 404) return null;
+        throw error;
+      }
     },
     async listMods() {
       const { items } = await space.mods.list();

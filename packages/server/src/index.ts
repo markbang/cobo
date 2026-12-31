@@ -9,15 +9,23 @@ import {
 } from "@cobo/protocol";
 import { and, eq } from "drizzle-orm";
 import { Hono, type Context } from "hono";
-import { download } from "./artifacts";
-import { updatePreferences } from "./auth";
+import { z } from "zod";
+import { openArtifact } from "./artifacts";
+import { readViewer, updatePreferences } from "./auth";
 import { callback } from "./callbacks";
+import { MemoryFiles } from "./cohub/fake";
 import { notifications } from "./db";
+import { demoArtifacts } from "./demo-artifacts";
+import { filesChanged } from "./demo-loops";
 import { body, errorResponse, fail, parse, unwrap } from "./errors";
-import { createLoop, updateLoop } from "./loops";
+import { runLoop } from "./loop-runs";
+import { createLoop, updateLoop, webhookConfig } from "./loops";
 import { Service, type Environment, type Workspace } from "./service";
 import { updateMemory } from "./space-fs";
-import { send } from "./thread";
+import { addMessage, send } from "./thread";
+import { acceptWebhook } from "./webhooks";
+
+const rawMessage = SendMessage.extend({ text: z.string() });
 
 async function memory(ctx: Workspace, id?: string, text?: string) {
   const entryId = id ?? crypto.randomUUID();
@@ -34,6 +42,7 @@ async function memory(ctx: Workspace, id?: string, text?: string) {
   );
   if (id && !found) fail("not_found");
   ctx.feed.setMemory(entries);
+  await filesChanged(ctx, ["memory/entries.json"]);
   return ctx.feed.snapshot();
 }
 
@@ -48,6 +57,10 @@ export function createApiRuntime(env: Environment = process.env) {
     await next();
   });
   app.route("/auth", auth.routes);
+  app.post("/webhooks/triggers/:triggerId", async (c) => {
+    await acceptWebhook(service, c.req.raw, parse(ProductId, c.req.param("triggerId")));
+    return c.json({ ok: true }, 202);
+  });
   app.post("/internal/agent/:route", async (c) =>
     c.json(await callback(service, c.req.raw, c.req.param("route"))),
   );
@@ -75,7 +88,20 @@ export function createApiRuntime(env: Environment = process.env) {
   );
   app.post(
     "/messages",
-    product(async (ctx, c) => send(ctx, (await body(c.req.raw, SendMessage)).text)),
+    product(async (ctx, c) => {
+      const input = await body(c.req.raw, rawMessage);
+      const { text } = parse(SendMessage, input);
+      if (
+        auth.mode === "dev" &&
+        ctx.space.files instanceof MemoryFiles &&
+        (input.text === "交付物" || input.text === "Deliverables")
+      ) {
+        addMessage(ctx, "user", [{ type: "markdown", text }]);
+        await demoArtifacts(ctx, readViewer(ctx.db, ctx.userId).preferences.locale);
+        return ctx.feed.snapshot();
+      }
+      return send(ctx, text);
+    }),
   );
   app.post(
     "/interactions",
@@ -83,7 +109,11 @@ export function createApiRuntime(env: Environment = process.env) {
   );
   app.get(
     "/artifacts/:id",
-    product((ctx, c) => download(ctx, id(c), c.req.query())),
+    product((ctx, c) => openArtifact(ctx, id(c), c.req.raw)),
+  );
+  app.get(
+    "/artifacts/:id/preview",
+    product((ctx, c) => openArtifact(ctx, id(c), c.req.raw, true)),
   );
   app.patch(
     "/preferences",
@@ -123,6 +153,14 @@ export function createApiRuntime(env: Environment = process.env) {
       await createLoop(ctx, await body(c.req.raw, CreateLoop));
       return ctx.feed.publish();
     }),
+  );
+  app.post(
+    "/loops/:id/run",
+    product((ctx, c) => runLoop(ctx, id(c))),
+  );
+  app.post(
+    "/loops/:id/webhook",
+    product((ctx, c) => webhookConfig(ctx, id(c))),
   );
   app.patch(
     "/loops/:id",

@@ -7,6 +7,7 @@ import {
   SendMessage,
   UpdateLoop,
   UpdatePreferences,
+  WebhookConfig,
   type WorkbenchSnapshot,
 } from "@cobo/protocol";
 import { CoboError, createRequest, snapshot, type Transport, validate } from "./http";
@@ -24,6 +25,11 @@ export function createCoboClient(options: ClientOptions = {}) {
   const origin = options.origin ? new URL(options.origin).origin : "";
   const request = createRequest(origin, options.fetch ?? globalThis.fetch.bind(globalThis));
   const id = (value: string) => validate(ProductId, value);
+  function artifactPath(input: ArtifactOpen, preview = false) {
+    const { messageId, blockId, artifactId } = validate(ArtifactOpen, input);
+    const params = new URLSearchParams({ messageId, blockId });
+    return `/artifacts/${artifactId}${preview ? "/preview" : ""}?${params}`;
+  }
   const mutate = async (method: string, path: string, body?: unknown) =>
     snapshot(
       await request(path, {
@@ -53,9 +59,13 @@ export function createCoboClient(options: ClientOptions = {}) {
       return mutate("POST", "/interactions", validate(InteractionAction, input));
     },
     artifactUrl(input: ArtifactOpen) {
-      const { messageId, blockId, artifactId } = validate(ArtifactOpen, input);
-      const params = new URLSearchParams({ messageId, blockId });
-      return `${origin}/api/artifacts/${artifactId}?${params}`;
+      return `${origin}/api${artifactPath(input)}`;
+    },
+    async previewArtifact(input: ArtifactOpen, signal?: AbortSignal) {
+      return request(artifactPath(input, true), { signal });
+    },
+    async downloadArtifact(input: ArtifactOpen, signal?: AbortSignal) {
+      return request(artifactPath(input), { signal });
     },
     async updatePreferences(patch: UpdatePreferences) {
       return mutate("PATCH", "/preferences", validate(UpdatePreferences, patch));
@@ -77,6 +87,15 @@ export function createCoboClient(options: ClientOptions = {}) {
     },
     async updateLoop(loopId: string, patch: UpdateLoop) {
       return mutate("PATCH", `/loops/${id(loopId)}`, validate(UpdateLoop, patch));
+    },
+    async runLoop(loopId: string) {
+      return mutate("POST", `/loops/${id(loopId)}/run`);
+    },
+    async webhookConfig(loopId: string): Promise<WebhookConfig> {
+      const response = await request(`/loops/${id(loopId)}/webhook`, { method: "POST" });
+      const parsed = WebhookConfig.safeParse(await response.json().catch(() => null));
+      if (!parsed.success) throw new CoboError("invalid_response", response.status);
+      return parsed.data;
     },
   };
 }

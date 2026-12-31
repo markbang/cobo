@@ -1,0 +1,191 @@
+import type { DecisionCard } from "@cobo/protocol";
+import { Button } from "@cobo/ui";
+import { ArrowRight } from "lucide-react";
+import { useCallback, useSyncExternalStore } from "react";
+import { useAction, useCobo } from "./connection";
+import "./decision-cards.css";
+
+type Card<Kind extends DecisionCard["kind"]> = Extract<DecisionCard, { kind: Kind }>;
+
+export function Comparison({ card }: { card: Card<"comparison"> }) {
+  const { t } = useCobo();
+  const { api, busy, run, error } = useAction();
+  const { messageId, blockId } = card;
+  return (
+    <>
+      <div className="plans">
+        {card.options.map((option) => (
+          <button
+            key={option.id}
+            type="button"
+            disabled={busy}
+            onClick={() =>
+              run(() =>
+                api.interact({
+                  type: "comparison.choose",
+                  messageId,
+                  blockId,
+                  optionId: option.id,
+                }),
+              )
+            }
+          >
+            <strong className="row">
+              {option.label}
+              <ArrowRight size={16} />
+            </strong>
+            <span>
+              <span className="muted">{t("优势", "Benefit")}</span> {option.benefit}
+            </span>
+            <span>
+              <span className="muted">{t("取舍", "Trade-off")}</span> {option.tradeoff}
+            </span>
+          </button>
+        ))}
+      </div>
+      {error}
+    </>
+  );
+}
+
+// Keep the conversation and drawer on one draft until both editors unmount.
+const drafts = new Map<string, { fields: Map<string, string>; listeners: Set<() => void> }>();
+
+function draftFor(id: string) {
+  let draft = drafts.get(id);
+  if (!draft) {
+    draft = { fields: new Map(), listeners: new Set() };
+    drafts.set(id, draft);
+  }
+  return draft;
+}
+
+function useDraft(id: string) {
+  const subscribe = useCallback(
+    (notify: () => void) => {
+      const draft = draftFor(id);
+      draft.listeners.add(notify);
+      return () => {
+        draft.listeners.delete(notify);
+        if (!draft.listeners.size) drafts.delete(id);
+      };
+    },
+    [id],
+  );
+  const fields = useSyncExternalStore(
+    subscribe,
+    () => drafts.get(id)?.fields,
+    () => undefined,
+  );
+  function edit(name: string, value?: string) {
+    const draft = draftFor(id);
+    draft.fields = new Map(draft.fields);
+    if (value === undefined) draft.fields.delete(name);
+    else draft.fields.set(name, value);
+    draft.listeners.forEach((notify) => notify());
+  }
+  return { fields, edit };
+}
+
+export function EditableDecision({ card }: { card: Card<"multi" | "brief"> }) {
+  const { t, snapshot } = useCobo();
+  const { api, busy, run, error } = useAction();
+  const { messageId, blockId } = card;
+  const { fields, edit } = useDraft(`${snapshot!.viewer.id}:${card.id}`);
+  const count = fields?.size ?? 0;
+  const empty = card.kind === "multi" && !count;
+  return (
+    <form
+      className="card-editor"
+      aria-label={card.title}
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (empty || busy) return;
+        const data = new FormData(event.currentTarget);
+        run(() =>
+          api.interact(
+            card.kind === "multi"
+              ? {
+                  type: "multi.submit",
+                  messageId,
+                  blockId,
+                  optionIds: data.getAll("option").map(String),
+                }
+              : {
+                  type: "brief.confirm",
+                  messageId,
+                  blockId,
+                  time: String(data.get("time")),
+                  parameters: card.parameters.map(({ id }) => ({
+                    id,
+                    optionId: String(data.get(`field:${id}`)),
+                  })),
+                },
+          ),
+        );
+      }}
+    >
+      {card.kind === "multi" ? (
+        <div className="sections">
+          {card.options.map(({ id, label }) => (
+            <label key={id}>
+              <input
+                type="checkbox"
+                name="option"
+                value={id}
+                disabled={busy}
+                checked={fields?.has(id) ?? false}
+                onChange={(event) => edit(id, event.target.checked ? id : undefined)}
+              />
+              {label}
+            </label>
+          ))}
+        </div>
+      ) : (
+        <div className="brief-fields">
+          <label>
+            {t("时间", "Time")}
+            <input
+              type="time"
+              name="time"
+              required
+              disabled={busy}
+              value={fields?.get("time") ?? card.time}
+              onChange={(event) => edit("time", event.target.value)}
+            />
+          </label>
+          {card.parameters.map((field) => (
+            <label key={field.id}>
+              {field.label}
+              <select
+                name={`field:${field.id}`}
+                disabled={busy}
+                value={fields?.get(`field:${field.id}`) ?? field.optionId}
+                onChange={(event) => edit(event.target.name, event.target.value)}
+              >
+                {field.options.map((option) => (
+                  <option key={option.id} value={option.id}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ))}
+        </div>
+      )}
+      <div className="actions">
+        <Button type="submit" tone={empty ? "soft" : "primary"} disabled={busy || empty}>
+          {card.kind === "multi"
+            ? t("确认选择", "Confirm selection")
+            : t("确认简报", "Confirm briefing")}
+        </Button>
+        {card.kind === "multi" && (
+          <span className="muted">
+            {empty ? t("可多选", "Choose one or more") : t(`已选 ${count} 项`, `${count} selected`)}
+          </span>
+        )}
+      </div>
+      {error}
+    </form>
+  );
+}

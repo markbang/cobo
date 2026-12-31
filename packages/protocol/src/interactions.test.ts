@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   appendParts,
+  DecisionCard,
   InteractionParser,
   InteractionIntent,
   type InteractionSpec,
@@ -124,18 +125,85 @@ describe("assistant message stream", () => {
   });
 });
 
+const choices = [
+  { id: "a", label: "A" },
+  { id: "b", label: "B" },
+];
+const comparison = {
+  kind: "comparison",
+  title: "Compare",
+  options: choices.map((item) => ({ ...item, benefit: "Pros", tradeoff: "Cons" })),
+} as const;
+const multi = { kind: "multi", title: "Select", options: choices } as const;
+const field = { id: "format", label: "Format", options: choices, optionId: "a" };
+const brief = { kind: "brief" as const, title: "Confirm", time: "23:59", parameters: [field] };
+
+test("rich cards decode across fragments and keep only fallback when cut off or invalid", () => {
+  for (const component of [comparison, multi, brief]) {
+    const spec = { ...decision, component };
+    const text = block(spec);
+    expect(parse(text.split(""))).toEqual([card("b1", spec)]);
+    for (let cut = text.indexOf('"kind"'); cut < text.length; cut++)
+      expect(parse([text.slice(0, cut)])).toEqual([markdown(decision.fallback)]);
+    expect(parse([block({ version: 1, component })])).toEqual([
+      markdown("This card is unavailable."),
+    ]);
+  }
+  for (const component of [
+    { ...multi, kind: "unknown" },
+    { ...multi, options: [choices[0], choices[0]] },
+    { ...comparison, options: choices },
+    { ...comparison, options: [comparison.options[0]] },
+    { ...brief, time: "24:00" },
+    { ...brief, parameters: [field, field] },
+    { ...brief, parameters: [{ ...field, optionId: "c" }] },
+    { ...brief, parameters: [{ ...field, command: "other" }] },
+  ]) {
+    expect(parse([block({ ...decision, component }), block(artifact)])).toEqual([
+      markdown(decision.fallback),
+      card("b2", artifact),
+    ]);
+  }
+});
+
+test("rich decisions reject incompatible or premature resolutions on snapshot readback", () => {
+  const base = { id: "d", messageId: "m", blockId: "b1", status: "resolved", optionId: null };
+  const confirmed = { time: "00:00", parameters: [{ id: "format", optionId: "b" }] };
+  for (const card of [
+    { ...base, ...comparison, optionId: "c" },
+    { ...base, ...multi, optionIds: null },
+    { ...base, ...multi, optionIds: ["a", "a"] },
+    { ...base, ...multi, optionIds: ["c"] },
+    { ...base, ...brief, options: [], confirmation: confirmed, status: "pending" },
+    {
+      ...base,
+      ...brief,
+      options: [],
+      confirmation: { ...confirmed, parameters: [{ id: "other", optionId: "b" }] },
+    },
+  ])
+    expect(DecisionCard.safeParse(card).success).toBeFalse();
+});
+
 test("each action needs both product message and block; choices cannot carry extra model instructions", () => {
   const origin = { messageId: "m", blockId: "b1" };
-  for (const action of [
-    { type: "decision.resolve", optionId: "yes" },
-    { type: "option.send", optionId: "yes" },
-    { type: "artifact.open", artifactId: "doc" },
-  ] as const) {
-    expect(InteractionIntent.parse({ ...origin, ...action })).toEqual({ ...origin, ...action });
-    expect(InteractionIntent.safeParse({ ...action, blockId: "b1" }).success).toBe(false);
-    expect(InteractionIntent.safeParse({ ...action, messageId: "m" }).success).toBe(false);
-    expect(InteractionIntent.safeParse({ ...action, ...origin, text: "other" }).success).toBe(
-      false,
-    );
+  const actions: InteractionIntent[] = [
+    { ...origin, type: "decision.resolve", optionId: "yes" },
+    { ...origin, type: "option.send", optionId: "yes" },
+    { ...origin, type: "comparison.choose", optionId: "a" },
+    { ...origin, type: "multi.submit", optionIds: ["a", "b"] },
+    {
+      ...origin,
+      type: "brief.confirm",
+      time: "00:00",
+      parameters: [{ id: "format", optionId: "b" }],
+    },
+    { ...origin, type: "artifact.open", artifactId: "doc" },
+  ];
+  for (const action of actions) {
+    expect(InteractionIntent.parse(action)).toEqual(action);
+    expect(InteractionIntent.safeParse({ ...action, messageId: undefined }).success).toBe(false);
+    expect(InteractionIntent.safeParse({ ...action, blockId: undefined }).success).toBe(false);
+    expect(InteractionIntent.safeParse({ ...action, text: "other" }).success).toBe(false);
   }
 });

@@ -1,11 +1,14 @@
-import { randomBytes } from "node:crypto";
-import type { CreateLoop, HookTriggerSpec } from "@cobo/protocol";
+import type { CreateLoop, HookTriggerSpec, WebhookConfig } from "@cobo/protocol";
 import { and, eq } from "drizzle-orm";
-import { parse as parseYaml } from "yaml";
 import { loops } from "./db";
 import { fail } from "./errors";
-import { notify } from "./feed";
-import { createVerifiedCron, installHooks, verifyCron, type HookTrigger } from "./provision";
+import {
+  createVerifiedCron,
+  generateHooks,
+  installHooks,
+  verifyCron,
+  type HookTrigger,
+} from "./provision";
 import type { Workspace } from "./service";
 
 type Loop = typeof loops.$inferSelect;
@@ -13,7 +16,8 @@ type Schedule = Extract<HookTriggerSpec, { kind: "schedule" }>;
 
 function cron(ctx: Workspace, trigger: Schedule) {
   try {
-    new Intl.DateTimeFormat("en", { timeZone: trigger.timezone });
+    if (!Bun.cron.parse(trigger.cron, Date.now(), { tz: trigger.timezone }))
+      fail("invalid_request");
   } catch {
     fail("invalid_request");
   }
@@ -47,13 +51,7 @@ function cron(ctx: Workspace, trigger: Schedule) {
 async function hook(ctx: Workspace, id: string, trigger: Exclude<HookTriggerSpec, Schedule>) {
   let spec: HookTrigger;
   if (trigger.kind === "webhook") {
-    const existing = await ctx.space.files.read(`.cohub/hooks/trigger-${id}.yml`);
-    const previous = existing && parseYaml(existing.content)?.on?.secret;
-    const secret =
-      typeof previous === "string" && previous.length >= 32
-        ? previous
-        : randomBytes(32).toString("hex");
-    spec = { id, event: "webhook", secret };
+    spec = { id, event: "webhook", secret: ctx.webhookKeys(id).relay };
   } else spec = { id, event: "space.fs.changed", paths: [`${trigger.source}/**`] };
   await installHooks(ctx.space, ctx.origin, [spec]);
 }
@@ -124,15 +122,14 @@ export async function updateLoop(ctx: Workspace, id: string, enabled: boolean) {
   ctx.db.update(loops).set({ enabled, updatedAt: Date.now() }).where(eq(loops.id, id)).run();
 }
 
-export function triggered(ctx: Workspace, loop: Loop, eventId: string) {
-  const { db, userId } = ctx;
-  const now = Date.now();
-  db.update(loops).set({ lastTriggeredAt: now, updatedAt: now }).where(eq(loops.id, loop.id)).run();
-  notify(db, {
-    userId,
-    eventId: `loop:${loop.id}:${eventId}`,
-    title: loop.title,
-    collapseKey: `loop:${loop.id}`,
-    delivery: "silent",
-  });
+export async function webhookConfig(ctx: Workspace, id: string): Promise<WebhookConfig> {
+  const loop = findLoop(ctx, id);
+  if (loop.triggerJson.kind !== "webhook" || loop.hookName !== `trigger-${id}`) fail("not_found");
+  const { external, relay } = ctx.webhookKeys(id);
+  const path = `.cohub/hooks/${loop.hookName}.yml`;
+  const expected = generateHooks(ctx.origin, [{ id, event: "webhook", secret: relay }]).get(path);
+  // M0 used a sandbox-only random secret. Repair it under the current owner's grant.
+  if ((await ctx.space.files.read(path))?.content !== expected)
+    await hook(ctx, id, loop.triggerJson);
+  return { endpoint: `${ctx.origin}/api/webhooks/triggers/${id}`, secret: external };
 }

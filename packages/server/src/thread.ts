@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import {
   appendParts,
   InteractionParser,
@@ -14,7 +15,21 @@ import { fail } from "./errors";
 import type { Workspace } from "./service";
 
 type Card = Extract<MessagePart, { type: "interaction" }>;
-type Choice = Extract<InteractionSpec["component"], { kind: "decision" }>;
+type Choice = Exclude<InteractionSpec["component"], { kind: "options" | "artifact" }>;
+
+function decisionOptions(choice: Choice) {
+  return choice.kind === "brief"
+    ? { time: choice.time, parameters: choice.parameters }
+    : choice.options;
+}
+
+function sameDecision(row: typeof decisions.$inferSelect, choice: Choice) {
+  return (
+    row.kind === choice.kind &&
+    row.title === choice.title &&
+    isDeepStrictEqual(row.optionsJson, decisionOptions(choice))
+  );
+}
 
 export function addMessage(
   ctx: Workspace,
@@ -75,7 +90,7 @@ function saveDecision(
       cohubTurnId: turnId,
       kind: choice.kind,
       title: choice.title,
-      optionsJson: choice.options,
+      optionsJson: decisionOptions(choice),
     })
     .run();
 }
@@ -83,11 +98,7 @@ function saveDecision(
 export function registerDecision(ctx: Workspace, turnId: string, blockId: string, choice: Choice) {
   const existing = decisionFor(ctx, turnId, blockId);
   if (existing) {
-    if (
-      existing.title !== choice.title ||
-      JSON.stringify(existing.optionsJson) !== JSON.stringify(choice.options)
-    )
-      fail("conflict");
+    if (!sameDecision(existing, choice)) fail("conflict");
     return;
   }
   const item = addMessage(
@@ -130,34 +141,62 @@ export function cardFor(
   return { component: card.spec.component, turnId: row.cohubTurnId };
 }
 
-function select(ctx: Workspace, action: InteractionAction) {
-  const { messageId, blockId, optionId } = action;
-  const { component, turnId } = cardFor(ctx, messageId, blockId);
-  if (
-    component.kind === "artifact" ||
-    (component.kind === "decision") !== (action.type === "decision.resolve")
-  )
-    fail("invalid_request");
-  const option = component.options.find((item) => item.id === optionId);
-  if (!option) fail("invalid_request");
-  if (component.kind === "decision") {
-    const row = decisionFor(ctx, turnId, blockId);
-    if (row?.messageId !== messageId || !row.optionsJson.some((item) => item.id === optionId))
-      fail("not_found");
-    const changed = ctx.db
-      .update(decisions)
-      .set({
-        status: "resolved",
-        resolutionJson: { optionId },
-        resolvedAt: Date.now(),
-        updatedAt: Date.now(),
-      })
-      .where(and(eq(decisions.id, row.id), eq(decisions.status, "pending")))
-      .returning()
-      .get();
-    if (!changed) fail("conflict");
+function resolve(choice: Choice, action: InteractionAction) {
+  if (choice.kind === "brief" && action.type === "brief.confirm") {
+    if (action.parameters.length !== choice.parameters.length) fail("invalid_request");
+    const lines = [`${choice.title}: ${action.time}`];
+    const parameters = choice.parameters.map((field) => {
+      const value = action.parameters.find((item) => item.id === field.id);
+      const option = field.options.find((item) => item.id === value?.optionId);
+      if (!option) fail("invalid_request");
+      lines.push(`${field.label}: ${option.label}`);
+      return { id: field.id, optionId: option.id };
+    });
+    return { text: lines.join("\n"), resolutionJson: { time: action.time, parameters } };
   }
-  return option.label;
+  if (choice.kind === "multi" && action.type === "multi.submit") {
+    const selected = choice.options.filter((item) => action.optionIds.includes(item.id));
+    if (selected.length !== action.optionIds.length) fail("invalid_request");
+    return {
+      text: `${choice.title}: ${selected.map((item) => item.label).join(", ")}`,
+      resolutionJson: { optionIds: selected.map((item) => item.id) },
+    };
+  }
+  if (
+    (choice.kind === "decision" && action.type === "decision.resolve") ||
+    (choice.kind === "comparison" && action.type === "comparison.choose")
+  ) {
+    const option = choice.options.find((item) => item.id === action.optionId);
+    if (!option) fail("invalid_request");
+    return {
+      text: choice.kind === "decision" ? option.label : `${choice.title}: ${option.label}`,
+      resolutionJson: { optionId: option.id },
+    };
+  }
+  fail("invalid_request");
+}
+
+function select(ctx: Workspace, action: InteractionAction) {
+  const { messageId, blockId } = action;
+  const { component, turnId } = cardFor(ctx, messageId, blockId);
+  if (component.kind === "artifact") fail("invalid_request");
+  if (component.kind === "options") {
+    if (action.type !== "option.send") fail("invalid_request");
+    const option = component.options.find((item) => item.id === action.optionId);
+    if (!option) fail("invalid_request");
+    return option.label;
+  }
+  const row = decisionFor(ctx, turnId, blockId);
+  if (row?.messageId !== messageId || !sameDecision(row, component)) fail("not_found");
+  const { text, resolutionJson } = resolve(component, action);
+  const changed = ctx.db
+    .update(decisions)
+    .set({ status: "resolved", resolutionJson, resolvedAt: Date.now(), updatedAt: Date.now() })
+    .where(and(eq(decisions.id, row.id), eq(decisions.status, "pending")))
+    .returning()
+    .get();
+  if (!changed) fail("conflict");
+  return text;
 }
 
 export function send(ctx: Workspace, input: string | InteractionAction) {
@@ -185,10 +224,15 @@ function write(ctx: Workspace, item: ThreadItem, turnId?: string) {
 
 function present(ctx: Workspace, turnId: string, parts: MessagePart[]) {
   return parts.map((part): MessagePart => {
-    if (part.type !== "interaction") return part;
-    // Only CLI registrations can publish a file card, never model-supplied file IDs.
-    if (part.spec.component.kind === "artifact" || decisionFor(ctx, turnId, part.blockId))
-      return { type: "markdown", text: part.spec.fallback };
+    if (part.type !== "interaction") return { ...part, text: protect(ctx, turnId, part.text) };
+    // Check decoded fields too; JSON escapes can hide private paths until parsing.
+    const spec = JSON.stringify(part.spec);
+    if (
+      part.spec.component.kind === "artifact" ||
+      decisionFor(ctx, turnId, part.blockId) ||
+      protect(ctx, turnId, spec) !== spec
+    )
+      return { type: "markdown", text: protect(ctx, turnId, part.spec.fallback) };
     return part;
   });
 }
@@ -196,7 +240,11 @@ function present(ctx: Workspace, turnId: string, parts: MessagePart[]) {
 function finish(ctx: Workspace, item: ThreadItem, turnId: string) {
   const parts = present(ctx, turnId, item.parts);
   for (const part of parts) {
-    if (part.type === "interaction" && part.spec.component.kind === "decision")
+    if (
+      part.type === "interaction" &&
+      part.spec.component.kind !== "options" &&
+      part.spec.component.kind !== "artifact"
+    )
       saveDecision(ctx, item.id, turnId, part.blockId, part.spec.component);
   }
   write(ctx, { ...item, parts, status: "complete" }, turnId);
@@ -229,12 +277,20 @@ async function stream(ctx: Workspace, item: ThreadItem, prompt: Prompt) {
   let parse = parser(ctx);
   let previous = "";
   let turnId: string | undefined;
+  let draft: MessagePart[] = [];
   function append(parts: MessagePart[]) {
-    if (!parts.length) return;
-    const next = { ...item, parts: appendParts(item.parts, parts) };
-    write(ctx, next, turnId);
+    const id = turnId;
+    if (!parts.length || !id) return;
+    draft = appendParts(draft, parts);
+    // Until the final reply is committed a rewrite can invalidate any earlier block.
+    const visible = parts.map((part): MessagePart => ({
+      type: "markdown",
+      text: protect(ctx, id, part.type === "interaction" ? part.spec.fallback : part.text),
+    }));
+    const next = { ...item, parts: appendParts(item.parts, visible) };
+    write(ctx, next, id);
     item = next;
-    ctx.feed.delta(item.id, parts);
+    ctx.feed.delta(item.id, visible);
   }
   try {
     const source = ctx.space.stream({
@@ -257,15 +313,16 @@ async function stream(ctx: Workspace, item: ThreadItem, prompt: Prompt) {
       if (!text.startsWith(previous)) {
         parse = parser(ctx);
         previous = "";
+        draft = [];
         item = { ...item, parts: [] };
         write(ctx, item, turnId);
         ctx.feed.publish();
       }
-      append(present(ctx, turnId, parse.push(text.slice(previous.length))));
+      append(parse.push(text.slice(previous.length)));
       previous = text;
       if (reply.done) {
         append(parse.finish());
-        ctx.db.transaction(() => finish(ctx, item, reply.turnId));
+        ctx.db.transaction(() => finish(ctx, { ...item, parts: draft }, reply.turnId));
         ctx.feed.publish();
         return;
       }
@@ -273,9 +330,7 @@ async function stream(ctx: Workspace, item: ThreadItem, prompt: Prompt) {
   } catch {
     // Keep any readable prefix, including the parser's localized fallback on interruption.
   }
-  const parts = appendParts(item.parts, parse.finish()).map((part): MessagePart =>
-    part.type === "interaction" ? { type: "markdown", text: part.spec.fallback } : part,
-  );
-  write(ctx, { ...item, status: "failed", parts }, turnId);
+  append(parse.finish());
+  write(ctx, { ...item, status: "failed" }, turnId);
   ctx.feed.publish();
 }

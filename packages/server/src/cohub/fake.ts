@@ -7,22 +7,25 @@ import type {
   Mount,
   Prompt,
   SpaceFiles,
-  SpaceText,
+  SpaceVersion,
 } from "./types";
 
 export type FakeResponder = (input: Prompt) => Iterable<string> | AsyncIterable<string>;
 
-function memoryFiles(origin: string, mounted: () => boolean): SpaceFiles {
-  const files = new Map<string, SpaceText>();
-  let version = 0;
-  function set(path: string, content: string) {
-    files.set(path, { content, size: Buffer.byteLength(content), mtimeMs: ++version });
-  }
-  function deliverProbe(content: string) {
+export class MemoryFiles implements SpaceFiles {
+  private readonly files = new Map<string, { blob: Blob; mtimeMs: number }>();
+  private version = 0;
+
+  constructor(
+    private readonly origin: string,
+    private readonly mounted: () => boolean,
+  ) {}
+
+  private async deliverProbe(content: string) {
     const hookPath = ".cohub/hooks/10-fs-sync.yml";
-    const sync = files.get(hookPath)?.content;
-    const settled = files.get(".cohub/hooks/00-turn-settled.yml")?.content;
-    if (!mounted() || !sync?.includes("hook fs-sync") || !settled) return;
+    const sync = await this.files.get(hookPath)?.blob.text();
+    const settled = await this.files.get(".cohub/hooks/00-turn-settled.yml")?.blob.text();
+    if (!this.mounted() || !sync?.includes("hook fs-sync") || !settled) return;
     let nonce: unknown;
     try {
       const challenge = JSON.parse(content);
@@ -31,36 +34,43 @@ function memoryFiles(origin: string, mounted: () => boolean): SpaceFiles {
     } catch {
       return;
     }
-    set(
-      ".cohub/cobo/hook-probe.json",
-      JSON.stringify({
-        version: 1,
-        eventId: crypto.randomUUID(),
-        nonce,
-        hookPath,
-        origin,
-        checkedAt: Date.now(),
-        digests: {
-          "00-turn-settled.yml": createHash("sha256").update(settled).digest("hex"),
-          "10-fs-sync.yml": createHash("sha256").update(sync).digest("hex"),
-        },
-      }),
-    );
+    const log = JSON.stringify({
+      version: 1,
+      eventId: crypto.randomUUID(),
+      nonce,
+      hookPath,
+      origin: this.origin,
+      checkedAt: Date.now(),
+      digests: {
+        "00-turn-settled.yml": createHash("sha256").update(settled).digest("hex"),
+        "10-fs-sync.yml": createHash("sha256").update(sync).digest("hex"),
+      },
+    });
+    this.put(".cohub/cobo/hook-probe.json", new Blob([log]));
   }
-  return {
-    async read(path) {
-      const file = files.get(path);
-      return file ? { ...file } : null;
-    },
-    async write({ path, content, expected }) {
-      const file = files.get(path);
-      if (expected && (file?.mtimeMs !== expected.mtimeMs || file.size !== expected.size)) {
-        throw new HttpError("Version conflict", 409, null);
-      }
-      set(path, content);
-      if (path === "goals/cobo-probe.json") deliverProbe(content);
-    },
+
+  readonly read = async (path: string) => {
+    const file = this.files.get(path);
+    if (!file) return null;
+    return { content: await file.blob.text(), size: file.blob.size, mtimeMs: file.mtimeMs };
   };
+
+  readonly write: SpaceFiles["write"] = async ({ path, content, expected }) => {
+    this.put(path, new Blob([content]), expected);
+    if (path === "goals/cobo-probe.json") await this.deliverProbe(content);
+  };
+
+  put(path: string, blob: Blob, expected?: SpaceVersion) {
+    const file = this.files.get(path);
+    if (expected && (file?.mtimeMs !== expected.mtimeMs || file.blob.size !== expected.size)) {
+      throw new HttpError("Version conflict", 409, null);
+    }
+    this.files.set(path, { blob, mtimeMs: ++this.version });
+  }
+
+  open(path: string) {
+    return this.files.get(path)?.blob.stream() ?? null;
+  }
 }
 
 function fakeSpace(
@@ -73,6 +83,7 @@ function fakeSpace(
   const lastCompleted = new Map<string, number>();
   const jobs = new Map<string, CronJob>();
   const turns = new Map<string, { sessionId: string; prompt: string; text: string }>();
+  const submissions = new Map<string, string>();
   let sequence = 0;
   const next = (kind: string) => `${id}-${kind}-${++sequence}`;
   const mount = (modSpaceId: string): Mount => ({
@@ -82,7 +93,7 @@ function fakeSpace(
     enabled: true,
   });
   let mod: Mount | undefined = mount(modSpaceId);
-  const files = memoryFiles(origin, () => !!mod?.enabled);
+  const files = new MemoryFiles(origin, () => !!mod?.enabled);
   const checkSession = async (id: string) => {
     if (!sessions.has(id)) throw new HttpError("Unknown session", 404, null);
   };
@@ -111,10 +122,19 @@ function fakeSpace(
       lastCompleted.set(input.sessionId, Date.now());
       yield { turnId, text, done: true };
     },
-    async submit({ sessionId, text }) {
+    async submit(input) {
+      const { sessionId, text, clientMessageId } = input;
       await checkSession(sessionId);
+      const key = clientMessageId && `${sessionId}:${clientMessageId}`;
+      const previous = key && submissions.get(key);
+      if (previous) return previous;
       const id = next("turn");
-      turns.set(id, { sessionId, prompt: text, text: "" });
+      let result = "";
+      if (/^\[cobo-loop:[\w-]+\]\n/.test(text)) {
+        for await (const chunk of reply(input)) result += chunk;
+      }
+      turns.set(id, { sessionId, prompt: text, text: result });
+      if (key) submissions.set(key, id);
       lastCompleted.set(sessionId, Date.now());
       return id;
     },
@@ -128,9 +148,9 @@ function fakeSpace(
       if (turn?.sessionId !== sessionId) throw new HttpError("Unknown turn", 404, null);
       return turn;
     },
-    async readBytes(path) {
-      const file = await files.read(path);
-      return file ? new TextEncoder().encode(file.content) : null;
+    async openFile(path, signal) {
+      signal.throwIfAborted();
+      return files.open(path);
     },
     async listMods() {
       return mod ? [{ ...mod }] : [];
