@@ -10,7 +10,7 @@ export default defineConfig({
   projects: [{ name: "chromium", use: { browserName: "chromium" } }],
   use: { baseURL, screenshot: "on", trace: "retain-on-failure" },
   webServer: {
-    command: "bun server.ts",
+    command: "bun packages/server/src/server.ts",
     url: baseURL,
     env: {
       NODE_ENV: "test",

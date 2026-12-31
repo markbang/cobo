@@ -41,7 +41,7 @@ Playwright 会在 `127.0.0.1:4173` 启动构建产物，失败不重试。请保
 
 ```sh
 NODE_ENV=test COBO_AUTH_MODE=dev COBO_DB_PATH=:memory: \
-  COBO_ORIGIN=http://127.0.0.1:4173 PORT=4173 bun server.ts
+  COBO_ORIGIN=http://127.0.0.1:4173 PORT=4173 bun packages/server/src/server.ts
 ```
 
 单独复验 M1：`bun test packages/server/src/provision/mod-integration.test.ts packages/server/src/memory-pass.test.ts`。前者在临时工作区和只读 Mod 目录中运行实际打包的安装脚本、命令探针和生成的文件钩子，本地模拟 SDK 传输和事件来源。后者使用测试签名回调和本机回环 SDK 端点，不需要真实凭据。
@@ -116,5 +116,5 @@ COBO_ORIGIN=https://cobo.example.org bun packages/cobo-cli/build-mod.ts "$stage"
 | --- | --- |
 | `apps/web` · `packages/ui` | TanStack Start / React 工作台与共享 StyleX 组件 |
 | `packages/protocol` · `packages/sdk` | Zod 协议、类型化 API 客户端和 SSE 事件接收 |
-| `packages/server` · `server.ts` | Hono 路由、认证、存储、Cohub 适配器与 Bun 入口 |
+| `packages/server` | Hono 路由、认证、存储、Cohub 适配器与 Bun 入口 |
 | `packages/cobo-cli` | 沙箱 CLI、Mod 打包与钩子回调 |

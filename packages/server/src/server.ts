@@ -12,7 +12,7 @@ function internalError() {
 }
 
 async function loadBuild() {
-  const dist = join(import.meta.dir, "apps/web/dist");
+  const dist = join(import.meta.dir, "../../../apps/web/dist");
   const entry = join(dist, "server/server.js");
   if (!(await Bun.file(entry).exists()))
     throw new Error("Missing web build. Run `bun run build` first.");
@@ -108,7 +108,7 @@ export async function serverOptions(
 }
 
 if (import.meta.main) {
-  const { createApi } = await import("@cobo/server");
+  const { createApi } = await import("./index");
   const server = Bun.serve(await serverOptions(process.env, createApi));
   console.log(`Cobo listening on ${server.url}`);
 }

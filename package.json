@@ -7,9 +7,9 @@
   "workspaces": ["apps/*", "packages/*"],
   "scripts": {
     "dev": "bun run --parallel dev:api dev:web",
-    "dev:api": "NODE_ENV=development bun --watch server.ts",
+    "dev:api": "NODE_ENV=development bun --watch packages/server/src/server.ts",
     "dev:web": "bun run --cwd apps/web dev",
-    "start": "NODE_ENV=production bun server.ts",
+    "start": "NODE_ENV=production bun packages/server/src/server.ts",
     "build": "bun run --cwd apps/web build && bun scripts/check-server-boundary.ts --built",
     "typecheck": "bun check -b",
     "lint": "oxlint",
@@ -17,9 +17,6 @@
     "check-server-boundary": "bun scripts/check-server-boundary.ts",
     "check-contrast": "bun scripts/check-contrast.ts",
     "e2e": "playwright test --project=chromium --retries=0"
-  },
-  "dependencies": {
-    "@cobo/server": "workspace:*"
   },
   "devDependencies": {
     "@playwright/test": "1.66.1",
