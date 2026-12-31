@@ -4,6 +4,7 @@
   "type": "module",
   "exports": "./src/index.ts",
   "dependencies": {
-    "@cobo/protocol": "workspace:*"
+    "@cobo/protocol": "workspace:*",
+    "eventsource-parser": "4.1.5"
   }
 }
