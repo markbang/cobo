@@ -17,6 +17,7 @@ import {
   notifications,
   type CoboDatabase,
 } from "./db";
+import { readMessage } from "./db/message";
 import { fail } from "./errors";
 import { botProfiles } from "./team";
 
@@ -151,8 +152,8 @@ export class Feed {
         .where(eq(messages.userId, userId))
         .orderBy(messages.createdAt, sql`rowid`)
         .all()
-        .map(({ itemJson, id, botId, cohubTurnId, agentPromptHash }) => ({
-          ...itemJson,
+        .map(({ itemJson, workJson, id, botId, cohubTurnId, agentPromptHash }) => ({
+          ...readMessage({ itemJson, workJson, id, botId }),
           id,
           botId,
           canRecheck:

@@ -24,6 +24,19 @@ test("development runs only the API behind Vite and keeps the event stream open"
   expect(server.timeout).toHaveBeenCalledWith(request, 0);
 });
 
+test("work requests bypass the web app and publishing gets a longer callback deadline", async () => {
+  const options = await serverOptions(development, api);
+  const server = { timeout: mock() };
+  const work = new Request("http://localhost/w/user/project/demo?lang=en");
+  expect(await (await options.fetch(work, server)).text()).toBe("/w/user/project/demo");
+  expect(server.timeout).toHaveBeenCalledWith(work, 60);
+  const publish = new Request("http://localhost/api/internal/cli/work", { method: "POST" });
+  await options.fetch(publish, server);
+  expect(server.timeout).toHaveBeenCalledWith(publish, 90);
+  expect((await options.fetch(new Request("http://localhost/work"), server)).status).toBe(404);
+  expect(server.timeout).toHaveBeenCalledTimes(2);
+});
+
 test("only GET /api/workbench gets a bounded provisioning timeout", async () => {
   const options = await serverOptions(development, api);
   const server = { timeout: mock() };
@@ -97,6 +110,7 @@ test("the built app serves API, client assets and sanitized SSR from one listene
     const get = (path: string, method = "GET") => fetch(new URL(path, server.url), { method });
     expect(await (await get("/api")).text()).toBe("/api");
     expect(await (await get("/api/workbench")).text()).toBe("/api/workbench");
+    expect(await (await get("/w/user/project/demo")).text()).toBe("/w/user/project/demo");
     const page = await get("/apiary");
     expect(await page.text()).toBe("rendered");
     expect(page.headers.get("cache-control")).toBe("no-store");

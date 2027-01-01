@@ -61,6 +61,81 @@ test("unsafe schemes, relative paths, credentials, code and image sources stay i
   }
 });
 
+const work = `/w/${id}`;
+const named = "/w/alice-1/art_studio/today-2";
+
+test("work paths stay clickable in prose, inline titles and additional references", () => {
+  const text = `查看：${work}，或[**图表**](${named}?lang=zh-CN&title=%E6%98%9F+map#details)。`;
+  for (const view of [
+    <Prose text={text} />,
+    <InlineText text={text} />,
+    <CardLinks title="更多" fallback={text} />,
+  ]) {
+    const html = renderToStaticMarkup(view);
+    expect(html.match(/<a /g)).toHaveLength(2);
+    expect(html).toContain(`href="${work}" target="_blank" rel="noopener noreferrer">${work}</a>`);
+    expect(html).toContain(
+      `href="${named}?lang=zh-CN&amp;title=%E6%98%9F+map#details" target="_blank" rel="noopener noreferrer"><strong>图表</strong></a>`,
+    );
+  }
+  const card = renderToStaticMarkup(
+    <CardLinks title={`[查看](${work})`} fallback={`${work} ${named} ${named}`} />,
+  );
+  expect(card.match(/<a /g)).toHaveLength(1);
+  expect(card).toContain(`href="${named}"`);
+  expect(renderToStaticMarkup(<Prose text={text} preview />)).not.toContain("href=");
+});
+
+test("inline handoff text only activates the work among inert destinations", () => {
+  const text = `See [report](${work}), [api](/api/help), [other](javascript:void), [data](data:,test) or [script](vbscript:void).`;
+  const html = renderToStaticMarkup(<InlineText text={text} />);
+  expect(html.match(/<a /g)).toHaveLength(1);
+  expect(html).toContain(`href="${work}"`);
+  expect(html).not.toMatch(/\/api\/help|javascript:|data:|vbscript:/);
+});
+
+test("work links require a literal path and the exact site, without making private routes clickable", () => {
+  const location = Object.getOwnPropertyDescriptor(globalThis, "location");
+  const origin = "https://app.example.org";
+  Object.defineProperty(globalThis, "location", { configurable: true, value: new URL(origin) });
+  try {
+    const wiki = "https://en.wikipedia.org/w/index.php?title=World_Wide_Web";
+    const docs = `https://docs.example.org/w/document/${id}?ref=${id}`;
+    const text = `[查看](${origin}${work}) （${origin}${named}） ${source} [Wiki](${wiki}) ${docs}.`;
+    const html = renderToStaticMarkup(<Prose text={text} />);
+    for (const url of [work, named, source, wiki, docs]) expect(html).toContain(`href="${url}"`);
+    for (const url of [
+      `${work}/extra`,
+      `${work}/../api/help`,
+      `${work}\\extra`,
+      `/w/${id.toUpperCase()}`,
+      `//w/${id}`,
+      `/api/view?work=${id}`,
+      `javascript:${work}`,
+      `data:${work}`,
+      `vbscript:${work}`,
+      `https://other.example.org${work}`,
+      `${origin}.fake.test${named}`,
+      `${origin}:444${named}`,
+      `${origin}@example.org${work}`,
+      `${origin}/w/index.php`,
+      `https://user:pass@example.org/w/index.php`,
+      `${origin}/api/help`,
+      `${origin}/a/..${work}`,
+      `${work}?to=%2Fapi%2Fhelp`,
+      `${work}?next=%2F%2Fexample.org`,
+      `${named}?to=javascript:alert`,
+    ]) {
+      expect(renderToStaticMarkup(<Prose text={`[查看](${url}) ${url}`} />), url).not.toContain(
+        "href=",
+      );
+    }
+  } finally {
+    if (location) Object.defineProperty(globalThis, "location", location);
+    else Reflect.deleteProperty(globalThis, "location");
+  }
+});
+
 test("links are not nested or enabled inside static file previews", () => {
   const text = `[${mirror}](${source}) and <${source}>.`;
   const html = renderToStaticMarkup(<Prose text={text} />);

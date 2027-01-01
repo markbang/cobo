@@ -7,6 +7,7 @@ import { useAction, useCobo } from "./connection";
 import { decisionAt } from "./model";
 import { Comparison, EditableDecision } from "./decision-cards";
 import { decisionResult } from "./decision-result";
+import { Work } from "./work";
 
 type Choices = Pick<DecisionCard, "messageId" | "blockId" | "options">;
 
@@ -86,6 +87,7 @@ export function Interaction({
 }) {
   const { snapshot } = useCobo();
   const { component, fallback } = spec;
+  if (component.kind === "work") return <Work card={component} />;
   if (component.kind !== "options" && component.kind !== "artifact") {
     const card = decisionAt(snapshot!.decisions, messageId, blockId);
     if (card && (card.kind ?? "decision") === component.kind)

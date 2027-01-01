@@ -7,13 +7,13 @@ import { migrate } from "drizzle-orm/bun-sqlite/migrator";
 export function migrateLegacy(
   sqlite: Database,
   dir: string,
-  version: "M0" | "M2" | "agent-v1" | "agent-v2" | "agent-v3",
+  version: "M0" | "M2" | "agent-v1" | "agent-v2" | "agent-v3" | "artifact-size",
 ) {
   const migrations = join(import.meta.dir, "migrations");
   const journal = JSON.parse(readFileSync(join(migrations, "meta/_journal.json"), "utf8"));
   const entries = journal.entries.slice(
     0,
-    { M0: 1, M2: 2, "agent-v1": 3, "agent-v2": 4, "agent-v3": 5 }[version],
+    { M0: 1, M2: 2, "agent-v1": 3, "agent-v2": 4, "agent-v3": 5, "artifact-size": 6 }[version],
   );
   mkdirSync(join(dir, "meta"));
   writeFileSync(join(dir, "meta/_journal.json"), JSON.stringify({ ...journal, entries }));

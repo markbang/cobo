@@ -18,12 +18,14 @@ import { messages } from "../src/db";
 import { serverOptions } from "../src/server";
 import { agentMemoryFixture, type MemoryStep } from "./agent-memory-fixture";
 import { sandbox, type Denial } from "./parity-cli";
+import { workFixture, type WorkStep } from "./work-fixture";
 
 export type Step = MemoryStep & {
   opening?: string;
   answer?: string;
   failed?: boolean;
   file?: { name: string; content: string } | { name: string; zip: true };
+  work?: WorkStep;
   rejectPrivate?: boolean;
   commands?: string[][];
   hold?: boolean;
@@ -37,8 +39,9 @@ export type Step = MemoryStep & {
 const workspace = process.argv[2];
 const script: Step[] = JSON.parse(process.argv[3]);
 const userUuid = "alice";
-const spaceId = "personal-alice";
-const space = { id: spaceId, userUuid };
+const exercisesWorks = script.some((step) => step.work);
+const spaceId = exercisesWorks ? crypto.randomUUID() : "personal-alice";
+const space = { id: spaceId, userUuid, ...(exercisesWorks && { slug: "desk" }) };
 const root = `/api/spaces/${spaceId}`;
 const json = Response.json;
 const sessions = new Set<string>();
@@ -50,6 +53,7 @@ const api = Bun.serve({
   fetch: () => new Response(null, { status: 503 }),
 });
 const cli = sandbox(workspace, api.url.origin);
+const works = exercisesWorks ? workFixture(workspace, space, files, api.url.origin) : null;
 const gates = new Map<string, ReturnType<typeof Promise.withResolvers<void>>>();
 function gate(name: string) {
   if (!gates.has(name)) gates.set(name, Promise.withResolvers<void>());
@@ -172,6 +176,7 @@ async function perform(turn: Turn) {
   for (const args of step.commands ?? []) await run(args);
   if (step.mergedTasks) return;
   if (step.hold) await gate("continue").promise;
+  if (step.work) await works!.deliver(step.work, turn, run);
   if (step.file) {
     const { name } = step.file;
     assert.match(outputDir, /^bots\/cos\/deliverables\/[a-f0-9-]{36}$/);
@@ -300,6 +305,7 @@ const upstream = Bun.serve({
     const { pathname: path, searchParams } = new URL(req.url);
     const auth = req.headers.get("authorization")!;
     const execution = cli.issued.get(auth);
+    if (works && path.startsWith("/api/apps")) return works.handle(req, !!execution);
     assert.ok(execution || auth === "Bearer fixture-alice");
     if (execution) execution.push(path);
     if (path === "/api/me") {
@@ -336,6 +342,14 @@ const upstream = Bun.serve({
       return json({ run: { id: "probe", spaceId, status: "completed", result: { exitCode: 0 } } });
     if (path === `${root}/fs/stat` || path === `${root}/fs/download`) {
       const target = searchParams.get("path")!;
+      if (
+        works &&
+        path.endsWith("/stat") &&
+        files.some((file) => file.path.startsWith(`${target}/`))
+      ) {
+        assert.ok(statSync(join(workspace, target)).isDirectory());
+        return json({ path: target, type: "dir" });
+      }
       if (!files.some((file) => file.path === target))
         return json({ code: "path_not_found" }, { status: 404 });
       const disk = join(workspace, target);
@@ -512,6 +526,14 @@ const options = await serverOptions(env, () => app);
 api.reload({
   async fetch(req, server) {
     const response = await options.fetch(req, server);
+    if (
+      works &&
+      /^(application\/json|text\/html)/.test(response.headers.get("content-type") ?? "")
+    ) {
+      const text = await response.clone().text();
+      const privateIds = [spaceId, ...sessions, ...turns.map((turn) => turn.id)];
+      assert.ok(!privateIds.some((id) => text.includes(id)), "Leaked a private binding");
+    }
     if (response.status === 400 && new URL(req.url).pathname.startsWith("/api/internal/cli/"))
       rejections.push(await response.clone().json());
     return response;

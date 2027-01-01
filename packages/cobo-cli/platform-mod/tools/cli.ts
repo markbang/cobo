@@ -50,7 +50,7 @@ async function run(args: string[]) {
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
       body,
       redirect: "manual",
-      signal: AbortSignal.timeout(action === "artifact" ? 300_000 : 90_000),
+      signal: AbortSignal.timeout(action === "artifact" || action === "work" ? 300_000 : 90_000),
     }).catch(() => undefined);
   let response = await send();
   if (!response || [502, 503, 504].includes(response.status)) {
@@ -69,6 +69,18 @@ async function run(args: string[]) {
     ("ok" in reply && reply.ok !== true)
   )
     throw new CliError("invalid_callback_response");
+  if (action === "work") {
+    const { messageId, blockId, workId } = reply as Record<string, unknown>;
+    if (
+      ![messageId, blockId].every(
+        (id) => typeof id === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(id),
+      ) ||
+      typeof workId !== "string" ||
+      !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(workId)
+    )
+      throw new CliError("invalid_work_receipt");
+    return JSON.stringify({ messageId, blockId, workId });
+  }
   return JSON.stringify(reply);
 }
 

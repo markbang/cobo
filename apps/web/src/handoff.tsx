@@ -4,6 +4,7 @@ import { ArrowRight, ChevronDown, Paperclip } from "lucide-react";
 import { useContext, useId, useLayoutEffect, useState } from "react";
 import { Artifact, PreviewResized } from "./artifact";
 import { useCobo } from "./connection";
+import { InlineText } from "./prose";
 import { reportedFiles } from "./team-model";
 import "./handoff.css";
 
@@ -25,6 +26,7 @@ export function Handoff({ job }: { job: BotHandoff }) {
   }, [open, resized]);
   if (!from || !to || !other) return null;
   const label = `${from.name} → ${to.name}`;
+  const linkedGoal = open && job.goal.includes("/w/");
   return (
     <section className="handoff" aria-label={`${t("协作", "Handoff")} ${label}`}>
       <button
@@ -47,14 +49,23 @@ export function Handoff({ job }: { job: BotHandoff }) {
           </span>
           <ChevronDown size={16} />
         </span>
-        <span className="handoff-goal" id={`${id}-goal`}>
-          {job.goal}
-        </span>
+        {!linkedGoal && (
+          <span className="handoff-goal" id={`${id}-goal`}>
+            {job.goal}
+          </span>
+        )}
       </button>
       <div id={id} hidden={!open}>
         {open && (
           <>
-            {job.report && <p>{job.report}</p>}
+            {linkedGoal && (
+              <p id={`${id}-goal`}>
+                <InlineText text={job.goal} />
+              </p>
+            )}
+            {job.report && (
+              <p>{job.report.includes("/w/") ? <InlineText text={job.report} /> : job.report}</p>
+            )}
             {reportedFiles(snapshot!, job).map((props) => (
               <Artifact key={props.file.id} {...props} />
             ))}

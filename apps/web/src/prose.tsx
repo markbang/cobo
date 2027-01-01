@@ -1,6 +1,6 @@
 import { useEffect, useEffectEvent, useState } from "react";
 import Markdown, { type Components } from "react-markdown";
-import { externalLinks } from "./external-links";
+import { externalLinks, hasLink } from "./external-links";
 
 const components: Components = {
   img: ({ alt }) => <>{alt}</>,
@@ -16,7 +16,7 @@ const components: Components = {
 };
 
 export function InlineText({ text }: { text: string }) {
-  if (!/https?:\/\//i.test(text)) return text;
+  if (!hasLink.test(text)) return text;
   return (
     <Markdown
       components={components}
@@ -30,7 +30,7 @@ export function InlineText({ text }: { text: string }) {
 }
 
 export function CardLinks({ title, fallback }: { title: string; fallback?: string }) {
-  if (!fallback || !/https?:\/\//i.test(fallback)) return null;
+  if (!fallback || !hasLink.test(fallback)) return null;
   return (
     <span className="card-links">
       <Markdown skipHtml components={components} rehypePlugins={[[externalLinks, title]]}>

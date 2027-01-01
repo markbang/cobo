@@ -105,7 +105,7 @@ function legacyState(path: string, dir: string) {
       expected: rows(sqlite, table).map((row) => ({
         ...row,
         ...(attributed.includes(table) && { bot_id: "cos" }),
-        ...(table === "messages" && { agent_prompt_hash: null }),
+        ...(table === "messages" && { agent_prompt_hash: null, work_json: null }),
         ...(table === "artifacts" && { size: null }),
       })),
     }));

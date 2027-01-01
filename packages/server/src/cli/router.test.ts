@@ -1,10 +1,12 @@
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { findUser, registerUser } from "../auth/users";
+import { SdkCohubAdapter } from "../cohub";
 import { assistants, decisions, handoffs, hookDeliveries, loops, messages, workers } from "../db";
 import { createApiRuntime } from "../index";
 import { loopPrompt } from "../loops";
 import { agentTask } from "../team";
+import { addMessage } from "../thread";
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -196,6 +198,7 @@ test("automation turns are restricted before dispatch to every CLI domain, inclu
   const forbidden: [string, object][] = [
     ["preferences-set", { theme: "dark" }],
     ["spawn", { task: "Delegate" }],
+    ["work", { slug: "app", title: "App", targetType: "port", targetRef: "3000" }],
     ["loop-update", { id: loop.id, enabled: false }],
   ];
   for (const [action, payload] of forbidden) {
@@ -303,6 +306,67 @@ test("delivery is serialized, action and payload bound, and shared immediately w
   const receipts = JSON.stringify(db.select().from(hookDeliveries).all());
   expect(receipts).not.toContain(key);
   expect(receipts).not.toMatch(/Ship today|Changed action|current-turn|Ask me about|private notes/);
+});
+
+test("work retries replay the verified receipt without republishing or making a decision", async () => {
+  const { service, post, feed, owner } = await fixture();
+  const payload = { slug: "clock", title: "Clock", targetType: "port", targetRef: "3000" };
+  const key = crypto.randomUUID();
+  for (const sessionId of ["memory-alice", "worker-alice", "main-alice"]) {
+    expect((await post("work", payload, key, { sessionId })).status).toBe(403);
+  }
+  const space = await service.run(
+    { ...owner, accessToken: "browser" },
+    (ctx) => {
+      addMessage(
+        ctx,
+        "user",
+        [{ type: "markdown", text: "Ask me about the date" }],
+        "current-turn",
+      );
+      return ctx.space;
+    },
+    { existingOnly: true },
+  );
+  const workId = crypto.randomUUID();
+  const component = {
+    kind: "work",
+    workType: "web",
+    visibility: "public",
+    title: payload.title,
+    workId,
+  } as const;
+  const publishWork = mock(async () => component);
+  using _adapter = spyOn(SdkCohubAdapter.prototype, "getSpace").mockResolvedValue({
+    ...space,
+    publishWork,
+  });
+  const [first, replay] = await Promise.all([
+    post("work", payload, key),
+    post("work", payload, key),
+  ]);
+  expect([first.status, replay.status]).toEqual([200, 200]);
+  const receipt = await first.json();
+  expect(receipt).toEqual({ workId, blockId: expect.any(String), messageId: expect.any(String) });
+  expect(await replay.json()).toEqual(receipt);
+  expect((await post("work", { ...payload, title: "Changed" }, key)).status).toBe(409);
+  expect(publishWork).toHaveBeenCalledTimes(1);
+  expect(publishWork).toHaveBeenCalledWith(payload, expect.any(Function));
+  expect(feed.snapshot().thread.slice(1)).toMatchObject([
+    {
+      id: receipt.messageId,
+      status: "complete",
+      role: "assistant",
+      parts: [
+        {
+          type: "interaction",
+          blockId: receipt.blockId,
+          spec: { fallback: `[Clock](/w/${workId})`, component },
+        },
+      ],
+    },
+  ]);
+  expect(feed.snapshot().decisions).toBeEmpty();
 });
 
 test("agent say and card preserve external UUID links in storage and SSE", async () => {

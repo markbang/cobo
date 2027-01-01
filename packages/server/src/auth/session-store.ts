@@ -5,7 +5,8 @@ import { logtoSessions as sessions, type CoboDatabase } from "../db";
 
 export const SESSION_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 
-type Session = Omit<typeof sessions.$inferSelect, "data"> & { data: SessionData };
+type LoginData = SessionData & { returnTo?: string };
+type Session = Omit<typeof sessions.$inferSelect, "data"> & { data: LoginData };
 
 function aad({ sessionId, version, expiresAt }: Omit<Session, "data">) {
   return Buffer.from(`v2:${sessionId}:${version}:${expiresAt}`);
@@ -60,7 +61,7 @@ export function createSessionStore(
     }
   }
 
-  function create(data: SessionData, ttl = SESSION_TTL_MS) {
+  function create(data: LoginData, ttl = SESSION_TTL_MS) {
     const session = { sessionId: randomUUID(), data, version: 1, expiresAt: now() + ttl };
     db.insert(sessions)
       .values({ ...session, data: encrypt(session) })

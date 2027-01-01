@@ -1,16 +1,19 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, mock, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { InteractionSpec } from "@cobo/protocol";
+import { InteractionSpec, type WorkCard, workPath } from "@cobo/protocol";
 import { eq } from "drizzle-orm";
 import { parseState } from "../../../cobo-cli/platform-mod/tools/memory-state";
 import { initializeAgentMemory } from "../agent-memory";
 import { openArtifact } from "../artifacts";
-import { FakeCohubAdapter } from "../cohub";
+import { FakeCohubAdapter, type WorkInput } from "../cohub";
+import { assertInlineReply } from "../cohub/inline";
 import { artifacts, assistants, bots, messages, openDatabase, userPreferences, users } from "../db";
+import { fail } from "../errors";
 import { Feed } from "../feed";
+import { reportBot, tellBot } from "../handoffs";
 import type { Workspace } from "../service";
 import { agentTask, forBot } from "../team";
-import { addMessage, cardFor, send } from "../thread";
+import { addAgentCard, addMessage, cardFor, send } from "../thread";
 import type { CliCall } from "./types";
 import { workbenchCommand } from "./workbench";
 
@@ -127,6 +130,289 @@ test("say delivers separate final messages and excludes private fields, memory r
     { status: "complete", role: "assistant", parts: [{ text: "**可以发布**" }] },
   ]);
   expect(ctx.feed.snapshot().artifacts).toEqual([]);
+});
+
+test("say and generic card strings use relative work links, including option labels", async () => {
+  const { ctx, run, turnId } = await fixture();
+  const path = `${workPath(crypto.randomUUID())}?lang=en#intro`;
+  const url = ctx.origin + path;
+  const markdown = `[Open](${url})`;
+  const fallback = `[Open](${path})`;
+  await run("say", { text: `${markdown} ${url}` });
+  const component = { kind: "options", title: markdown, options: [{ id: "view", label: url }] };
+  await run("card", { spec: { version: 1, fallback: markdown, component } });
+  expect(ctx.feed.snapshot().thread.slice(1)).toMatchObject([
+    { parts: [{ text: `${fallback} ${path}` }] },
+    { parts: [{ spec: { fallback, component: { title: fallback, options: [{ label: path }] } } }] },
+  ]);
+  expect(JSON.stringify(ctx.db.select().from(messages).all())).not.toContain(ctx.origin);
+  for (const text of [`${ctx.origin}/w/${turnId}`, `[File is ready](${url})`])
+    await expect(run("say", { text })).rejects.toThrow("invalid_request");
+});
+
+function publisher(ctx: Workspace) {
+  const workId = crypto.randomUUID();
+  const publish = mock(async ({ title, subtitle, visibility }: WorkInput): Promise<WorkCard> => ({
+    kind: "work",
+    workId,
+    title,
+    subtitle,
+    visibility: visibility ?? "public",
+    workType: "web",
+  }));
+  ctx.space.publishWork = publish;
+  return publish;
+}
+
+test("only verified work can create a complete card; neither forged cards nor actions affect the inbox", async () => {
+  const { ctx, run, turnId, outputDir } = await fixture();
+  const publish = publisher(ctx);
+  const input = {
+    slug: "launch",
+    title: "发布会",
+    subtitle: "实时数据",
+    targetType: "directory",
+    targetRef: `${outputDir}/site`,
+    visibility: "space",
+    hideHeader: true,
+  };
+  const result = await run("work", input);
+  expect(publish).toHaveBeenCalledWith(input, expect.any(Function));
+  const item = ctx.feed.snapshot().thread.at(-1)!;
+  const part = item.parts[0];
+  if (part.type !== "interaction") throw new Error("Missing card");
+  const { blockId, spec } = part;
+  if (spec.component.kind !== "work") throw new Error("Missing work");
+  const { workId } = spec.component;
+  expect(result).toEqual({ messageId: item.id, blockId, workId });
+  expect(cardFor(ctx, item.id, blockId)).toEqual({ turnId, component: spec.component });
+  expect(JSON.stringify(item)).not.toMatch(/bots\/|targetRef|https?:|hideHeader/);
+  const before = ctx.feed.snapshot();
+  expect(before.decisions).toBeEmpty();
+  expect(() => assertInlineReply([part])).toThrow();
+  expect(() => addAgentCard(ctx, turnId, "forged", spec)).toThrow("invalid_request");
+  expect(() => addMessage(ctx, "assistant", [part])).toThrow("invalid_request");
+  expect(() =>
+    addMessage(ctx, "assistant", [{ type: "markdown", text: "extra" }, part], turnId),
+  ).toThrow("invalid_request");
+  await expect(run("card", { spec })).rejects.toThrow("invalid_request");
+  expect(() =>
+    send(ctx, { type: "decision.resolve", messageId: item.id, blockId, optionId: "yes" }),
+  ).toThrow("invalid_request");
+  for (const patch of [
+    { workId: turnId },
+    { title: ctx.space.id },
+    { visibility: "public" as const },
+    { url: ctx.origin },
+  ]) {
+    publish.mockResolvedValueOnce({ ...spec.component, ...patch });
+    await expect(run("work", input)).rejects.toThrow("unavailable");
+  }
+  expect(ctx.feed.snapshot()).toEqual(before);
+});
+
+test("port revisions require the current member's completed delivery, not a link or CLI claim", async () => {
+  const { ctx, run, turn } = await fixture();
+  const { db, userId } = ctx;
+  const input = { slug: "clock", title: "Clock", targetType: "port", targetRef: "3000" };
+  publisher(ctx);
+  await run("work", input);
+  const item = ctx.feed.snapshot().thread.at(-1)!;
+  const part = item.parts[0];
+  if (part.type !== "interaction") throw new Error("Missing card");
+  const { component } = part.spec;
+  if (component.kind !== "work") throw new Error("Missing work");
+  const { workId } = component;
+  ctx.space.publishWork = async (_, ownsWork) => {
+    if (!ownsWork?.(workId)) fail("forbidden");
+    return component;
+  };
+  const pm = turn("Update clock", forBot(ctx, "pm"));
+  await expect(pm.run("work", input)).rejects.toThrow("forbidden");
+  await expect(pm.run("work", { ...input, ownsWork: true })).rejects.toThrow("invalid_request");
+
+  db.insert(users)
+    .values({ id: "other", cohubUserId: "other", logtoSub: "other", displayName: "Bob" })
+    .run();
+  const saved = eq(messages.id, item.id);
+  db.update(messages).set({ userId: "other" }).where(saved).run();
+  const update = turn("Update clock");
+  await expect(update.run("work", input)).rejects.toThrow("forbidden");
+  await update.run("say", { text: part.spec.fallback });
+  const { itemJson, workJson } = db.select().from(messages).where(saved).get()!;
+  expect(itemJson.parts).toEqual([{ type: "markdown", text: part.spec.fallback }]);
+  expect(workJson).toEqual({ blockId: part.blockId, component });
+  const legacy = { ...itemJson, botId: undefined };
+  for (const patch of [
+    { id: "wrong" },
+    { botId: "pm" },
+    { role: "user" as const },
+    { status: "streaming" as const },
+    { status: "failed" as const },
+    { parts: [...itemJson.parts, ...itemJson.parts] },
+  ]) {
+    db.update(messages)
+      .set({ userId, itemJson: { ...legacy, ...patch } })
+      .where(saved)
+      .run();
+    await expect(update.run("work", input)).rejects.toThrow("forbidden");
+  }
+  for (const invalid of [
+    null,
+    { blockId: "", component },
+    { blockId: part.blockId, component: { ...component, workId: crypto.randomUUID() } },
+    { blockId: part.blockId, component, extra: true },
+  ]) {
+    db.update(messages).set({ itemJson: legacy, workJson: invalid }).where(saved).run();
+    await expect(update.run("work", input)).rejects.toThrow("forbidden");
+  }
+  db.update(messages)
+    .set({ itemJson: legacy, workJson, cohubSessionId: null, cohubTurnId: null })
+    .where(saved)
+    .run();
+  expect(await update.run("work", input)).toMatchObject({ workId });
+});
+
+test("reject invalid work grants, raw metadata and nonliteral paths before publishing", async () => {
+  const { ctx, run, prompt, outputDir, turnId } = await fixture();
+  const publish = publisher(ctx);
+  const input = {
+    slug: "sample",
+    title: "Sample",
+    targetType: "file",
+    targetRef: `${outputDir}/demo/index.html`,
+  };
+  for (const patch of [
+    { prompt: "[cobo-loop:scheduled]" },
+    { sessionId: ctx.memorySessionId! },
+    { source: "hook" as const },
+    { turnId: crypto.randomUUID() },
+    { prompt: prompt.replace(outputDir, "bots/pm/deliverables/private") },
+  ])
+    await expect(run("work", input, patch)).rejects.toThrow("forbidden");
+  for (const patch of [
+    { slug: "-invalid" },
+    { slug: turnId },
+    { title: "\u200b" },
+    { title: `${"a".repeat(200)} ${ctx.mainSessionId}` },
+    { subtitle: "api_key=private" },
+    { title: ctx.origin + workPath(crypto.randomUUID()) },
+    { visibility: "internal" },
+    { hideHeader: 1 },
+    { workId: crypto.randomUUID() },
+    { targetType: "port", targetRef: 3000 },
+    { targetType: "port", targetRef: "8080" },
+    { targetType: "port", targetRef: "5173/" },
+    ...[
+      outputDir,
+      `${outputDir}2/index.html`,
+      `/${input.targetRef}`,
+      `${outputDir}/../index.html`,
+      `${outputDir}/dir/.env`,
+      `${outputDir}/dir\\index.html`,
+      `${outputDir}/%2e%2e/index.html`,
+      `${outputDir}/dir//index.html`,
+      `${outputDir}/index.html?x=1`,
+      `${outputDir}/index.html\0`,
+    ].map((targetRef) => ({ targetRef })),
+  ])
+    await expect(run("work", { ...input, ...patch })).rejects.toThrow("invalid_request");
+  expect(publish).not.toHaveBeenCalled();
+  await run("work", input);
+  expect(publish).toHaveBeenCalledWith(input, expect.any(Function));
+  const title = `  [预览]\n${"👩🏽‍🎨".repeat(120)}`;
+  const subtitle = "进".repeat(242);
+  await run("work", { ...input, title, subtitle, targetType: "port", targetRef: "5173" });
+  const expectedTitle = `[预览] ${"👩🏽‍🎨".repeat(114)}…`;
+  expect(publish.mock.calls.at(-1)?.[0]).toMatchObject({
+    title: expectedTitle,
+    subtitle: "进".repeat(239) + "…",
+  });
+  const part = ctx.feed.snapshot().thread.at(-1)!.parts[0];
+  if (part.type !== "interaction") throw new Error("Missing card");
+  expect(part.spec.fallback).toStartWith("[\\[预览\\] ");
+});
+
+test("only the exact in-flight prompt may deliver before acceptance, including a steered follow-up", async () => {
+  const { ctx, run } = await fixture();
+  const publish = publisher(ctx);
+  const jobs: Promise<void>[] = [];
+  ctx.background = (job) => jobs.push(job);
+  const submitted = [Promise.withResolvers<string>(), Promise.withResolvers<string>()];
+  const accept = submitted.map(() => Promise.withResolvers<void>());
+  const finish = Promise.withResolvers<void>();
+  let count = 0;
+  ctx.space.stream = async function* (input) {
+    const index = count++;
+    submitted[index].resolve(input.text);
+    await accept[index].promise;
+    const turnId = `queued-${index}`;
+    input.onAccepted!(turnId);
+    await finish.promise;
+    yield { turnId, done: true, text: "", mergedIntoTurnId: index ? undefined : "queued-1" };
+  };
+  send(ctx, "Build a clock");
+  send(ctx, "Add a /workspace/private theme");
+  const input = { slug: "clock", title: "Clock", targetType: "port", targetRef: "5173" };
+  for (const [index, task] of submitted.entries()) {
+    const prompt = await task.promise;
+    const turnId = `queued-${index}`;
+    const forged = agentTask(ctx, JSON.parse(prompt).task).text;
+    await expect(run("work", input, { turnId, prompt: forged })).rejects.toThrow("forbidden");
+    await run("work", input, { turnId, prompt });
+    accept[index].resolve();
+  }
+  finish.resolve();
+  await Promise.all(jobs);
+  const prompt = await submitted[1].promise;
+  await expect(run("work", input, { turnId: "unbound", prompt })).rejects.toThrow("forbidden");
+  expect(publish).toHaveBeenCalledTimes(2);
+  expect(ctx.feed.snapshot().thread.slice(1)).toMatchObject([
+    { role: "user", status: "complete" },
+    { role: "user", status: "complete" },
+    { role: "assistant", status: "complete" },
+    { role: "assistant", status: "complete" },
+  ]);
+});
+
+test("an active handoff can deliver from its own directory and report the work path", async () => {
+  const { ctx, turnId, turn } = await fixture();
+  const done = Promise.withResolvers<"completed">();
+  const jobs: Promise<void>[] = [];
+  ctx.background = (job) => jobs.push(job);
+  ctx.space.waitNative = async () => done.promise;
+  const publish = publisher(ctx);
+  const { handoffId, targetTurnId } = await tellBot(ctx, turnId, "delegate", {
+    toBotId: "pm",
+    goal: "Build dashboard",
+  });
+  const pm = forBot(ctx, "pm");
+  const { prompt } = (await ctx.space.settled(pm.mainSessionId, targetTurnId))!;
+  const { outputDir } = JSON.parse(prompt);
+  const { run } = turn("internal", pm, false);
+  const input = {
+    slug: "demo",
+    title: "Dashboard",
+    targetType: "file",
+    targetRef: `${outputDir}/index.html`,
+  };
+  const deliver = () => run("work", input, { turnId: targetTurnId, prompt });
+  await expect(run("work", input, { turnId: targetTurnId })).rejects.toThrow("forbidden");
+  const receipt = await deliver();
+  if (!("workId" in receipt) || typeof receipt.workId !== "string")
+    throw new Error("Missing receipt");
+  expect(ctx.feed.snapshot().thread.at(-1)).toMatchObject({
+    botId: "pm",
+    status: "complete",
+    parts: [{ spec: { component: { kind: "work", workId: receipt.workId } } }],
+  });
+  const report = `Dashboard: ${workPath(receipt.workId)}`;
+  await reportBot(pm, targetTurnId, "report", { handoffId, report });
+  await expect(deliver()).rejects.toThrow("forbidden");
+  expect(publish).toHaveBeenCalledTimes(1);
+  done.resolve("completed");
+  await Promise.all(jobs);
+  expect(ctx.feed.snapshot().handoffs).toMatchObject([{ status: "completed", report }]);
 });
 
 test("all controlled cards preserve fallback and turn binding; only decisions enter the pending inbox", async () => {

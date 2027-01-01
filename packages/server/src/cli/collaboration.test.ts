@@ -175,6 +175,46 @@ test("long collaboration tasks use native submit and status-only waits, never fu
   expect(ctx.feed.snapshot().thread).toBeEmpty();
 });
 
+test("handoffs normalize works only in the public goal and report, never private context", async () => {
+  const { ctx, pm, db, submissions, settle } = await fixture();
+  const path = `/w/${crypto.randomUUID()}`;
+  const named = "/w/ana/charts/traffic?lang=en#week";
+  const context = `Private notes: ${origin}${named}`;
+  const goal = `Check [Traffic](${origin}${path})`;
+  await call(ctx, "tell", { ...assignment, goal, context });
+  const { id: handoffId, targetTurnId } = db.select().from(handoffs).get()!;
+  const target = { turnId: targetTurnId! };
+  const prompt = JSON.parse(submissions[0].text).task;
+  const savedGoal = `Check [Traffic](${path})`;
+  expect(JSON.parse(prompt.split("\n").at(-1))).toMatchObject({ context, goal: savedGoal });
+  expect(prompt).toMatch(/cobo work.*cobo report once.*by title.*cobo say/);
+  for (const report of [
+    `${origin}/w/${handoffId}`,
+    `${path}?ref=${target.turnId}`,
+    `${origin}${path}?next=%2Fapi%2Fhelp`,
+    `${origin}/api/internal/cli/say`,
+    `https://other.example.org${path}`,
+  ]) {
+    await expect(call(pm, "report", { handoffId, report }, target)).rejects.toThrow(
+      "invalid_request",
+    );
+  }
+  expect(submissions).toHaveLength(1);
+  const report = (prefix: string) => `See [Traffic](${path}) or ${prefix}${named}.`;
+  const result = { handoffId, report: report(origin) };
+  await call(pm, "report", result, target);
+  await call(pm, "report", result, target);
+  expect(submissions).toHaveLength(2);
+  const summary = JSON.parse(submissions[1].text).task;
+  expect(checkOwnerTask(summary, "report", report(""))).toMatchObject({ goal: savedGoal });
+  expect(summary).not.toContain(context);
+  await settle(0, "completed");
+  await settle(1, "completed");
+  expect(ctx.feed.snapshot().handoffs).toMatchObject([
+    { goal: savedGoal, report: report(""), status: "completed" },
+  ]);
+});
+
 test("native handoff steers just the active target, pins its CLI artifact and permits silent synthesis", async () => {
   const { ctx, pm, db, space, submissions, corrections, settle } = await fixture();
   const ref = await call(ctx, "tell", assignment);

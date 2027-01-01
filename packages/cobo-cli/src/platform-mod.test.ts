@@ -21,6 +21,7 @@ const skills = [
   "cobo-parallel-work",
   "cobo-team",
   "cobo-tradeoffs",
+  "cobo-work",
   "cobo-workbench",
 ];
 const offline = ["tools/cobo.ts", "tools/learn.ts", "tools/memory-state.ts"];
@@ -144,6 +145,38 @@ test("a public build for the requester goes straight to a private attachment, no
   expect(policy).toMatch(/explicit approval.*publication.*remote push.*spending.*destructive/);
   expect(policy).toMatch(/external HTTP\(S\).*UUIDs.*never internal IDs or credentials/);
   expect(read(skillPath("cobo-decision"))).toMatch(/no reasonable default.*lacks approval/);
+});
+
+test("requested works ship by card without changing private delivery or handoff rules", () => {
+  const work = read(skillPath("cobo-work"));
+  for (const path of [
+    system,
+    "AGENTS.md",
+    ...["cobo-delivery", "cobo-team", "cobo-decision"].map(skillPath),
+  ])
+    expect(read(path)).toContain("`cobo-work`");
+  expect(read(system)).toMatch(/`cobo work` without a confirmation card/);
+  expect(work).toMatch(/private original.*`cobo artifact`/);
+  expect(work).toMatch(/same slug.*[Oo]mit visibility on updates to preserve access/);
+  expect(work).toMatch(/exit 0.*`messageId`.*`blockId`.*`workId`.*no duplicate.*`cobo report`/);
+  expect(work).toContain("this turn's outer `outputDir`");
+  expect(work).toContain("raw worktree");
+});
+
+test("work instructions restrict the viewer, never promise confidentiality of static assets", () => {
+  const work = read(skillPath("cobo-work"));
+  for (const policy of [read(system), work]) {
+    expect(policy).toMatch(/`--visibility space`.*(?:new works|by default)/);
+    expect(policy).toMatch(/explicitly requests a public or shareable non-sensitive work/);
+    expect(policy).toMatch(/anyone with a direct asset URL can read/);
+    expect(policy).toMatch(
+      /Never publish private or restricted.*identifiable personal content.*credentials.*even in `space`/,
+    );
+    expect(policy).toMatch(/platform username.*never set or change/i);
+  }
+  const examples = work.match(/^cobo work .+$/gm) ?? [];
+  expect(examples.length).toBeGreaterThan(0);
+  for (const line of examples) expect(line).toMatch(/--visibility (space|public)\b/);
 });
 
 test("standalone delivery verifies text and binaries before private registration", () => {

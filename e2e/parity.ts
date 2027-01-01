@@ -28,7 +28,7 @@ export function agentTest(title: string, script: Step[], check: (agent: Agent) =
     const workspace = join(dir, "space");
     await mkdir(workspace);
     const session = { name: "fixture", value: crypto.randomUUID(), httpOnly: true };
-    const cookie = script.some((step) => step.file)
+    const cookie = script.some((step) => step.file || step.work)
       ? `${session.name}=${session.value}`
       : undefined;
     const server = spawn(

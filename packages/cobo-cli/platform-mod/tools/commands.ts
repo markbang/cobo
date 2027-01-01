@@ -31,6 +31,12 @@ const usage = {
     Use a workspace-relative path under this turn's outputDir.
     Packages: .apk .zip .tar.gz .tgz .dmg .exe .msi .deb .AppImage; also documents, images, text and code.`,
   "artifact list": " List existing files.",
+  work: `<slug> (--file <path> | --dir <path> | --port 3000|5173) --title <title> [--subtitle <text>] [--visibility public|space] [--hide-header]
+    Publish a requested work and send one card. Use a new file or built site under this turn's outputDir.
+    New: choose --visibility space for workspace members. Use --visibility public only for explicit public or sharing requests.
+    Update: reuse the slug; omit visibility to keep access. Publishing requires a platform username; never set it for the user.
+    Even in space, anyone with a direct static asset URL can read it. Never publish private or restricted raw data, identifiable personal content or credentials.
+    De-identify first or use cobo artifact for an authorized private original without credentials.`,
   "memory list": `${scope}  List memories (default scope: personal).`,
   "memory learn":
     "[TEXT]  One verbatim durable preference, personal only. Never restores forgotten facts.",
@@ -65,6 +71,7 @@ const names = Object.keys(usage) as Name[];
 const flags: Partial<Record<Name, string[]>> = {
   tell: ["context"],
   report: ["artifact"],
+  work: ["file", "dir", "port", "title", "subtitle", "visibility", "hide-header"],
   notify: ["delivery", "collapse-key"],
   spawn: ["model", "provider", "thinking-level", "context-window"],
   "memory list": ["scope"],
@@ -97,11 +104,18 @@ ${selected.map((name) => `  cobo ${name} ${usage[name]}`).join("\n")}`;
 function parse(name: Name, args: string[]) {
   try {
     const options = Object.fromEntries(
-      (flags[name] ?? []).map((key) => [key, { type: "string", multiple: true } as const]),
+      (flags[name] ?? []).map((key) => [
+        key,
+        { type: key === "hide-header" ? "boolean" : "string", multiple: true } as const,
+      ]),
     );
     const { values, positionals } = parseArgs({ args, allowPositionals: true, options });
     for (const [key, list] of Object.entries(values)) {
-      if (!list || (key !== "artifact" && list.length !== 1) || list.some((item) => !item.trim()))
+      if (
+        !list ||
+        (key !== "artifact" && list.length !== 1) ||
+        list.some((item) => typeof item === "string" && !item.trim())
+      )
         throw new CliError("invalid_option");
     }
     return { values, positionals };
@@ -185,7 +199,10 @@ export async function command(args: string[]): Promise<Call> {
   const name = commandName(args);
   if (!name) throw new CliError("unknown_command");
   const { values, positionals } = parse(name, args.slice(name.split(" ").length));
-  const option = (key: string) => values[key]?.[0];
+  const option = (key: string) => {
+    const value = values[key]?.[0];
+    return typeof value === "string" ? value : undefined;
+  };
   const choice = (key: string, allowed: string[]) => {
     const value = option(key);
     if (value && !allowed.includes(value)) throw new CliError(`invalid_${key}`);
@@ -234,6 +251,32 @@ export async function command(args: string[]): Promise<Call> {
       return send({ handoffId: id(), text: await text() });
     case "artifact":
       return send({ path: id() });
+    case "work": {
+      const slug = id();
+      if (!/^[a-z0-9](?:[a-z0-9_-]{0,78}[a-z0-9])?$/.test(slug)) throw new CliError("invalid_slug");
+      const title = option("title");
+      if (!title) throw new CliError("missing_title");
+      const file = option("file");
+      const dir = option("dir");
+      const port = choice("port", ["3000", "5173"]);
+      if ([file, dir, port].filter(Boolean).length !== 1)
+        throw new CliError("choose_one_of_file_dir_port");
+      const path = file ?? dir;
+      if (
+        path &&
+        (path.includes("\\") || path.split("/").some((part) => !part || part.startsWith(".")))
+      )
+        throw new CliError("invalid_work_path");
+      return send({
+        slug,
+        targetType: file ? "file" : dir ? "directory" : "port",
+        targetRef: path ?? port,
+        title,
+        subtitle: option("subtitle"),
+        visibility: choice("visibility", ["public", "space"]),
+        hideHeader: values["hide-header"]?.[0],
+      });
+    }
     case "memory list":
     case "memory learn":
     case "memory remember":

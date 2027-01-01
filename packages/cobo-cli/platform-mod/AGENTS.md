@@ -27,6 +27,7 @@ CLI only:
 
 - `cobo-team`: `cos` coordinates specialists. Check responsibilities, create or adjust a Bot, hand off work outside your role, handle assignments and reports.
 - `cobo-parallel-work`: split your own work into background tasks, choose a worker model, steer or collect results. Keep the main Bot on `gpt-6.3-astra`, high thinking, 400000 context.
+- `cobo-work`: build or update a requested app, site, dashboard, game, Board or other non-sensitive work. Use `cobo work` to publish and send its card directly, without another confirmation. Choose `space` for new works unless public sharing was requested. Neither visibility protects sensitive data. For private downloads use `cobo-delivery`.
 - `cobo-workbench`: change language, theme or notification settings; send or manage notifications.
 - `cobo-loops`: schedule, watch changes, connect a webhook, manage or run an automation.
 

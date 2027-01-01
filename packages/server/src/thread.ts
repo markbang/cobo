@@ -14,12 +14,17 @@ import { readViewer } from "./auth";
 import type { Prompt } from "./cohub";
 import { outputFilter } from "./cohub/output";
 import { decisions, messages } from "./db";
+import { readMessage, storeMessage } from "./db/message";
 import { fail } from "./errors";
 import type { Workspace } from "./service";
 import { agentTask, botPrompt, chatSystem, forBot } from "./team";
 
 type Card = Extract<MessagePart, { type: "interaction" }>;
-type Choice = Exclude<InteractionSpec["component"], { kind: "options" | "artifact" }>;
+type Choice = Exclude<InteractionSpec["component"], { kind: "options" | "artifact" | "work" }>;
+
+function isChoice(component: InteractionSpec["component"]): component is Choice {
+  return component.kind !== "options" && component.kind !== "artifact" && component.kind !== "work";
+}
 
 function decisionOptions(choice: Choice) {
   return choice.kind === "brief"
@@ -64,7 +69,7 @@ export function addMessage(
       userId: ctx.userId,
       botId: ctx.botId,
       id: item.id,
-      itemJson: item,
+      ...storeMessage(item),
       createdAt: item.createdAt,
       cohubSessionId: ctx.mainSessionId,
       cohubTurnId: turnId,
@@ -117,6 +122,7 @@ function saveDecision(
 }
 
 export function registerDecision(ctx: Workspace, turnId: string, blockId: string, choice: Choice) {
+  if (!isChoice(choice)) fail("invalid_request");
   const existing = decisionFor(ctx, turnId, blockId);
   if (existing) {
     if (!sameDecision(existing, choice)) fail("conflict");
@@ -146,7 +152,12 @@ export function addAgentCard(
   if (ctx.feed.integration !== "agent" || !turnId) fail("forbidden");
   const { component } = spec;
   const raw = JSON.stringify(spec);
-  if (component.kind === "artifact" || protect(ctx, turnId, raw) !== raw) fail("invalid_request");
+  if (
+    component.kind === "artifact" ||
+    component.kind === "work" ||
+    protect(ctx, turnId, raw) !== raw
+  )
+    fail("invalid_request");
   ctx.db.transaction(() => {
     if (decisionFor(ctx, turnId, blockId)) fail("conflict");
     const item = addMessage(ctx, "assistant", [{ type: "interaction", blockId, spec }], turnId);
@@ -173,7 +184,7 @@ export function cardFor(
     .get();
   if (!row?.cohubTurnId || row.itemJson.role !== "assistant") fail("not_found");
   if (row.itemJson.status !== "complete") fail("conflict");
-  const card = row.itemJson.parts.find(
+  const card = readMessage(row).parts.find(
     (part): part is Card => part.type === "interaction" && part.blockId === blockId,
   );
   if (!card) fail("not_found");
@@ -218,7 +229,7 @@ function resolve(choice: Choice, action: InteractionAction) {
 function select(ctx: Workspace, action: InteractionAction) {
   const { messageId, blockId } = action;
   const { component, turnId } = cardFor(ctx, messageId, blockId);
-  if (component.kind === "artifact") fail("invalid_request");
+  if (component.kind === "artifact" || component.kind === "work") fail("invalid_request");
   if (component.kind === "options") {
     if (action.type !== "option.send") fail("invalid_request");
     const option = component.options.find((item) => item.id === action.optionId);
@@ -297,6 +308,7 @@ function present(ctx: Workspace, turnId: string, parts: MessagePart[]) {
     const spec = JSON.stringify(part.spec);
     if (
       part.spec.component.kind === "artifact" ||
+      part.spec.component.kind === "work" ||
       decisionFor(ctx, turnId, part.blockId) ||
       clean(spec) !== spec
     )
@@ -308,11 +320,7 @@ function present(ctx: Workspace, turnId: string, parts: MessagePart[]) {
 function finish(ctx: Workspace, item: ThreadItem, turnId: string) {
   const parts = present(ctx, turnId, item.parts);
   for (const part of parts) {
-    if (
-      part.type === "interaction" &&
-      part.spec.component.kind !== "options" &&
-      part.spec.component.kind !== "artifact"
-    )
+    if (part.type === "interaction" && isChoice(part.spec.component))
       saveDecision(ctx, item.id, turnId, part.blockId, part.spec.component);
   }
   write(ctx, { ...item, parts, status: "complete" }, turnId);
@@ -335,15 +343,25 @@ export function importReply(ctx: Workspace, turnId: string, text: string) {
   finish(ctx, item, turnId);
 }
 
+// A verified CLI callback can arrive before the native prompt returns its turn ID.
+const accepting = new WeakMap<Workspace["feed"], Map<string, Prompt>>();
+
+export function isAcceptingPrompt(ctx: Workspace, text: string) {
+  return accepting.get(ctx.feed)?.get(ctx.mainSessionId)?.text === text;
+}
+
 // The user item owns the turn lifecycle. Only explicit deliveries create assistant items.
 async function runAgent(ctx: Workspace, user: ThreadItem, prompt: Prompt) {
   const submission = trackSubmission(ctx, user.id, prompt.task!);
+  const pending = accepting.get(ctx.feed) ?? new Map<string, Prompt>();
+  accepting.set(ctx.feed, pending);
   let turnId: string | undefined;
   let complete = false;
   try {
     // Only serialize native acceptance, never the HTTP response or model execution.
     if (submission.previous) await submission.previous;
     ctx.signal.throwIfAborted();
+    pending.set(ctx.mainSessionId, prompt);
     const source = ctx.space.stream({
       ...prompt,
       isUserTurn: submission.isUserTurn,
@@ -351,6 +369,7 @@ async function runAgent(ctx: Workspace, user: ThreadItem, prompt: Prompt) {
         if (turnId) fail("conflict");
         submission.verify(id);
         write(ctx, user, id);
+        pending.delete(ctx.mainSessionId);
         turnId = id;
         submission.accepted();
       },
@@ -369,6 +388,8 @@ async function runAgent(ctx: Workspace, user: ThreadItem, prompt: Prompt) {
     }
   } catch {
     complete = false;
+  } finally {
+    if (pending.get(ctx.mainSessionId) === prompt) pending.delete(ctx.mainSessionId);
   }
   try {
     // Shutdown stops the observer, not the accepted native turn. Startup resumes its binding.

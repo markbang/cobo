@@ -14,7 +14,7 @@ import { registerAgentArtifact, registeredArtifactId } from "../artifacts";
 import { readViewer, updatePreferences } from "../auth/users";
 import { deliveryMime } from "../cohub/delivery";
 import { agentText, assertInlineReply } from "../cohub/inline";
-import { outputFilter } from "../cohub/output";
+import { normalizeWorkLinks, outputFilter } from "../cohub/output";
 import { artifacts, notifications } from "../db";
 import { deliveryId } from "../delivery";
 import { fail, InvalidCliContent, parse, type ContentReason } from "../errors";
@@ -25,6 +25,7 @@ import { addAgentCard, addMessage } from "../thread";
 import { contentRejection, publicContent } from "./content";
 import { memoryCommand } from "./memory";
 import type { CliCall } from "./types";
+import { deliverWork } from "./work";
 
 const empty = z.strictObject({});
 const say = SendMessage.pick({ text: true });
@@ -60,6 +61,14 @@ function source(ctx: Workspace, prompt: string) {
   )
     return;
   return result.data;
+}
+
+function normalizeCardLinks(parsed: object, origin: string) {
+  for (const [key, field] of Object.entries(parsed)) {
+    if (typeof field === "string")
+      Object.assign(parsed, { [key]: normalizeWorkLinks(field, origin) });
+    else if (field && typeof field === "object") normalizeCardLinks(field, origin);
+  }
 }
 
 async function deliver(ctx: Workspace, call: CliCall, outputDir: string) {
@@ -131,7 +140,7 @@ export async function workbenchCommand(ctx: Workspace, call: CliCall): Promise<o
   switch (call.action) {
     case "say": {
       const task = source(ctx, call.prompt)?.task ?? "";
-      const text = agentText(parse(say, payload).text, false, task);
+      const text = normalizeWorkLinks(agentText(parse(say, payload).text, false, task), ctx.origin);
       check(text);
       checkReply(text, task);
       const message = addMessage(ctx, "assistant", [{ type: "markdown", text }], turnId);
@@ -139,7 +148,9 @@ export async function workbenchCommand(ctx: Workspace, call: CliCall): Promise<o
     }
     case "card": {
       const { spec } = parse(card, payload);
-      if (spec.component.kind === "artifact") reject("unsafe_content");
+      if (spec.component.kind === "artifact" || spec.component.kind === "work")
+        reject("unsafe_content");
+      normalizeCardLinks(spec, ctx.origin);
       check(spec, true);
       const blockId = crypto.randomUUID();
       addAgentCard(ctx, turnId, blockId, spec);
@@ -204,6 +215,11 @@ export async function workbenchCommand(ctx: Workspace, call: CliCall): Promise<o
       const prompt = source(ctx, call.prompt);
       if (!prompt) fail("forbidden");
       return deliver(ctx, call, prompt.outputDir);
+    }
+    case "work": {
+      const prompt = source(ctx, call.prompt);
+      if (!prompt) fail("forbidden");
+      return deliverWork(ctx, call, prompt, clean);
     }
     case "artifact-list":
       parse(empty, payload);

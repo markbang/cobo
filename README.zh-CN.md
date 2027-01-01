@@ -18,7 +18,11 @@ bun install --frozen-lockfile
 COBO_AUTH_MODE=dev bun run dev
 ```
 
-打开 <http://127.0.0.1:5173> 并登录。Vite 将 `/api` 转发到 `127.0.0.1:3000`。在「设置 → 语言」切换简体中文或英文。
+打开 <http://127.0.0.1:5173> 并登录。Vite 将 `/api` 和 `/w` 转发到 `127.0.0.1:3000`。在「设置 → 语言」切换简体中文或英文。
+
+### 体验作品卡
+
+在 `COBO_AUTH_MODE=dev` 下，给任意成员单独发送「作品」或 `Work`，收到公开示例（`morning-walk`）；再单独发送「私密作品」或 `Private work`，收到受限示例（`private-walk`）。请原样发送，不加标点。在对话和「交付物」里分别预览，再复制链接到未登录的浏览器打开：公开作品能直接看，受限作品会提示登录。这些示例只在本地模拟，不会在线发布。
 
 ### 体验一次协作
 
@@ -85,7 +89,18 @@ NODE_ENV=test COBO_AUTH_MODE=dev COBO_DB_PATH=:memory: \
 
 成员忙时也能继续发消息、回答卡片，不用等交接、后台任务或盯办结束。比如 PM 正在整理验收清单，你可以追发「只列阻塞上线的问题」。如果追发并入当前任务，PM 会先简短确认，再按新要求交付一次。若上一轮刚好结束，这条消息会进入下一轮，无需重发。
 
-模型直接输出的文字是**私密工作笔记**。v3 任务（`"delivery":"cli"`）只有主会话能显式发送消息（`cobo say`）、选项卡（`cobo card`）、文件（`cobo artifact`）和提醒（`cobo notify`）。全队动态通过 SSE 更新。长任务一轮可发多条消息；检查成功但无事可报时，静默结束，不留空白气泡。请求中断只显示错误，不展示私密输出。重试前先核对已有交付。
+模型直接输出的文字是**私密工作笔记**。v3 任务（`"delivery":"cli"`）只有主会话能显式发送消息（`cobo say`）、选项卡（`cobo card`）、作品（`cobo work`）、文件（`cobo artifact`）和提醒（`cobo notify`）。全队动态通过 SSE 更新。长任务一轮可发多条消息；检查成功但无事可报时，静默结束，不留空白气泡。请求中断只显示错误，不展示私密输出。重试前先核对已有交付。
+
+### 打开和分享作品
+
+试着对任意成员说「做一个能开始和暂停的倒计时小工具」。已授权执行任务后，成员会直接制作、在 Cobo 发布并发来作品卡，无需再点确认。发布作品需要平台用户名。如果还没有，请自行设置，成员不会代你设置或更改。
+
+- 新作品默认**工作区成员可见**（`space`），适合可与成员分享、但不希望公开展示的非敏感内容。可以在对话或「交付物」里预览，在新标签页打开，或点「复制链接」。复制、转发链接不会改变权限，访问者仍需登录且有该工作区的访问权。
+- 如果希望任何人无需登录就能打开，请明确要求「做一个公开网页」或「给我可分享的链接」（`public`），再从卡片复制本站链接分享。只适用于非敏感作品。更新作品时，除非明确要求修改，否则保留原可见范围。
+
+**`space` 不是加密的私有存储。** 本站两个作品页入口都会校验访问权限，但拿到静态资源直链的人无需登录就能读取对应内容。即使选了 `space`，也不能把私密或受限的原始数据、可识别个人身份的内容或凭据作为作品发布。请先脱敏；如需取回有权访问的原件，请改用私有附件。任何情况下都要移除凭据。
+
+卡片只存作品标识和摘要，不存上游地址。Cobo 通过 `/w/:workId` 实时解析当前版本，有规范地址时跳转到 `/w/:username/:worldSlug/:workSlug`。网页应用和画板在沙箱框架内运行，图片、音视频、UTF-8 文本和 Markdown（文本类最多 2 MiB）在作品页直接展示。
 
 ### 私有附件与外链
 
@@ -112,14 +127,15 @@ cobo notification list
 ```
 
 - [交互卡](./packages/cobo-cli/platform-mod/.agents/skills/cobo-decision/SKILL.md)必填 Markdown `fallback`。`decision`、`comparison`、`multi` 和 `brief` 进入待拍板列表；`options` 仅提供快捷回复。用 `cobo preferences get` 查看设置，`cobo notification read <id>` 标记提醒已读。
-- [交付物](./packages/cobo-cli/platform-mod/.agents/skills/cobo-delivery/SKILL.md)：v3 在当前轮次的 `outputDir` 下逐个核验直接写入的新文件，只用 `cobo artifact '<outputDir>/试用版 1.2.apk'` 登记（替换为实际工作区相对路径）。退出码须为 0 且返回 `artifactId`。不得改用公开上传或让用户执行命令取件。每件最多 **128 MiB**，支持 APK、ZIP、tar.gz、桌面安装包、Office 文档、图片和 UTF-8 文本等。预览或下载会在发送首字节前重验 SHA-256。原地复核仅适用于符合条件的旧版失败记录，不适用于 v3 私密轮次。
+- [作品](./packages/cobo-cli/platform-mod/.agents/skills/cobo-work/SKILL.md)：`cobo work countdown --file '<outputDir>/timer.html' --title '倒计时' --visibility space`。将 `<outputDir>` 替换为当前轮次的工作区相对目录。目标三选一：新文件、内含构建好的 `index.html` 的 `--dir '<outputDir>/site'`，或运行中的专用应用（`--port 3000` 或 `--port 5173`）。可加 `--subtitle '点击开始或暂停'`、`--hide-header`。新建时选用 `--visibility space`，只有明确要求公开分享时才用 `--visibility public`。更新同一作品时复用 slug，省略可见性则保留原权限。退出码为 0 且返回 `messageId`、`blockId`、`workId` 才表示已发卡。交接时用标题概述，不当附件回报。需要引用作品时，将返回的标识填入 `[倒计时](/w/<workId>)`。
+- [私有附件](./packages/cobo-cli/platform-mod/.agents/skills/cobo-delivery/SKILL.md)：v3 在当前轮次的 `outputDir` 下逐个核验直接写入的新文件，只用 `cobo artifact '<outputDir>/试用版 1.2.apk'` 登记（替换为实际工作区相对路径）。退出码须为 0 且返回 `artifactId`。不得改用公开上传或让用户执行命令取件。每件最多 **128 MiB**，支持 APK、ZIP、tar.gz、桌面安装包、Office 文档、图片和 UTF-8 文本等。预览或下载会在发送首字节前重验 SHA-256。原地复核仅适用于符合条件的旧版失败记录，不适用于 v3 私密轮次。
 - [交接](./packages/cobo-cli/platform-mod/.agents/skills/cobo-team/SKILL.md)：先查分工和反职责。`cobo tell pm '评审首版范围' --context '两位工程师，一周'` 唤起 PM。目标和回报可见，背景不公开。拿到 `handoffId` 表示已接手，不代表完成。发起方可用 `cobo steer <handoffId> '重点看重试'` 纠偏在途任务。只有接手的指定轮次能 `cobo report <handoffId> '建议推迟导出'` 一次，每份本轮登记的文件可附一个 `--artifact <artifactId>`。发起方被唤醒核对结果，按需用 `cobo say` 汇报。只允许交接一层，**每个发起轮次最多 8 次交接**，已占位但派发失败也计入。不可派给自己，原样重试复用原名额。受托、回报汇总和 worker 唤醒轮次不可再派活或开 worker。
 - [并行任务](./packages/cobo-cli/platform-mod/.agents/skills/cobo-parallel-work/SKILL.md)：将独立子任务拆到私有会话，例如 `cobo spawn --model deepseek-flash '核对日期'` 和 `cobo spawn --model gpt-6.3-astra --thinking-level high --context-window 400000 '核对合计'`。选用已开放的模型，可指定 `--provider`，只影响当次 worker。用 `cobo worker list`、`cobo worker get <workerId>` 查看，用 `cobo worker steer <workerId> '只核对三月'` 纠偏。worker 不进团队列表，只能用一次 `cobo wake '结果或阻塞原因'` 回报给绑定的主会话。未回报不算成功。
 - [盯办](./packages/cobo-cli/platform-mod/.agents/skills/cobo-loops/SKILL.md)：先确认负责人、触发条件和提醒标准。在「盯办 → 新建盯办」或所属成员的主会话里选择定时、文件变更（记忆或交付物）或签名 Webhook。例如 `cobo loop create '{"title":"检查待拍板事项","trigger":{"kind":"schedule","cron":"0 9 * * 1-5","timezone":"Asia/Shanghai"}}'`。用 `cobo loop list` 查看，`cobo loop run <id>` 试跑，`disable` 暂停，`enable` 恢复。`cobo loop webhook <id>` 不返回密钥，请在工作台点「获取地址和密钥」。查看最近一次运行结果，不要把提交当完成。连续失败 3 次会暂停该盯办并通知所有者，排查后再启用。例行检查不会把私密文字转成公开摘要。
 
 ### 部署与回滚
 
-沿用[直聊模式](#直聊模式)的 Logto 登记、构建和运行时密钥，改用 `COBO_INTEGRATION=agent`。`COHUB_SPACE_ID` 设为真实服务宿主，`COBO_PLATFORM_MOD_SPACE_ID` 指向另一个私有 Mod 工作区，两者均不运行用户任务。为用户开放最新 Save 的读取权限，并在各自工作区授予会话、原生提问、命令、任务状态、文件、挂载及所需定时任务和钩子权限。使用 Webhook 时，在服务端配置稳定的 `COBO_WEBHOOK_SECRET`，遵循[签名投递协议](./packages/server/src/webhooks.md)。
+沿用[直聊模式](#直聊模式)的 Logto 登记、构建和运行时密钥，改用 `COBO_INTEGRATION=agent`。`COHUB_SPACE_ID` 设为真实服务宿主，`COBO_PLATFORM_MOD_SPACE_ID` 指向另一个私有 Mod 工作区，两者均不运行用户任务。为用户开放最新 Save 的读取权限，并在各自工作区授予会话、原生提问、命令、任务状态、文件、挂载、应用发布及所需定时任务和钩子权限。将 `/w/*` 转发到同一台 Cobo 服务，未登录访客也能访问该路由。使用 Webhook 时，在服务端配置稳定的 `COBO_WEBHOOK_SECRET`，遵循[签名投递协议](./packages/server/src/webhooks.md)。
 
 **发布前固定回调地址。** CLI 只使用 [`tools/origin.ts`](./packages/cobo-cli/platform-mod/tools/origin.ts) 中的可信发布地址。部署到别处时，部署者须将该文件中的地址改为浏览器和沙箱都可达、与 `COBO_ORIGIN` 完全一致的 HTTPS 源，再单独发布匹配的 Save。不接受运行时指定地址，不跟随重定向。发布 [`platform-mod/`](./packages/cobo-cli/platform-mod/) 内全部内容，包括隐藏目录和兼容工具，**不要**用 `full` 的 CLI 构建产物。沙箱需有 Node.js 26、Bash、`flock` 和位于 `PATH` 的可写目录 `/home/node/.local/bin`。安装脚本写入 `/home/node/.local/bin/cobo`；空闲时准备任务会重复执行安装并检查路径和帮助。工作期间追发需已挂载正确的 Mod，不重复安装。遇到非托管的同名命令请先移走。
 
@@ -234,9 +250,9 @@ COBO_ORIGIN=https://cobo.example.org bun packages/cobo-cli/build-mod.ts "$stage"
 - **SQLite**（Drizzle + `bun:sqlite`）：持久化整个目录，包含 WAL 相关文件。库中保存经 AES-GCM 加密的 Logto 会话、用户、成员资料与绑定、消息、决策、通知、盯办、交付物引用、交接记录和回调去重记录。浏览器只通过 HttpOnly Cookie 持有会话 ID。
 - **SpaceFS**：每位用户一个私有工作区。Agent 记忆使用上文的 `cobo.json`。`full` 模式下，根目录 `AGENTS.md` 和 `memory/entries.json` 共享，各成员在 `bots/<slug>/` 下按需使用自己的 `AGENTS.md`、`memory/entries.json`、`goals/` 和 `deliverables/`。旧版根目录 `goals/` 和 `deliverables/` 归 CoS。记忆盯办覆盖共享和本成员专属记忆，交付物盯办只看本成员。服务端检查文件版本并在冲突时重试；`full` 的沙箱 CLI 使用 `flock` 加锁并原子替换文件。
 
-| 路径 | 职责 |
-| --- | --- |
-| `apps/web` · `packages/ui` | TanStack Start / React 工作台与共享 StyleX 组件 |
-| `packages/protocol` · `packages/sdk` | Zod 协议、类型化 API 客户端和 SSE 事件接收 |
-| `packages/server` | Hono 路由、认证、存储、Cohub 适配器与 Bun 入口 |
-| `packages/cobo-cli` | 沙箱 CLI、Mod 打包与钩子回调 |
+| 路径                                 | 职责                                                         |
+| ------------------------------------ | ------------------------------------------------------------ |
+| `apps/web` · `packages/ui`           | TanStack Start / React 工作台与共享 StyleX 组件              |
+| `packages/protocol` · `packages/sdk` | Zod 协议、类型化 API 客户端和 SSE 事件接收                   |
+| `packages/server`                    | Hono API、`/w/*` 作品页、认证、存储、Cohub 适配器与 Bun 入口 |
+| `packages/cobo-cli`                  | 沙箱命令、作品交付技能、Mod 打包与钩子回调                   |

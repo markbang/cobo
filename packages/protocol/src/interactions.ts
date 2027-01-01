@@ -91,7 +91,8 @@ export class InteractionParser {
     const spec = InteractionSpec.safeParse(json);
     const actionable = closed && !this.malformedTag;
     this.malformedTag = false;
-    if (actionable && spec.success) {
+    // Only verified deliveries can create work cards, never streamed text.
+    if (actionable && spec.success && spec.data.component.kind !== "work") {
       return { type: "interaction", blockId: `b${this.ordinal}`, spec: spec.data };
     }
     // A cut-off component may still have a complete, independently valid fallback prefix.

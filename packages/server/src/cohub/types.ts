@@ -1,3 +1,15 @@
+import type { WorkCard } from "@cobo/protocol";
+
+export type WorkInput = {
+  slug: string;
+  targetType: "file" | "directory" | "port";
+  targetRef: string;
+  title: string;
+  subtitle?: string;
+  visibility?: "public" | "space";
+  hideHeader?: boolean;
+};
+
 export type SpaceVersion = { mtimeMs: number; size: number };
 export type SpaceText = SpaceVersion & { content: string };
 export interface SpaceFiles {
@@ -73,6 +85,7 @@ export interface AssistantSpace {
     busy: boolean,
     allowFollowup?: boolean,
   ): Promise<void>;
+  publishWork?(input: WorkInput, ownsWork?: (workId: string) => boolean): Promise<WorkCard>;
   recheckFile?(turnId: string, input: FileRecheck): Promise<string>;
   stream(input: Prompt): AsyncIterable<Reply>;
   submit(input: Prompt): Promise<string>;
