@@ -1,5 +1,6 @@
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
+import { BotId } from "@cobo/protocol";
 
 type Environment = Record<string, string | undefined>;
 type App = { fetch(request: Request): Response | Promise<Response> };
@@ -60,6 +61,11 @@ function webHandler({ ssr, dir }: { ssr: App; dir: string }) {
   };
 }
 
+function isContextReset(path: string) {
+  const match = /^\/api\/bots\/([^/]+)\/reset-context$/.exec(path);
+  return match !== null && BotId.safeParse(match[1]).success;
+}
+
 export async function serverOptions(
   env: Environment,
   createApi: (env: Environment) => App,
@@ -100,6 +106,7 @@ export async function serverOptions(
           env.COBO_INTEGRATION === "agent" &&
           (path === "/api/messages" ||
             path === "/api/interactions" ||
+            isContextReset(path) ||
             /^\/api\/messages\/[\w-]+\/recheck$/.test(path))
         )
           server.timeout(request, 180);
