@@ -15,6 +15,8 @@ export async function recentTurnIndex(
   { limit, owner, skipActive }: { limit: number; owner?: string; skipActive?: boolean },
 ) {
   function usable({ session, turns }: SessionTurnIndexResponse | SessionTurnsPaginatedResponse) {
+    if (session.id !== target.id || session.spaceId !== target.spaceId)
+      throw new Error("Unexpected native session");
     if (owner && session.userUuid !== owner) throw new Error("Unexpected native session owner");
     if (turns.some((turn) => turn.sessionId !== target.id))
       throw new Error("Unexpected cache history");

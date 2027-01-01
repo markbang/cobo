@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { createCohubClient } from "@neta-art/cohub";
 import { privateStream, submitNative } from "./native";
+import { MainSessionFault } from "./session-fault";
 
 const session = { id: "main", spaceId: "mine", userUuid: "owner" };
 const prompt = { sessionId: session.id, text: "continue" };
@@ -26,7 +27,10 @@ function fixture(count: number) {
   const reads: string[] = [];
   const compact: boolean[] = [];
   const steered: string[] = [];
-  const sessions = new Map<number, Partial<typeof session> & { activeTurn?: { id: string } }>();
+  const sessions = new Map<
+    number,
+    Partial<typeof session> & { activeTurn?: { id: string }; archivedAt?: string }
+  >();
   const turns = "/api/sessions/main/turns";
   const client = createCohubClient({
     baseUrl: "https://offline.invalid",
@@ -120,6 +124,18 @@ test.each([1, 2, 3])("reject a foreign owner on cache history read %i", async (r
   await expect(submit()).rejects.toThrow("owner");
   expect(compact).toBeEmpty();
 });
+
+test.each([1, 2, 3])(
+  "never rotate for a foreign archive on cache history read %i",
+  async (read) => {
+    for (const mismatch of [{ id: "elsewhere" }, { spaceId: "other" }]) {
+      const { submit, sessions, compact } = fixture(11);
+      sessions.set(read, { ...mismatch, archivedAt: ago(1) });
+      await expect(submit()).rejects.not.toBeInstanceOf(MainSessionFault);
+      expect(compact).toBeEmpty();
+    }
+  },
+);
 
 test("a live follow-up after 200 turns steers only the verified queued ID", async () => {
   const { follow, history, reads, steered, compact } = fixture(200);
