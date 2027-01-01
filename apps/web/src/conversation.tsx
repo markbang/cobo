@@ -119,51 +119,57 @@ function History({
   const { t, locale } = useCobo();
   const viewport = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
-  const [position, setPosition] = useState<"latest" | "preview" | "history">(() =>
-    positions.has(bot.slug) ? "history" : "latest",
-  );
-  const syncPosition = useCallback(() => {
-    const el = viewport.current!;
-    const remaining = el.scrollHeight - el.clientHeight - el.scrollTop;
-    const reading =
-      remaining > 1 && remaining < el.clientHeight / 2 && el.querySelector(".artifact-inline");
-    setPosition(reading ? "preview" : remaining < 40 ? "latest" : "history");
+  const [history, setHistory] = useState(() => positions.has(bot.slug));
+  // A delayed scroll event can arrive after the content has already grown.
+  const followedTop = useRef<number | null>(null);
+  const cardOpen = useRef(false);
+  const syncPosition = useCallback((source: "scroll" | "layout" | "card" | "jump") => {
+    const el = viewport.current;
+    if (!el) return;
+    const paused = hasOpenPreview(el);
+    // Inline handoffs expand in place; opening or closing a drawer preserves follow intent.
+    const expanded = source === "card" && !paused && !cardOpen.current;
+    if (source === "card") cardOpen.current = paused;
+    const stayed = el.scrollTop === followedTop.current;
+    const nearBottom = el.scrollHeight - el.clientHeight - el.scrollTop < 40;
+    const follow = source === "jump" || nearBottom || (stayed && !expanded);
+    if (follow && !paused && source !== "scroll") el.scrollTop = el.scrollHeight;
+    followedTop.current = follow ? el.scrollTop : null;
+    setHistory(!follow);
   }, []);
+  const previewResized = useCallback(() => syncPosition("card"), [syncPosition]);
   useLayoutEffect(() => {
     const el = viewport.current!;
     const saved = positions.get(bot.slug);
-    if (saved !== undefined) {
-      el.scrollTop = saved;
-      syncPosition();
-    }
+    if (saved !== undefined) el.scrollTop = saved;
+    syncPosition(saved === undefined ? "jump" : "layout");
+    const follow = () => syncPosition("layout");
+    el.addEventListener("close", follow, true);
+    const observer = new ResizeObserver(follow);
+    observer.observe(el);
+    observer.observe(content.current!);
     return () => {
-      if (el.scrollHeight - el.clientHeight - el.scrollTop >= 40)
+      el.removeEventListener("close", follow, true);
+      observer.disconnect();
+      if (
+        el.scrollTop !== followedTop.current &&
+        el.scrollHeight - el.clientHeight - el.scrollTop >= 40
+      )
         positions.set(bot.slug, el.scrollTop);
       else positions.delete(bot.slug);
     };
   }, [positions, bot.slug, syncPosition]);
-  useLayoutEffect(() => {
-    // The dialog can close between this commit and ResizeObserver delivery.
-    if (hasOpenPreview(viewport.current!)) syncPosition();
-  }, [thread, syncPosition]);
-  useLayoutEffect(() => {
-    if (position === "history") return;
-    const el = viewport.current!;
-    const follow = () => {
-      if (position === "preview" || hasOpenPreview(el)) syncPosition();
-      else el.scrollTop = el.scrollHeight;
-    };
-    follow();
-    const observer = new ResizeObserver(follow);
-    observer.observe(el);
-    observer.observe(content.current!);
-    return () => observer.disconnect();
-  }, [position, syncPosition]);
   return (
     <section className="history" aria-label={t("对话", "Conversation")}>
-      <div className="scroll" ref={viewport} onScroll={syncPosition} tabIndex={0}>
+      <div
+        className="scroll"
+        ref={viewport}
+        style={{ overflowAnchor: history ? "auto" : "none" }}
+        onScroll={() => syncPosition("scroll")}
+        tabIndex={0}
+      >
         <div ref={content} className="messages">
-          <PreviewResized value={syncPosition}>
+          <PreviewResized value={previewResized}>
             {thread.map(({ item, time, continued }) => (
               <Fragment key={"role" in item ? item.id : `job:${item.id}`}>
                 {time && <time dateTime={time.toISOString()}>{timeLabel(time, locale)}</time>}
@@ -177,7 +183,7 @@ function History({
           </PreviewResized>
         </div>
       </div>
-      {position === "history" && (
+      {history && (
         <div className="jump">
           <Button
             icon
@@ -185,7 +191,7 @@ function History({
             aria-label={t("回到最新消息", "Jump to latest")}
             onClick={() => {
               viewport.current?.focus({ preventScroll: true });
-              setPosition("latest");
+              syncPosition("jump");
             }}
           >
             <ArrowDown size={18} />
