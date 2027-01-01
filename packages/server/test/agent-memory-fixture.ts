@@ -225,7 +225,7 @@ export function agentMemoryFixture({
       const session = { id: sessionId, spaceId, userUuid };
       if (turnId === "index")
         return Response.json({
-          session,
+          session: { ...session, lastMessageId: null, lastMessageAt: new Date().toISOString() },
           hasMore: false,
           turns: [...turns.values()].filter((t) => t.sessionId === sessionId),
         });

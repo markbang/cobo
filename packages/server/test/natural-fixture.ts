@@ -93,20 +93,30 @@ type Turn = {
   intent: "followup" | "steer";
   summary?:
     | { finishReason: "merged"; reason: "merge"; mergedIntoTurnId: string }
-    | { finishReason: "interrupted"; reason: "steer"; continuedByTurnId: string };
-  assistantText: string;
+    | { finishReason: "interrupted"; reason: "steer"; continuedByTurnId: string }
+    | { finishReason: "failed"; text: string };
+  errorMessage?: string;
+  assistantText: string | null;
   completedAt?: string;
 };
 const turns: Turn[] = [];
 // Native turn sequences restart on rotation and include non-user work. The script does neither.
 const trace: PromptTrace[] = [];
+const saveTrace = () => writeFileSync(join(workspace, "../prompts.json"), JSON.stringify(trace));
 const slots = new Map<Turn, number>();
 const stepFor = (turn: Turn) => script[slots.get(turn)!];
 const performing = new Map<Turn, Promise<void>>();
 const sessionTurns = (id: string) => turns.filter((turn) => turn.sessionId === id);
 const running = (id: string) => sessionTurns(id).find((turn) => turn.status === "running");
 function session(id: string) {
-  return { id, spaceId, userUuid, activeTurn: script[0].queuedStart ? undefined : running(id) };
+  return {
+    id,
+    spaceId,
+    userUuid,
+    lastMessageId: null,
+    lastMessageAt: new Date().toISOString(),
+    activeTurn: script[0].queuedStart ? undefined : running(id),
+  };
 }
 const rejections: unknown[] = [];
 function commands(turn: Turn) {
@@ -139,9 +149,11 @@ async function followUp(owner: Turn, step: Step, id: string) {
   if (step.lateReport) {
     assert.notEqual(current, owner.sessionId);
     // A valid running turn on the retired main must still be refused by Cobo.
+    const staleId = crypto.randomUUID();
     const stale = {
       ...owner,
-      id: crypto.randomUUID(),
+      id: staleId,
+      sourceTurnId: staleId,
       sequence: sessionTurns(owner.sessionId).length + 1,
       status: "running",
       completedAt: undefined,
@@ -225,6 +237,14 @@ function envelope(text: string) {
 async function perform(turn: Turn) {
   const step = stepFor(turn);
   const record = trace[slots.get(turn)!];
+  if (step.fault === "overflow") {
+    const text = "Context overflow recovery failed: compaction_still_over_budget";
+    turn.status = "failed";
+    turn.completedAt = new Date().toISOString();
+    turn.errorMessage = text;
+    turn.summary = { finishReason: "failed", text };
+    return;
+  }
   const { outputDir, statePath } = record.envelope;
   const run = commands(turn);
   await memory.main(turn, run, step);
@@ -261,7 +281,7 @@ async function perform(turn: Turn) {
     );
   }
   for (const args of step.commands ?? []) record.results.push(await run(args));
-  writeFileSync(join(workspace, "../prompts.json"), JSON.stringify(trace));
+  if (step.commands || step.readState) saveTrace();
   if (step.mergedTasks) return;
   if (step.hold) await gate("continue").promise;
   if (step.work) await works!.deliver(step.work, turn, run);
@@ -385,7 +405,6 @@ function fatal(error: unknown): never {
   process.exit(1);
 }
 
-let overflowMessage: string | undefined;
 const upstream = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
@@ -460,7 +479,7 @@ const upstream = Bun.serve({
       if (path === base) {
         if (!execution && !running(id)) {
           if (next?.fault === "missing")
-            return json({ code: "session_not_found", message: "Not found" }, { status: 404 });
+            return json({ message: "session not found" }, { status: 404 });
           if (next?.fault === "archived")
             return json({ session: { ...session(id), archivedAt: new Date().toISOString() } });
         }
@@ -564,14 +583,14 @@ const upstream = Bun.serve({
       const history = sessionTurns(sessionId);
       const active = running(sessionId);
       const slot = trace.length;
-      const overflow = !execution && script[slot].fault === "overflow" && !overflowMessage;
+      const overflow = !execution && script[slot].fault === "overflow";
       if (!execution) {
         const step = script[slot];
         const previous = trace.at(-1);
         if (previous)
           assert.equal(
             sessionId !== previous.sessionId,
-            !overflow && !!(step.rotated || step.fault),
+            !!(step.rotated || step.fault === "archived" || step.fault === "missing"),
           );
         assert.equal(sessionId, db.select().from(assistants).get()!.mainSessionId);
         assert.equal(Boolean(active), Boolean(step.live));
@@ -580,14 +599,8 @@ const upstream = Bun.serve({
         assert.equal(task, step.task);
         assert.equal(bot.slug, "cos");
         assert.equal(typeof compactFirst, "boolean");
-        if (overflow) {
-          assert.equal(compactFirst, true);
-          overflowMessage = clientMessageId;
-        } else {
-          if (overflowMessage) assert.equal(clientMessageId, overflowMessage);
-          overflowMessage = undefined;
-          trace.push({ sessionId, compactFirst, envelope: value, results: [] });
-        }
+        trace.push({ sessionId, compactFirst, envelope: value, results: [] });
+        saveTrace();
         const user = db.select().from(messages).where(eq(messages.id, clientMessageId)).get();
         assert.equal(user?.itemJson.role, "user");
         assert.deepEqual(user?.itemJson.parts, [{ type: "markdown", text: task }]);
@@ -606,19 +619,10 @@ const upstream = Bun.serve({
         intent,
         status: active ? "queued" : "running",
         executionKind: "agent",
-        assistantText: "PRIVATE_DRAFT",
+        assistantText: overflow ? null : "PRIVATE_DRAFT",
       };
-      if (overflow) {
-        Object.assign(turn, {
-          status: "failed",
-          completedAt: new Date().toISOString(),
-          assistantText: "",
-          summary: { finishReason: "failed", reason: "context_overflow" },
-          intermediateSummary: { compaction: { count: 1 }, toolCallCount: 0 },
-        });
-      }
       turns.push(turn);
-      if (!execution && !overflow) slots.set(turn, slot);
+      if (!execution) slots.set(turn, slot);
       const receipt = !execution && script[slot].queuedStart ? { ...turn, status: "queued" } : turn;
       return json({ mode: "immediate", session: session(sessionId), turn: receipt });
     }

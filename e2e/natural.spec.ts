@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFile, readdir } from "node:fs/promises";
+import { appendFile, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { agentTest } from "./parity";
@@ -116,8 +116,18 @@ agentTest(
     await expect(links).toHaveCount(0);
     const system = ".agents/SYSTEM.md";
     const rolePath = "bots/cos/ROLE.md";
-    const installedFiles = [join(workspace, system), join(workspace, rolePath), ...initialFiles];
+    const guide = join(workspace, "AGENTS.md");
+    const installedFiles = [
+      join(workspace, system),
+      guide,
+      join(workspace, rolePath),
+      ...initialFiles,
+    ];
     expect(await workspaceFiles()).toEqual(installedFiles);
+    const conventions = await readFile(guide, "utf8");
+    expect(conventions).toContain("Shared team conventions");
+    const custom = "\nUse full project names.\n";
+    await appendFile(guide, custom);
     const role = await readFile(join(workspace, rolePath), "utf8");
     const bot = completed.bots!.find((member) => member.slug === "cos")!;
     expect(role).toContain(bot.instructions);
@@ -147,6 +157,7 @@ agentTest(
     await askAfterFile(thanks, 2);
     await expect(replies).toHaveCount(6);
     expect((await snapshot()).thread).toHaveLength(11);
+    expect(await readFile(guide, "utf8")).toBe(conventions + custom);
     const prompts = await trace();
     expect(prompts).toHaveLength(5);
     for (const { envelope, compactFirst, sessionId } of prompts) {

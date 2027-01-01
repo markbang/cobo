@@ -123,7 +123,9 @@ function fixture() {
         if (req.method === "POST") {
           const id = `${spaceId}-${++observed.sessions}`;
           if (body.title === "Cobo Memory") observed.memorySessions.add(id);
-          return json({ session: { id, spaceId, userUuid } });
+          return json({
+            session: { id, spaceId, userUuid, lastMessageAt: new Date().toISOString() },
+          });
         }
         return json({
           sessions: [{ spaceId, activeTurn: fault === "busy" ? { id: "active" } : null }],
@@ -221,11 +223,16 @@ function fixture() {
       }
       const isPrompt = path === `${root}/prompt`;
       const sessionId = isPrompt ? body.sessionId : path.split("/")[3];
-      const session = { id: sessionId, spaceId: fault === "session" ? "other" : spaceId, userUuid };
+      const session = {
+        id: sessionId,
+        spaceId: fault === "session" ? "other" : spaceId,
+        userUuid,
+        lastMessageAt: new Date().toISOString(),
+      };
       const base = `/api/sessions/${sessionId}`;
       if (sessionId?.startsWith(`${spaceId}-`)) {
         if (path === base) return json({ session, space });
-        if (path === `${base}/turns/index`) return json({ session, turns: [] });
+        if (path === `${base}/turns/index`) return json({ session, turns: [], hasMore: false });
         if (observed.memorySessions.has(sessionId)) {
           if (isPrompt) observed.passes.push(body);
           const prompt = observed.passes.findLast((p) => p.sessionId === sessionId)!;
