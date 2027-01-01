@@ -27,7 +27,7 @@ cobo bot update research '{"role":"Product research","instructions":"Verify feat
 
 ## One member's style
 
-For a requested `SOUL.md` import, map the user's judgment rules and tone to that member's `instructions` via `cobo bot update`. Preserve unrelated duties and exclusions. Verify the roster and, with outer `rolePath`, read back the target's `bots/<slug>/ROLE.md`. Leave its managed block and supplements intact; never install a team-wide `SOUL.md`.
+For a requested `SOUL.md` import, map the user's judgment rules and tone to that member's `instructions` via `cobo bot update`. Preserve unrelated duties and exclusions. Verify the roster and, with current or reused `rolePath`, read back the target's `bots/<slug>/ROLE.md`. Leave its managed block and supplements intact; never install a team-wide `SOUL.md`.
 
 For export, read the requested member's `ROLE.md` (roster on older assignments) and return just the requested style as Markdown. For a file, use `cobo-delivery` with a new `SOUL.md`, not the control file or private instructions.
 

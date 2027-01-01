@@ -7,7 +7,7 @@ description: "Resume or checkpoint projects, verify past wording, learn silently
 
 An outer `Memory pass:` is read-only: no tools, only the requested JSON. Workers, handoffs and loop events are not sources of user memory. Never edit the store directly.
 
-## Project context · main CLI with outer `statePath` only
+## Project context · main CLI with current or reused `statePath` only
 
 ### Resume or switch
 
