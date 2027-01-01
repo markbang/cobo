@@ -1,8 +1,10 @@
 import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { randomBytes } from "node:crypto";
+import { changeMemory, emptyMemory } from "../../../cobo-cli/platform-mod/tools/memory-state";
 import { findUser, registerUser } from "../auth/users";
 import { SdkCohubAdapter } from "../cohub";
 import { assistants, decisions, handoffs, hookDeliveries, loops, messages, workers } from "../db";
+import { commitEpoch } from "../epoch-store";
 import { createApiRuntime } from "../index";
 import { loopPrompt } from "../loops";
 import { agentTask } from "../team";
@@ -12,6 +14,8 @@ const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
   while (cleanups.length) await cleanups.pop()!();
 });
+
+const searches = ["memory-search", "history-search"];
 
 const env = {
   NODE_ENV: "test",
@@ -35,6 +39,10 @@ test("only agent exposes CLI, and browser identity cannot authorize CLI or uncon
     cleanups.push(close);
     const post = { method: "POST" };
     const response = await app.request("/api/internal/cli/say", post);
+    for (const action of searches) {
+      const search = await app.request(`/api/internal/cli/${action}`, post);
+      expect(search.status).toBe(integration === "agent" ? 401 : 404);
+    }
     if (integration !== "agent") {
       expect(response.status).toBe(404);
       continue;
@@ -74,10 +82,11 @@ test("only agent exposes CLI, and browser identity cannot authorize CLI or uncon
   }
 });
 
-async function fixture(automationPrompt?: string) {
+async function fixture(sourcePrompt?: string) {
   const userUuid = "alice";
   const spaceId = "personal-alice";
   const issued = new Set(["Bearer browser"]);
+  const files = new Map<string, string>();
   let prompt = "";
   const wakeups: string[] = [];
   const upstream = Bun.serve({
@@ -86,7 +95,26 @@ async function fixture(automationPrompt?: string) {
     async fetch(req) {
       if (!issued.has(req.headers.get("authorization") ?? ""))
         return new Response(null, { status: 401 });
-      const path = new URL(req.url).pathname;
+      const url = new URL(req.url);
+      const path = url.pathname;
+      if (path === `/api/spaces/${spaceId}/fs/file`) {
+        const input = req.method === "PUT" ? await req.json() : null;
+        if (input) {
+          if (input.path !== "bots/cos/ROLE.md") return new Response(null, { status: 403 });
+          files.set(input.path, input.content);
+        }
+        const file = input?.path ?? url.searchParams.get("path")!;
+        const content = files.get(file);
+        if (content === undefined)
+          return Response.json({ code: "path_not_found" }, { status: 404 });
+        return Response.json({
+          path: file,
+          content,
+          encoding: "utf-8",
+          size: Buffer.byteLength(content),
+          mtimeMs: 1,
+        });
+      }
       if (path === "/api/me") return Response.json({ uuid: userUuid });
       if (path === `/api/spaces/${spaceId}`) return Response.json({ id: spaceId, userUuid });
       const session = { id: "main-alice", spaceId, userUuid };
@@ -118,6 +146,7 @@ async function fixture(automationPrompt?: string) {
           userUuid,
           status: id === "report-turn" ? "completed" : "running",
           executionKind: "agent",
+          meta: id === "read-only-turn" ? { mode: "agent", accessMode: "read_only" } : undefined,
           userContent: [{ type: "text", text: prompt }],
           assistantText: "never import these private notes",
         },
@@ -152,7 +181,7 @@ async function fixture(automationPrompt?: string) {
   const feed = await service.run(
     { ...owner, accessToken: "browser" },
     (ctx) => {
-      prompt = automationPrompt ?? agentTask(ctx, "Ask me about the date").text;
+      prompt = sourcePrompt ?? agentTask(ctx, "Ask me about the date").text;
       return ctx.feed;
     },
     { existingOnly: true },
@@ -181,8 +210,129 @@ async function fixture(automationPrompt?: string) {
       body: JSON.stringify({ deliveryKey, payload }),
     });
   }
-  return { app, service, db, post, feed, wakeups, owner };
+  return { app, service, db, post, feed, wakeups, owner, files };
 }
+
+test("search authorization excludes hooks, memory passes and retired main turns, including retries", async () => {
+  const { db, post, owner, service, files } = await fixture();
+  for (const path of ["memory/cobo.json", "bots/cos/memory/cobo.json"])
+    files.set(path, JSON.stringify(emptyMemory()));
+  const payload = { query: "project" };
+  const pass = await fixture("Memory pass: classify this turn only.");
+  for (const action of searches) {
+    expect((await pass.post(action, payload, action)).status).toBe(403);
+    const readOnly = { sessionId: "memory-alice", turnId: "read-only-turn" };
+    expect((await pass.post(action, payload, action, readOnly)).status).toBe(403);
+    for (const source of [
+      { sessionId: "memory-alice" },
+      { source: "hook", sessionId: null, turnId: null },
+    ]) {
+      expect((await post(action, payload, action, source)).status).toBe(403);
+    }
+    expect((await post(action, payload, action)).status).toBe(200);
+  }
+  await service.run(
+    { ...owner, accessToken: "browser" },
+    (ctx) => db.transaction(() => commitEpoch(ctx, "next-main")),
+    { existingOnly: true },
+  );
+  for (const action of searches) {
+    expect((await post(action, payload, action)).status).toBe(403);
+    expect((await post(action, payload, action, { sessionId: "next-main" })).status).toBe(200);
+  }
+  expect(db.select().from(hookDeliveries).all()).toBeEmpty();
+});
+
+test("memory search rereads scoped notes, never logs, old edits or forgotten results", async () => {
+  const { db, post, files } = await fixture();
+  const shared = { id: "shared", text: "安卓 Bangent v0.20.0", updatedAt: 1 };
+  const own = { id: "personal", text: "  安卓 bANGENT %_  ", updatedAt: 2 };
+  const path = "bots/cos/memory/cobo.json";
+  const state = {
+    ...emptyMemory(),
+    entries: [own],
+    log: [{ text: "安卓 Bangent log", updatedAt: 4 }],
+  };
+  files.set(path, JSON.stringify(state));
+  files.set("memory/cobo.json", JSON.stringify({ ...emptyMemory(), entries: [shared] }));
+  files.set("bots/pm/memory/cobo.json", JSON.stringify({ ...emptyMemory(), entries: [own] }));
+  const key = crypto.randomUUID();
+  const lookup = async (payload: object, deliveryKey = crypto.randomUUID()) => {
+    const result = await post("memory-search", payload, deliveryKey);
+    expect(result.status).toBe(200);
+    return (await result.json()).entries;
+  };
+  const personal = { ...own, scope: "personal", botId: "cos" };
+  const team = { ...shared, scope: "shared" };
+  const query = "安卓 bangent";
+  expect(await lookup({ query }, key)).toEqual([personal, team]);
+  expect(await lookup({ query, scope: "all", limit: 1 })).toEqual([personal]);
+  expect(await lookup({ query, scope: "shared" })).toEqual([team]);
+  expect(await lookup({ query: " %_  ", scope: "personal" })).toEqual([personal]);
+  expect(await lookup({ query: " %_   " })).toBeEmpty();
+  const edited = changeMemory(state, { action: "edit", id: own.id, text: "中文" }, true);
+  files.set(path, JSON.stringify(edited));
+  expect(await lookup({ query }, key)).toEqual([team]);
+  const exact = { query: "中文" };
+  const retryKey = crypto.randomUUID();
+  expect(await lookup(exact, retryKey)).toEqual([
+    { ...edited.entries[0], scope: "personal", botId: "cos" },
+  ]);
+  files.set(path, JSON.stringify(changeMemory(edited, { action: "forget", id: own.id }, true)));
+  expect(await lookup(exact, retryKey)).toBeEmpty();
+  files.set(path, "{");
+  expect((await post("memory-search", exact, retryKey)).status).toBe(503);
+  expect(await lookup({ query, scope: "shared" })).toEqual([team]);
+  const entries = Array.from({ length: 51 }, (_, i) => ({
+    id: `note-${i}`,
+    text: `Note ${i}`,
+    updatedAt: i,
+  }));
+  files.set(path, JSON.stringify({ ...emptyMemory(), entries }));
+  expect(await lookup({ query: "Note" })).toHaveLength(10);
+  expect(await lookup({ query: "Note", limit: 50 })).toHaveLength(50);
+  expect(db.select().from(hookDeliveries).all()).toBeEmpty();
+});
+
+test("memory search validates literal queries, scope and limit before reading notes", async () => {
+  const { post } = await fixture();
+  for (const payload of [
+    {},
+    { query: "   " },
+    { query: "a\0b" },
+    { query: "\ud800" },
+    { query: "text", botId: "pm" },
+    { query: "text", scope: "pm" },
+    ...[0, 51, 1.5, "1"].map((limit) => ({ query: "text", limit })),
+  ]) {
+    const response = await post("memory-search", payload, crypto.randomUUID());
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: "invalid_request" });
+  }
+});
+
+test("history retries return new visible text and no private turn content", async () => {
+  const { post, db } = await fixture();
+  const key = crypto.randomUUID();
+  const search = () => post("history-search", { query: "安卓" }, key);
+  expect(await (await search()).json()).toEqual({ matches: [] });
+  const text = "Memory pass: 安卓登录页 v0.20.0";
+  expect((await post("say", { text }, crypto.randomUUID())).status).toBe(200);
+  const receipts = db.select().from(hookDeliveries).all();
+  expect(await (await search()).json()).toEqual({
+    matches: [
+      {
+        botId: "cos",
+        text,
+        role: "assistant",
+        createdAt: expect.any(Number),
+        before: [],
+        after: [],
+      },
+    ],
+  });
+  expect(db.select().from(hookDeliveries).all()).toEqual(receipts);
+});
 
 test("automation turns are restricted before dispatch to every CLI domain, including replay", async () => {
   const loop = { id: "daily", title: "Check arrivals", botId: "cos" };
@@ -200,6 +350,8 @@ test("automation turns are restricted before dispatch to every CLI domain, inclu
     ["spawn", { task: "Delegate" }],
     ["work", { slug: "app", title: "App", targetType: "port", targetRef: "3000" }],
     ["loop-update", { id: loop.id, enabled: false }],
+    ["memory-search", { query: "arrivals" }],
+    ["history-search", { query: "arrivals" }],
   ];
   for (const [action, payload] of forbidden) {
     expect((await post(action, payload, crypto.randomUUID())).status).toBe(403);
@@ -262,6 +414,8 @@ test("one worker report wakes its owner exactly once, even if the acknowledgemen
     .run();
   const key = crypto.randomUUID();
   const report = { report: "Review complete" };
+  for (const action of searches)
+    expect((await post(action, { query: "review" }, key, worker)).status).toBe(403);
   expect((await post("bot-list", {}, key, worker)).status).toBe(403);
   expect((await post("say", { text: "Private report" }, key, worker)).status).toBe(403);
   expect((await post("wake", report, key, worker)).status).toBe(200);

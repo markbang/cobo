@@ -164,7 +164,11 @@ export async function cliCallback(
   if (!req.headers.has("authorization")) fail("unauthorized");
   const input = await body(req, envelope);
   const execution = await readAgentExecution(service.db, req, env, { action, ...input });
-  if (!execution) fail("unauthorized");
+  if (!execution) {
+    // Read-only Memory passes are denied by the verifier, before command authorization.
+    const command = commands[action as keyof typeof commands];
+    fail(command === searchCommand ? "forbidden" : "unauthorized");
+  }
   const { grant, prompt } = execution;
   return service.run(
     execution,
