@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { CreateBot, ThreadItem, WorkbenchSnapshot } from "@cobo/protocol";
-import { CoboError, createCoboClient } from "./index";
+import { CoboError, createCoboClient, type WriteKey } from "./index";
 
 const initial: WorkbenchSnapshot = {
   cursor: 10,
@@ -144,6 +144,49 @@ test("same-origin HTTP actions submit only product data and return validated sna
     ["POST", "/api/loops", loop],
     ["PATCH", "/api/loops/l", { enabled: false }],
     ["POST", "/api/auth/logout", null],
+  ]);
+});
+
+test("write keys travel as a header pair independent of task consent and payload", async () => {
+  const calls: unknown[] = [];
+  const client = createCoboClient({
+    async fetch(url, request) {
+      const headers = new Headers(request.headers);
+      calls.push([
+        url,
+        headers.get("Idempotency-Key"),
+        headers.get("X-Cobo-Viewer"),
+        headers.get("X-Cobo-Allow-Agent"),
+        request.body && JSON.parse(String(request.body)),
+      ]);
+      return Response.json(initial);
+    },
+  });
+  const key = (clientRequestId: string): WriteKey => ({ clientRequestId, viewerId: "u" });
+  const message = { text: "  hi\n", botId };
+  const action = { type: "decision.resolve", ...origin, optionId: "yes" } as const;
+  const loop = { title: "Review", trigger: { kind: "webhook" } } as const;
+  await client.sendMessage(message, "u", key("r1"));
+  await client.sendMessage(message, undefined, key("r2"));
+  await client.interact(action, "u", key("r3"));
+  await client.createLoop(loop, "u", key("r4"));
+  await client.runLoop("l", "u", key("r5"));
+  await client.addMemory({ text: "memo" }, botId, key("r6"));
+  await client.createBot(specialist, key("r7"));
+  await client.sendMessage(message, "u");
+  for (const invalid of [key(""), key("a".repeat(129)), { ...key("r8"), viewerId: "bad/id" }])
+    await expect(client.sendMessage(message, undefined, invalid)).rejects.toMatchObject({
+      code: "invalid_request",
+    });
+  expect(calls).toEqual([
+    ["/api/messages", "r1", "u", "u", message],
+    ["/api/messages", "r2", "u", null, message],
+    ["/api/interactions", "r3", "u", "u", action],
+    ["/api/loops", "r4", "u", "u", loop],
+    ["/api/loops/l/run", "r5", "u", "u", undefined],
+    ["/api/bots/design-2/memory", "r6", "u", null, { text: "memo" }],
+    ["/api/bots", "r7", "u", null, specialist],
+    ["/api/messages", null, null, "u", message],
   ]);
 });
 

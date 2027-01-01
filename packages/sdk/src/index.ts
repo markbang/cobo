@@ -18,6 +18,8 @@ import { watch } from "./watch";
 
 export { CoboError, type ErrorCode } from "./http";
 
+export type WriteKey = { clientRequestId: string; viewerId: string };
+
 export interface ClientOptions {
   origin?: string;
   fetch?: Transport;
@@ -36,13 +38,23 @@ export function createCoboClient(options: ClientOptions = {}) {
     const params = new URLSearchParams({ messageId, blockId });
     return `/artifacts/${artifactId}${preview ? "/preview" : ""}?${params}`;
   }
-  const mutate = async (method: string, path: string, body?: unknown, allowAgentFor?: string) =>
+  const mutate = async (
+    method: string,
+    path: string,
+    body?: unknown,
+    allowAgentFor?: string,
+    key?: WriteKey,
+  ) =>
     snapshot(
       await request(path, {
         method,
         headers: {
           ...(body !== undefined && { "Content-Type": "application/json" }),
           ...(allowAgentFor !== undefined && { "X-Cobo-Allow-Agent": id(allowAgentFor) }),
+          ...(key !== undefined && {
+            "Idempotency-Key": id(key?.clientRequestId),
+            "X-Cobo-Viewer": id(key?.viewerId),
+          }),
         },
         ...(body !== undefined && { body: JSON.stringify(body) }),
       }),
@@ -60,8 +72,8 @@ export function createCoboClient(options: ClientOptions = {}) {
     watch(initial: WorkbenchSnapshot, signal: AbortSignal) {
       return watch(request, initial, signal, options.retryMs ?? 1000);
     },
-    async createBot(input: CreateBot) {
-      return mutate("POST", "/bots", validate(CreateBot, input));
+    async createBot(input: CreateBot, key?: WriteKey) {
+      return mutate("POST", "/bots", validate(CreateBot, input), undefined, key);
     },
     async updateBot(slug: BotId, patch: UpdateBot) {
       return mutate("PATCH", botPath(slug), validate(UpdateBot, patch));
@@ -69,14 +81,20 @@ export function createCoboClient(options: ClientOptions = {}) {
     async resetContext(botId: BotId, userId: string) {
       return mutate("POST", `${botPath(botId)}/reset-context`, {}, id(userId));
     },
-    async sendMessage(input: SendMessage, allowAgentFor?: string) {
-      return mutate("POST", "/messages", validate(SendMessage, input), allowAgentFor);
+    async sendMessage(input: SendMessage, allowAgentFor?: string, key?: WriteKey) {
+      return mutate("POST", "/messages", validate(SendMessage, input), allowAgentFor, key);
     },
     async recheckFile(messageId: string) {
       return mutate("POST", `/messages/${id(messageId)}/recheck`);
     },
-    async interact(input: InteractionAction, allowAgentFor?: string) {
-      return mutate("POST", "/interactions", validate(InteractionAction, input), allowAgentFor);
+    async interact(input: InteractionAction, allowAgentFor?: string, key?: WriteKey) {
+      return mutate(
+        "POST",
+        "/interactions",
+        validate(InteractionAction, input),
+        allowAgentFor,
+        key,
+      );
     },
     artifactUrl(input: ArtifactOpen) {
       return `${origin}/api${artifactPath(input)}`;
@@ -93,8 +111,8 @@ export function createCoboClient(options: ClientOptions = {}) {
     async markRead(notificationId: string) {
       return mutate("POST", `/notifications/${id(notificationId)}/read`);
     },
-    async addMemory(input: SaveMemory, botId?: BotId) {
-      return mutate("POST", memoryPath(botId), validate(SaveMemory, input));
+    async addMemory(input: SaveMemory, botId?: BotId, key?: WriteKey) {
+      return mutate("POST", memoryPath(botId), validate(SaveMemory, input), undefined, key);
     },
     async editMemory(entryId: string, input: SaveMemory, botId?: BotId) {
       return mutate("PUT", `${memoryPath(botId)}/${id(entryId)}`, validate(SaveMemory, input));
@@ -102,14 +120,14 @@ export function createCoboClient(options: ClientOptions = {}) {
     async forgetMemory(entryId: string, botId?: BotId) {
       return mutate("DELETE", `${memoryPath(botId)}/${id(entryId)}`);
     },
-    async createLoop(input: CreateLoop, allowAgentFor?: string) {
-      return mutate("POST", "/loops", validate(CreateLoop, input), allowAgentFor);
+    async createLoop(input: CreateLoop, allowAgentFor?: string, key?: WriteKey) {
+      return mutate("POST", "/loops", validate(CreateLoop, input), allowAgentFor, key);
     },
     async updateLoop(loopId: string, patch: UpdateLoop, allowAgentFor?: string) {
       return mutate("PATCH", `/loops/${id(loopId)}`, validate(UpdateLoop, patch), allowAgentFor);
     },
-    async runLoop(loopId: string, allowAgentFor?: string) {
-      return mutate("POST", `/loops/${id(loopId)}/run`, undefined, allowAgentFor);
+    async runLoop(loopId: string, allowAgentFor?: string, key?: WriteKey) {
+      return mutate("POST", `/loops/${id(loopId)}/run`, undefined, allowAgentFor, key);
     },
     async webhookConfig(loopId: string): Promise<WebhookConfig> {
       const response = await request(`/loops/${id(loopId)}/webhook`, { method: "POST" });

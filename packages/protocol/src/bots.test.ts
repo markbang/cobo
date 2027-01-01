@@ -8,6 +8,7 @@ import {
   MemoryEntry,
   SaveMemory,
   SendMessage,
+  ThreadItem,
   UpdateBot,
   UpdateLoop,
 } from "./index";
@@ -138,6 +139,17 @@ test("handoffs carry bounded public summaries and distinct product references on
     { depth: 1 },
   ])
     expect(BotHandoff.safeParse({ ...handoff, ...invalid }).success).toBeFalse();
+});
+
+test("only user thread items may carry a request receipt, never the submitted body", () => {
+  const item = { id: "m", createdAt: 1, role: "user", status: "complete", parts: [] };
+  const receipt = { ...item, clientRequestId: "abc_1-2" };
+  expect(ThreadItem.parse(item)).toEqual(item);
+  expect(ThreadItem.parse(receipt)).toEqual(receipt);
+  expect(ThreadItem.safeParse({ ...receipt, role: "assistant" }).success).toBeFalse();
+  for (const clientRequestId of [null, "", "a/b", "a".repeat(129)])
+    expect(ThreadItem.safeParse({ ...item, clientRequestId }).success).toBeFalse();
+  expect(SendMessage.safeParse({ text: "hi", clientRequestId: "abc" }).success).toBeFalse();
 });
 
 test("message and memory text retain whitespace and reject malformed or blank bodies", () => {
