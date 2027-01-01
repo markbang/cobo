@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
@@ -22,7 +23,7 @@ const markdown = {
 agentTest(
   "native Agent delivers two complete CLI replies mid-turn and files only on request",
   [question, csv, followUp, markdown, thanks],
-  async ({ page, workspace, send, advance, snapshot, settled }) => {
+  async ({ page, workspace, send, advance, snapshot, settled, trace }) => {
     const messages = page.locator(".messages");
     const replies = messages.locator("article.assistant");
     const links = replies.getByRole("link", { name: /^下载 / });
@@ -114,8 +115,23 @@ agentTest(
     ]);
     await expect(links).toHaveCount(0);
     const system = ".agents/SYSTEM.md";
-    const installedFiles = [join(workspace, system), ...initialFiles];
+    const rolePath = "bots/cos/ROLE.md";
+    const installedFiles = [join(workspace, system), join(workspace, rolePath), ...initialFiles];
     expect(await workspaceFiles()).toEqual(installedFiles);
+    const role = await readFile(join(workspace, rolePath), "utf8");
+    const bot = completed.bots!.find((member) => member.slug === "cos")!;
+    expect(role).toContain(bot.instructions);
+    expect(role).toContain(bot.antiJobs);
+    const [prompt] = await trace();
+    expect(prompt.envelope).toEqual({
+      delivery: "cli",
+      bot: { slug: "cos", name: bot.name },
+      rolePath,
+      roleVersion: createHash("sha256").update(role).digest("hex"),
+      statePath: "bots/cos/STATE.md",
+      task: question.task,
+      outputDir: expect.stringMatching(/^bots\/cos\/deliverables\/[a-f0-9-]{36}$/),
+    });
     expect(await readFile(join(workspace, system))).toEqual(
       await readFile(join("packages/cobo-cli/platform-mod", system)),
     );
@@ -131,6 +147,14 @@ agentTest(
     await askAfterFile(thanks, 2);
     await expect(replies).toHaveCount(6);
     expect((await snapshot()).thread).toHaveLength(11);
+    const prompts = await trace();
+    expect(prompts).toHaveLength(5);
+    for (const { envelope, compactFirst, sessionId } of prompts) {
+      expect(sessionId).toBe(prompt.sessionId);
+      expect(compactFirst).toBe(false);
+      expect(envelope.roleVersion).toBe(prompt.envelope.roleVersion);
+      expect(envelope).not.toHaveProperty("bootstrap");
+    }
   },
 );
 
