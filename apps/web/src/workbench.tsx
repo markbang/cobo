@@ -7,7 +7,9 @@ import {
   FolderOpen,
   ListChecks,
   LoaderCircle,
+  MessageCircle,
   Repeat2,
+  Settings2,
 } from "lucide-react";
 import { useState } from "react";
 import { Connection, useCobo, useConnection } from "./connection";
@@ -42,18 +44,10 @@ function Entrance() {
       <Landscape />
       <h1>Cobo</h1>
       {signedOut ? (
-        <>
-          <p>
-            {t(
-              "你的个人团队，帮你分清主次、跟进项目。",
-              "Your personal team for setting priorities and moving projects forward.",
-            )}
-          </p>
-          <a className="login" href={api.loginUrl}>
-            {t("登录", "Sign in")}
-            <ArrowRight size={17} />
-          </a>
-        </>
+        <a className="login" href={api.loginUrl}>
+          {t("登录", "Sign in")}
+          <ArrowRight size={17} />
+        </a>
       ) : failed ? (
         <Retry />
       ) : (
@@ -75,46 +69,66 @@ function Desk() {
   const panels = {
     feed: { title: t("动态", "Inbox"), icon: pending ? ListChecks : Bell, content: <Feed /> },
     ...(!snapshot!.chatOnly && {
-      loops: { title: t("盯办", "Loops"), icon: Repeat2, content: <Loops /> },
       deliverables: {
         title: t("交付物", "Deliverables"),
         icon: FolderOpen,
         content: <Deliverables />,
       },
+      loops: { title: t("盯办", "Loops"), icon: Repeat2, content: <Loops /> },
       memory: { title: t("记忆", "Memory"), icon: BookOpen, content: <Memory /> },
     }),
-    settings: { title: t("设置", "Settings"), icon: null, content: <Settings /> },
+    settings: { title: t("设置", "Settings"), icon: Settings2, content: <Settings /> },
   };
+  const items = Object.entries(panels);
+  function navigation(dock: boolean) {
+    const chat = t("聊天", "Chat");
+    return (
+      <nav className={dock ? "dock" : "tools"} aria-label={t("工作台", "Workbench")}>
+        {dock && (
+          <Button
+            icon
+            aria-current={!panel ? "page" : undefined}
+            title={chat}
+            aria-label={chat}
+            onClick={() => setPanel(null)}
+          >
+            <MessageCircle size={22} />
+          </Button>
+        )}
+        {items.map(([id, { title, icon: Icon }]) => {
+          if (dock && id === "settings") return null;
+          const count = id === "feed" ? pending || unread.length : 0;
+          const label = id === "feed" && pending ? t("待拍板", "Decisions") : title;
+          return (
+            <Button
+              key={id}
+              aria-current={panel === id ? "page" : undefined}
+              aria-haspopup="dialog"
+              title={label}
+              aria-label={count ? `${label} ${count}` : label}
+              icon={dock || id === "settings"}
+              onClick={(event) => {
+                if (panel === id) return;
+                event.currentTarget.closest("dialog")?.close();
+                setPanel(id);
+              }}
+            >
+              <Icon size={dock ? 22 : 18} />
+              {!dock && <span className="nav-title">{label}</span>}
+              {id === "settings" && (
+                <span className="avatar">{Array.from(viewer.displayName)[0]?.toUpperCase()}</span>
+              )}
+              {!!count && <span className="badge">{count > 99 ? "99+" : count}</span>}
+            </Button>
+          );
+        })}
+      </nav>
+    );
+  }
+  const dock = navigation(true);
   return (
     <div className="desk">
-      <Team bot={bot}>
-        <nav aria-label={t("工作台", "Workbench")}>
-          {Object.entries(panels).map(([id, { title, icon: Icon }]) => {
-            const count = id === "feed" ? pending || unread.length : 0;
-            const label = id === "feed" && pending ? t("待拍板", "Decisions") : title;
-            return (
-              <Button
-                key={id}
-                aria-haspopup="dialog"
-                title={label}
-                aria-label={count ? `${label} ${count}` : label}
-                icon={!Icon}
-                onClick={() => setPanel(id)}
-              >
-                {Icon ? (
-                  <>
-                    <Icon size={18} />
-                    <span className="nav-title">{label}</span>
-                  </>
-                ) : (
-                  <span className="avatar">{Array.from(viewer.displayName)[0]?.toUpperCase()}</span>
-                )}
-                {!!count && <span className="badge">{count > 99 ? "99+" : count}</span>}
-              </Button>
-            );
-          })}
-        </nav>
-      </Team>
+      <Team bot={bot}>{navigation(false)}</Team>
       {failed ? (
         <Retry />
       ) : (
@@ -132,13 +146,16 @@ function Desk() {
         )
       )}
       <Conversation bot={bot} />
-      {Object.entries(panels).map(([id, { title, content }]) => (
+      {dock}
+      {items.map(([id, { title, content }]) => (
         <Drawer
           key={id}
           title={title}
+          className={id === "settings" ? undefined : "work-panel"}
+          footer={id === panel && id !== "settings" && dock}
           closeLabel={t("关闭", "Close")}
           open={panel === id}
-          onClose={() => setPanel(null)}
+          onClose={() => setPanel((current) => (current === id ? null : current))}
         >
           {(id !== "deliverables" || panel === id) && content}
         </Drawer>

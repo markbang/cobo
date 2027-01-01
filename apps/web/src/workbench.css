@@ -118,6 +118,7 @@ time {
 }
 .mast {
   display: flex;
+  flex: none;
   align-items: center;
   justify-content: space-between;
   padding: 16px 24px;
@@ -130,14 +131,9 @@ nav,
   align-items: center;
 }
 .identity {
-  position: relative;
   gap: 10px;
-  min-block-size: 44px;
 }
 .identity h1 {
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
   font-size: 1.125rem;
 }
 .wordmark,
@@ -155,6 +151,7 @@ nav,
 }
 .status::before {
   content: "";
+  flex: none;
   width: 7px;
   aspect-ratio: 1;
   background: var(--sage);
@@ -180,7 +177,7 @@ dialog > header button,
 .edit-member button {
   block-size: 44px;
 }
-nav button:last-child,
+.mast .tools button:last-child,
 .composer button,
 dialog > header button,
 .jump button,
@@ -191,8 +188,13 @@ dialog > header button,
 nav button {
   position: relative;
 }
-nav button:last-child {
+.mast .tools button:last-child {
   margin-inline-start: 12px;
+}
+.mast .tools button:last-child > :not(.avatar),
+.team-menu .avatar,
+.dock {
+  display: none;
 }
 .avatar,
 .badge {
@@ -246,10 +248,6 @@ nav button:last-child {
   font-size: 2.75rem;
   margin-block: 8px 16px;
 }
-.entrance p {
-  max-inline-size: min(85%, 340px);
-  color: var(--muted);
-}
 .login,
 .file {
   display: inline-flex;
@@ -265,7 +263,7 @@ nav button:last-child {
 .login {
   background: var(--accent);
   color: var(--on-accent);
-  margin-block-start: 32px;
+  margin-block-start: 12px;
 }
 .opening,
 .conversation {
@@ -599,14 +597,21 @@ dialog::backdrop {
   overflow: hidden;
   overscroll-behavior: contain;
 }
-dialog header {
+dialog > header {
   display: flex;
+  flex: none;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   padding: max(20px, env(safe-area-inset-top)) 18px 16px 28px;
 }
-dialog h1 {
+dialog > header > form {
+  flex: none;
+}
+dialog > header h1 {
   font-size: 1.25rem;
+  max-block-size: 20dvh;
+  overflow-y: auto;
 }
 .drawer-content {
   display: flex;
@@ -700,23 +705,14 @@ dialog textarea {
   background: var(--on-accent);
 }
 
-@media (max-width: 1030px) {
-  nav {
-    gap: 0;
+@media (840px <= width < 1100px) {
+  .mast .tools button {
+    inline-size: 44px;
   }
-  nav button {
-    padding-inline: 10px;
-    flex-direction: column;
+  .mast .nav-title {
+    display: none;
   }
-  nav button:last-child {
-    margin-inline-start: 2px;
-  }
-  .nav-title {
-    font-size: 0.75rem;
-    line-height: 1.2;
-    white-space: nowrap;
-  }
-  nav .badge {
+  .mast .badge {
     position: absolute;
     inset: -1px 0 auto auto;
     font-size: 10px;
@@ -725,24 +721,62 @@ dialog textarea {
     padding-inline: 3px;
   }
 }
-@media (max-width: 640px) {
+@media (width < 840px) {
   .mast {
-    padding: 10px 8px 10px 14px;
-    gap: 4px;
+    display: grid;
+    grid-template-columns: 44px minmax(0, 1fr) 44px;
+    padding: clamp(4px, 1.5dvh, 12px) 14px;
+    justify-items: center;
   }
-  .identity {
-    gap: 6px;
+  .mast .tools {
+    display: none;
   }
-  .identity > svg {
-    width: 32px;
+  .dock {
+    display: flex;
+    justify-content: center;
+    gap: 0;
+    padding: 4px 12px max(6px, env(safe-area-inset-bottom));
+    color: var(--muted);
   }
-  .status {
-    font-size: 12px;
-    gap: 5px;
+  .dock button {
+    flex: 1 1 0;
+    max-inline-size: 88px;
+    border-radius: 22px;
   }
-  .status::before {
-    width: 6px;
+  .dock button[aria-current] {
+    color: var(--accent);
   }
+  .dock button[aria-current] svg {
+    stroke-width: 2.5;
+    background: var(--tint);
+    box-sizing: content-box;
+    padding: 7px 11px;
+    border-radius: 18px;
+  }
+  .dock .badge {
+    position: absolute;
+    inset: 0 auto auto calc(50% + 5px);
+    font-size: 11px;
+    min-width: 17px;
+    line-height: 17px;
+    padding-inline: 4px;
+  }
+  .desk:has(> .work-panel[open]) > .dock {
+    visibility: hidden;
+  }
+  dialog.work-panel,
+  dialog.member-details {
+    inline-size: 100%;
+    block-size: 100dvh;
+    max-block-size: 100dvh;
+    border-radius: 0;
+  }
+  .work-panel > .drawer-content {
+    flex: 1;
+    padding-block-end: 16px;
+  }
+}
+@media (max-width: 640px) {
   .messages {
     padding: 14px 14px 18px;
   }
@@ -754,34 +788,11 @@ dialog textarea {
     min-block-size: min(56dvh, 420px);
     inline-size: 100%;
   }
-  dialog header {
-    padding: 14px 12px 10px 20px;
+  dialog > header {
+    padding: max(10px, env(safe-area-inset-top)) 12px 6px 20px;
   }
   .drawer-content {
     padding-inline: 20px;
-  }
-}
-@media (max-width: 555px) {
-  nav button {
-    inline-size: 44px;
-  }
-  .nav-title {
-    display: none;
-  }
-}
-@media (max-width: 439px) {
-  .mast:has(nav button:nth-child(3)) {
-    display: grid;
-    grid-template-columns: auto 1fr;
-  }
-  .mast .identity {
-    min-inline-size: 136px;
-    max-inline-size: 100%;
-    margin-inline: auto 0;
-  }
-  .mast nav {
-    grid-column: 1 / -1;
-    justify-content: space-between;
   }
 }
 @media (pointer: coarse) {
@@ -833,6 +844,9 @@ dialog textarea {
   }
 }
 @media (forced-colors: active) {
+  .dock button[aria-current] {
+    outline: 2px solid Highlight;
+  }
   button,
   .toggle span,
   .composer,

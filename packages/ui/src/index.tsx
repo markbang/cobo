@@ -57,12 +57,16 @@ export function Drawer({
   open,
   closeLabel,
   onClose,
+  className,
+  footer,
   children,
 }: {
   open: boolean;
   title: string;
   closeLabel: string;
   onClose: () => void;
+  className?: string;
+  footer?: ReactNode;
   children: ReactNode;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -75,6 +79,7 @@ export function Drawer({
   return (
     <dialog
       ref={ref}
+      className={className}
       closedby="any"
       aria-labelledby={heading}
       onClose={(event) => {
@@ -90,6 +95,7 @@ export function Drawer({
         </form>
       </header>
       <div className="drawer-content">{children}</div>
+      {footer}
     </dialog>
   );
 }
