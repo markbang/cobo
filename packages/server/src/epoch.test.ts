@@ -1,0 +1,244 @@
+import { afterEach, expect, spyOn, test } from "bun:test";
+import { randomBytes } from "node:crypto";
+import { WorkbenchSnapshot } from "@cobo/protocol";
+import { HttpError } from "@neta-art/cohub";
+import { findUser, registerUser } from "./auth/users";
+import { FakeCohubAdapter, SdkCohubAdapter } from "./cohub";
+import { MainSessionFault } from "./cohub/session-fault";
+import { assistants, handoffBindings, handoffs, loops, messages, workers } from "./db";
+import { prepareMain, rotateMain } from "./epoch";
+import { needsBootstrap } from "./epoch-store";
+import { createApiRuntime } from "./index";
+import { forBot } from "./team";
+import { addMessage } from "./thread";
+
+const origin = "https://cobo.invalid";
+const reset = "/api/bots/cos/reset-context";
+const cleanups: (() => Promise<void>)[] = [];
+afterEach(async () => {
+  while (cleanups.length) await cleanups.pop()!();
+});
+
+async function fixture() {
+  const { app, service, close } = createApiRuntime({
+    NODE_ENV: "test",
+    COBO_INTEGRATION: "agent",
+    COBO_ORIGIN: origin,
+    COBO_DB_PATH: ":memory:",
+    COBO_PLATFORM_MOD_SPACE_ID: "mod",
+    COHUB_SPACE_ID: "host",
+    COHUB_BASE_URL: "http://127.0.0.1:1",
+    LOGTO_APP_ID: "fixture",
+    LOGTO_APP_SECRET: randomBytes(32).toString("hex"),
+    LOGTO_COOKIE_SECRET: randomBytes(32).toString("hex"),
+  });
+  const { db } = service;
+  const profile = {
+    logtoSub: "alice",
+    cohubUserId: "alice",
+    displayName: "Alice",
+    avatarUrl: null,
+    email: null,
+  };
+  registerUser(db, profile);
+  const owner = { ...findUser(db, profile)!, accessToken: "fixture" };
+  const auth = spyOn(service.auth, "readPrincipal").mockResolvedValue(owner);
+  const space = await new FakeCohubAdapter("alice").createSpace({ origin, modSpaceId: "mod" });
+  const upstream = spyOn(SdkCohubAdapter.prototype, "getSpace").mockResolvedValue(space);
+  cleanups.push(async () => {
+    upstream.mockRestore();
+    await close();
+  });
+  db.insert(assistants)
+    .values({
+      userId: owner.userId,
+      cohubSpaceId: space.id,
+      mainSessionId: await space.createSession("main"),
+      setupVersion: -1,
+      spaceState: "ready",
+    })
+    .run();
+  const ctx = await service.run(owner, (ctx) => ctx);
+  const created: string[] = [];
+  space.createMain = async () => {
+    const id = await space.createSession("main");
+    created.push(id);
+    return id;
+  };
+  space.prepareAgent = async () => {};
+  const post = (path: string, payload: object = {}, headers: Record<string, string> = {}) =>
+    app.request(path, {
+      method: "POST",
+      headers: {
+        origin,
+        "content-type": "application/json",
+        "x-cobo-allow-agent": owner.userId,
+        ...headers,
+      },
+      body: JSON.stringify(payload),
+    });
+  return { ctx, db, space, created, post, auth };
+}
+
+test("reset requires the same signed-in owner, explicit agent consent and an empty object", async () => {
+  const { created, post, auth } = await fixture();
+  const denied: Record<string, string>[] = [
+    { origin: "" },
+    { origin: "https://other.invalid" },
+    { "sec-fetch-site": "same-site" },
+    { "x-cobo-allow-agent": "" },
+    { "x-cobo-allow-agent": "other" },
+  ];
+  for (const headers of denied) expect((await post(reset, {}, headers)).status).toBe(403);
+  auth.mockResolvedValueOnce(null);
+  expect((await post(reset)).status).toBe(401);
+  expect((await post(reset, { botId: "pm" })).status).toBe(400);
+  expect((await post(`${reset}?extra=1`)).status).toBe(400);
+  expect((await post("/api/bots/unknown/reset-context")).status).toBe(404);
+  expect(created).toBeEmpty();
+});
+
+test("reset bypasses the old target, retains the conversation and pins outstanding work", async () => {
+  const { ctx, db, space, created, post } = await fixture();
+  const { userId, mainSessionId } = ctx;
+  const pm = forBot(ctx, "pm");
+  addMessage(ctx, "assistant", [{ type: "markdown", text: "原文" }], "earlier");
+  addMessage(pm, "user", [{ type: "markdown", text: "In progress" }]);
+  db.insert(workers)
+    .values({
+      userId,
+      botId: "cos",
+      cohubSpaceId: space.id,
+      ownerSessionId: mainSessionId,
+      id: "task",
+      spawnKey: "key",
+      sessionId: "worker",
+      turnId: "active",
+      status: "running",
+    })
+    .run();
+  db.insert(handoffs)
+    .values({
+      id: "transfer",
+      userId,
+      fromBotId: "cos",
+      toBotId: "pm",
+      goal: "Review",
+      deliveryKey: "key",
+      sourceTurnId: "earlier",
+      targetTurnId: "review",
+    })
+    .run();
+  const before = ctx.feed.snapshot();
+  const rows = db.select().from(messages).all();
+  const checked = spyOn(space, "prepareAgent");
+  const prompt = spyOn(space, "stream");
+  const response = await post(reset);
+  expect(response.status).toBe(200);
+  const raw = await response.json();
+  const after = WorkbenchSnapshot.parse(raw);
+  expect(after).toEqual({ ...before, cursor: after.cursor });
+  expect(JSON.stringify(raw)).not.toContain(space.id);
+  expect(prompt).not.toHaveBeenCalled();
+  expect(created).toHaveLength(1);
+  expect(checked.mock.calls).toEqual([[created[0], "mod", true]]);
+  expect(db.select().from(messages).all()).toEqual(rows);
+  expect(db.select().from(handoffBindings).get()).toMatchObject({
+    fromSessionId: mainSessionId,
+    toSessionId: pm.mainSessionId,
+  });
+  expect(db.select().from(workers).get()?.ownerSessionId).toBe(created[0]);
+  expect(db.select().from(assistants).get()?.mainSessionId).toBe(created[0]);
+  expect(forBot(ctx, "pm").mainSessionId).toBe(pm.mainSessionId);
+  expect(needsBootstrap(forBot(ctx, "cos"))).toBeTrue();
+  expect(await space.files.read("bots/cos/ROLE.md")).not.toBeNull();
+  await expect(ctx.exclusive!(() => rotateMain(ctx))).rejects.toThrow("forbidden");
+  expect(created).toHaveLength(1);
+});
+
+test.each(["missing", "archived", "corrupt"] as const)(
+  "%s preflight submits once, on the verified replacement only",
+  async (reason) => {
+    const { ctx, db, space, created, post } = await fixture();
+    const old = forBot(ctx, "pm");
+    space.prepareAgent = async (id) => {
+      if (id === old.mainSessionId) throw new MainSessionFault(reason);
+      await space.checkSession(id);
+    };
+    const prompt = spyOn(space, "stream");
+    const response = await post("/api/messages", { botId: "pm", text: "继续" });
+    expect(response.status).toBe(200);
+    expect(created).toHaveLength(1);
+    expect(prompt).toHaveBeenCalledTimes(1);
+    expect(prompt.mock.calls[0][0].sessionId).toBe(created[0]);
+    expect(db.select().from(messages).get()?.cohubSessionId).toBe(created[0]);
+    expect(forBot(ctx, "cos").mainSessionId).toBe(ctx.mainSessionId);
+    expect(await space.files.read("bots/pm/ROLE.md")).not.toBeNull();
+  },
+);
+
+test("other errors never rotate, and a bad replacement cannot cause recursive recovery", async () => {
+  const { ctx, space, created } = await fixture();
+  for (const error of [
+    Object.assign(new Error("missing"), { reason: "missing" }),
+    ...[403, 404, 409, 429, 503].map((status) => new HttpError("failed", status, null)),
+  ]) {
+    space.prepareAgent = async () => {
+      throw error;
+    };
+    await expect(prepareMain(ctx, true)).rejects.toBe(error);
+  }
+  expect(created).toBeEmpty();
+  space.prepareAgent = async () => {
+    throw new MainSessionFault("archived");
+  };
+  await expect(prepareMain(ctx, true)).rejects.toBeInstanceOf(MainSessionFault);
+  expect(created).toHaveLength(1);
+  expect(forBot(ctx, "cos").mainSessionId).toBe(ctx.mainSessionId);
+});
+
+test("only the exact failed submission may rotate while streaming; recheck after preflight", async () => {
+  const { ctx, space, created, post } = await fixture();
+  const user = addMessage(ctx, "user", [{ type: "markdown", text: "go" }]);
+  expect((await post(reset)).status).toBe(409);
+  await expect(rotateMain(ctx, "other")).rejects.toThrow("conflict");
+  expect(created).toBeEmpty();
+  space.prepareAgent = async () => {
+    addMessage(ctx, "user", [{ type: "markdown", text: "follow-up" }]);
+  };
+  await expect(rotateMain(ctx, user.id)).rejects.toThrow("conflict");
+  expect(created).toHaveLength(1);
+  expect(forBot(ctx, "cos").mainSessionId).toBe(ctx.mainSessionId);
+});
+
+test("failure committing the new binding restores the previous schedule", async () => {
+  const { ctx, db, space } = await fixture();
+  const spec = {
+    sessionId: ctx.mainSessionId,
+    text: "daily",
+    cronExpression: "0 9 * * *",
+    timezone: "UTC",
+  };
+  const job = await space.createCronJob(spec);
+  db.insert(loops)
+    .values({
+      id: "daily",
+      userId: ctx.userId,
+      botId: ctx.botId,
+      title: "Daily",
+      triggerJson: { kind: "schedule", cron: spec.cronExpression, timezone: spec.timezone },
+      scheduleCron: spec.cronExpression,
+      timezone: spec.timezone,
+      cohubCronJobId: job,
+    })
+    .run();
+  const before = await space.listCronJobs();
+  db.$client.exec(`CREATE TRIGGER refuse_swap BEFORE UPDATE OF main_session_id ON assistants
+    BEGIN SELECT RAISE(ABORT, 'blocked'); END`);
+  const staged = spyOn(space, "createCronJob");
+  await expect(rotateMain(ctx)).rejects.toThrow();
+  expect(staged).toHaveBeenCalledTimes(1);
+  expect(await space.listCronJobs()).toEqual(before);
+  expect(db.select().from(loops).get()?.cohubCronJobId).toBe(job);
+  expect(forBot(ctx, "cos").mainSessionId).toBe(ctx.mainSessionId);
+});
