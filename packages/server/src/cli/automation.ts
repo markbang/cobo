@@ -52,7 +52,6 @@ const settled = z.strictObject({
 
 const checkActions = new Set([
   "bot-list",
-  "loop-list",
   "inbox",
   "preferences-get",
   "artifact-list",
@@ -62,7 +61,7 @@ const checkActions = new Set([
 ]);
 
 export function authorizeLoopTurn(ctx: Workspace, call: CliCall): void {
-  if (!call.prompt.startsWith("[cobo-loop:")) return;
+  if (!call.prompt.trimStart().startsWith("[cobo-loop:")) return;
   if (call.source !== "turn" || call.sessionId !== ctx.mainSessionId || !call.turnId)
     fail("forbidden");
   const loop = matchingLoop(ctx, call.turnId, call.prompt);

@@ -2,7 +2,7 @@ import { and, eq, ne, sql } from "drizzle-orm";
 import type { AssistantSpace, CronJob, CronSpec } from "./cohub";
 import { loops } from "./db";
 import { fail } from "./errors";
-import { findLoop, loopPrompt } from "./loops";
+import { agentSchedulePrompts, findLoop, loopPrompt } from "./loops";
 import { verifyCron } from "./provision";
 import type { Workspace } from "./service";
 import { forBot } from "./team";
@@ -53,7 +53,7 @@ export async function checkEpochSchedules(ctx: Workspace) {
   const schedules = scheduledLoops(ctx).filter((loop) => loop.enabled && loop.cohubCronJobId);
   if (!schedules.length) return;
   if (!ctx.space.checkScheduledTurns) fail("unavailable");
-  const prompts = new Set(schedules.map((loop) => loopPrompt(loop, true)));
+  const prompts = new Set(schedules.flatMap(agentSchedulePrompts));
   await ctx.space.checkScheduledTurns(ctx.mainSessionId, prompts);
 }
 
