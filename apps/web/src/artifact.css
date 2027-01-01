@@ -153,6 +153,9 @@
   overscroll-behavior: contain;
   line-height: 1.75;
 }
+.artifact-contents > .prose {
+  padding-block-end: 12px;
+}
 .artifact-contents .prose h2 {
   font-size: 1.5rem;
 }
