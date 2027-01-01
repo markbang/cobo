@@ -9,7 +9,7 @@ import {
   type CohubClient,
   type SessionTurnResponse,
 } from "@neta-art/cohub";
-import { checkScheduledTurns, prepareAgent } from "./agent";
+import { checkScheduledTurns, contextDelta, prepareAgent } from "./agent";
 import {
   completedNativeTurn,
   nativeDefaults,
@@ -245,8 +245,19 @@ function bind(client: CohubClient, space: Space, user: string): AssistantSpace {
     },
     checkScheduledTurns: (sessionId, prompts) =>
       checkScheduledTurns(space, user, sessionId, prompts),
-    prepareAgent: (sessionId, modSpaceId, busy, allowFollowup) =>
-      prepareAgent(client, space, user, sessionId, modSpaceId, busy, allowFollowup),
+    async prepareAgent(sessionId, modSpaceId, busy, allowFollowup) {
+      contextDelta.delete(this);
+      const proof = await prepareAgent(
+        client,
+        space,
+        user,
+        sessionId,
+        modSpaceId,
+        busy,
+        allowFollowup,
+      );
+      contextDelta.set(this, proof);
+    },
     publishWork: (input, ownsWork) => publishWork(client.apps, space, user, input, ownsWork),
     recheckFile: (turnId, input) => recheckDelivery(space, input, user, turnId),
     stream: (input) =>

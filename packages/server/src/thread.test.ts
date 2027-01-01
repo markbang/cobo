@@ -4,7 +4,9 @@ import { initializeAgentMemory } from "./agent-memory";
 import * as memory from "./agent-pass";
 import { noteAgentAction, waitForUserAcceptance } from "./agent-submissions";
 import { openArtifact } from "./artifacts";
+import { submitMain } from "./cli/native";
 import { FakeCohubAdapter, type Prompt } from "./cohub";
+import { contextDelta } from "./cohub/agent";
 import { MainSessionFault } from "./cohub/session-fault";
 import {
   assistants,
@@ -21,7 +23,7 @@ import { commitEpoch, needsBootstrap } from "./epoch-store";
 import { Feed } from "./feed";
 import { recheckFile } from "./recheck";
 import type { Workspace } from "./service";
-import { forBot } from "./team";
+import { agentTask, forBot, syncRole } from "./team";
 import { addAgentCard, addMessage, isAcceptingPrompt, send } from "./thread";
 
 const cleanups: Array<() => void> = [];
@@ -211,6 +213,8 @@ test("recheck reads the original turn once; its attachment opens after another r
 test("a queued follow-up carries bootstrap only if its predecessor was not accepted", async () => {
   const { ctx, space, jobs } = await fixture();
   const current = await rotate(ctx);
+  contextDelta.set(space, { mount: "verified", supported: true });
+  await syncRole(current);
   const release = Promise.withResolvers<void>();
   const requests: Prompt[] = [];
   space.stream = async function* (input) {
@@ -232,6 +236,88 @@ test("a queued follow-up carries bootstrap only if its predecessor was not accep
   expect(needsBootstrap(current)).toBeFalse();
   await Promise.all(jobs);
   expect(requests.map(({ text }) => !!JSON.parse(text).bootstrap)).toEqual([true, true, false]);
+  expect(requests.map(({ text }) => !!JSON.parse(text).bot)).toEqual([true, true, false]);
+});
+
+test("only committed acceptances seed an epoch; busy requests require the same verified mount", async () => {
+  const { ctx, space, jobs } = await fixture();
+  await syncRole(ctx);
+  contextDelta.set(space, { mount: "verified", supported: true });
+  const requests: Prompt[] = [];
+  space.stream = async function* (input) {
+    const turnId = `turn-${requests.push(input)}`;
+    if (input.task === "lost") throw new Error("unknown acceptance");
+    if (input.task === "conflict") {
+      ctx.db
+        .update(messages)
+        .set({ cohubTurnId: "raced" })
+        .where(eq(messages.id, input.clientMessageId!))
+        .run();
+    }
+    input.onAccepted!(turnId);
+    yield { turnId, done: true, text: "" };
+  };
+  for (const task of ["preview", "preview again"])
+    expect(JSON.parse(agentTask(ctx, task).text)).toHaveProperty("bot");
+  const ask = async (text: string, owner = ctx) => {
+    send(owner, text);
+    await Promise.all(jobs);
+    return JSON.parse(requests.at(-1)!.text);
+  };
+  expect(await ask("conflict")).toHaveProperty("bot");
+  expect(await ask("retry")).toHaveProperty("bot");
+  contextDelta.set(space, { mount: "verified" });
+  expect(await ask("busy")).not.toHaveProperty("bot");
+  contextDelta.set(space, { mount: "replaced" });
+  expect(await ask("unverified")).toHaveProperty("bot");
+  contextDelta.set(space, { mount: "replaced", supported: true });
+  expect(await ask("new proof")).toHaveProperty("bot");
+  expect(await ask("next")).not.toHaveProperty("bot");
+  const primary = eq(bots.slug, "cos");
+  ctx.db.update(bots).set({ name: "Renamed" }).where(primary).run();
+  expect((await ask("lost")).bot.name).toBe("Renamed");
+  ctx.db.update(bots).set({ name: null }).where(primary).run();
+  expect(await ask("restored")).toHaveProperty("bot");
+  expect(await ask("again")).not.toHaveProperty("bot");
+  const next = await rotate(ctx);
+  expect(await ask("fresh", next)).toHaveProperty("bootstrap");
+  expect(await ask("warm", next)).not.toHaveProperty("bot");
+});
+
+test("internal retries keep a stable full assignment and fence late user acceptance", async () => {
+  const { ctx, space, jobs } = await fixture();
+  await syncRole(ctx);
+  contextDelta.set(space, { mount: "verified", supported: true });
+  const pending = Promise.withResolvers<void>();
+  const requests: Prompt[] = [];
+  space.stream = async function* (input) {
+    const turnId = `turn-${requests.push(input)}`;
+    if (input.task === "late") await pending.promise;
+    input.onAccepted!(turnId);
+    yield { turnId, done: true, text: "" };
+  };
+  const assignments: Prompt[] = [];
+  space.submit = async (input) => {
+    assignments.push(input);
+    return "internal";
+  };
+  space.waitNative = async () => "completed";
+  send(ctx, "first");
+  await Promise.all(jobs);
+  send(ctx, "late");
+  const id = crypto.randomUUID();
+  for (let i = 0; i < 2; i++) await submitMain(ctx, "[cobo-report] review", "stable", id);
+  expect(assignments[0]).toEqual(assignments[1]);
+  expect(assignments[0].clientMessageId).toBe("stable");
+  expect(JSON.parse(assignments[0].text)).toMatchObject({
+    bot: { slug: "cos" },
+    outputDir: `bots/cos/deliverables/${id}`,
+  });
+  pending.resolve();
+  send(ctx, "after");
+  send(ctx, "last");
+  await Promise.all(jobs);
+  expect(requests.map(({ text }) => !!JSON.parse(text).bot)).toEqual([true, false, true, false]);
 });
 
 async function recoveryFixture() {

@@ -89,6 +89,7 @@ async function fixture(sourcePrompt?: string) {
   const files = new Map<string, string>();
   let prompt = "";
   const wakeups: string[] = [];
+  const prompts: Record<string, unknown>[] = [];
   const upstream = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -122,6 +123,7 @@ async function fixture(sourcePrompt?: string) {
         return Response.json({ session, turns: [] });
       if (path === `/api/spaces/${spaceId}/prompt`) {
         const input = await req.json();
+        prompts.push(input);
         wakeups.push(input.sessionId);
         return Response.json({
           mode: "immediate",
@@ -210,7 +212,7 @@ async function fixture(sourcePrompt?: string) {
       body: JSON.stringify({ deliveryKey, payload }),
     });
   }
-  return { app, service, db, post, feed, wakeups, owner, files };
+  return { app, service, db, post, feed, wakeups, prompts, owner, files };
 }
 
 test("search authorization excludes hooks, memory passes and retired main turns, including retries", async () => {
@@ -334,6 +336,38 @@ test("history retries return new visible text and no private turn content", asyn
   expect(db.select().from(hookDeliveries).all()).toEqual(receipts);
 });
 
+test("run now sends a native unattended check through the SDK, never a chat or follow-up", async () => {
+  const { db, post, owner, feed, prompts } = await fixture();
+  const id = "daily";
+  db.insert(loops)
+    .values({
+      id,
+      userId: owner.userId,
+      title: "Check for new arrivals",
+      cohubCronJobId: "daily-schedule",
+      triggerJson: { kind: "schedule", cron: "0 8 * * *", timezone: "UTC" },
+    })
+    .run();
+  expect((await post("loop-run", { id }, crypto.randomUUID())).status).toBe(200);
+  expect(prompts).toHaveLength(1);
+  expect(prompts[0]).toMatchObject({
+    sessionId: "main-alice",
+    mode: "agent",
+    content: [
+      {
+        type: "text",
+        text: expect.stringMatching(/^\[cobo-loop:daily\]\nUnattended manual test run/),
+      },
+    ],
+  });
+  expect(prompts[0]).not.toHaveProperty("intent");
+  expect(prompts[0]).not.toHaveProperty("schedule");
+  expect(db.select().from(messages).all()).toBeEmpty();
+  expect(JSON.stringify([db.select().from(loops).all(), feed.snapshot()])).not.toMatch(
+    /cobo-loop|Unattended|private notes/,
+  );
+});
+
 test("automation turns are restricted before dispatch to every CLI domain, including replay", async () => {
   const loop = { id: "daily", title: "Check arrivals", botId: "cos" };
   const { db, post, owner, feed, service } = await fixture(loopPrompt(loop, true));
@@ -349,6 +383,10 @@ test("automation turns are restricted before dispatch to every CLI domain, inclu
     ["preferences-set", { theme: "dark" }],
     ["spawn", { task: "Delegate" }],
     ["work", { slug: "app", title: "App", targetType: "port", targetRef: "3000" }],
+    ["loop-create", { title: "Another", trigger: { kind: "webhook" } }],
+    ["loop-list", {}],
+    ["loop-webhook", { id: loop.id }],
+    ["loop-run", { id: loop.id }],
     ["loop-update", { id: loop.id, enabled: false }],
     ["memory-search", { query: "arrivals" }],
     ["history-search", { query: "arrivals" }],

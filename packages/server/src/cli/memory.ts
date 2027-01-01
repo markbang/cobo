@@ -5,9 +5,12 @@ import { learnedClause } from "../../../cobo-cli/platform-mod/tools/learn";
 import { safeMemoryText } from "../../../cobo-cli/platform-mod/tools/memory-state";
 import { changeAgentMemory, memorySnapshot, refreshAgentMemory } from "../agent-memory";
 import { declinesMemory } from "../agent-pass";
+import { steeringTask } from "../cohub/native";
 import { messages } from "../db";
 import { fail, parse } from "../errors";
 import type { Workspace } from "../service";
+import { digest } from "../team";
+import { acceptingMessage } from "../thread";
 import { publicContent } from "./content";
 import type { CliCall } from "./types";
 
@@ -43,7 +46,7 @@ function statement(sentence: string) {
   return sentence.trim();
 }
 
-function verifiedClause(ctx: Workspace, turnId: string, task: string, text: string) {
+function verifiedClause(task: string, text: string) {
   const value = task.normalize("NFKC").replace(/\s+/gu, " ");
   let clause: string;
   try {
@@ -54,17 +57,30 @@ function verifiedClause(ctx: Workspace, turnId: string, task: string, text: stri
   const normalized = clause.normalize("NFKC");
   if (
     !safeMemoryText(task) ||
-    declinesMemory(task) ||
     indirect.test(value) ||
     transient.test(normalized) ||
     !durable.test(normalized) ||
     !task.split(/[。；;\n]|\.(?=\s|$)|[!！]|(?<=[?？])/).some((s) => statement(s) === clause)
   )
     fail("invalid_request");
-  // A streaming follow-up can still have a separate (or no) turn ID. Leave
-  // overlapping user tasks to the pass that can verify the entire sequence.
+  return clause;
+}
+
+function userTask(
+  ctx: Workspace,
+  call: CliCall,
+  wire: string | undefined,
+  op: z.infer<typeof operation>,
+) {
+  if (!wire) fail("forbidden");
+  const pending = acceptingMessage(ctx, call.prompt);
   const origins = ctx.db
-    .select({ item: messages.itemJson, turnId: messages.cohubTurnId })
+    .select({
+      id: messages.id,
+      item: messages.itemJson,
+      turnId: messages.cohubTurnId,
+      hash: messages.agentPromptHash,
+    })
     .from(messages)
     .where(
       and(
@@ -72,35 +88,52 @@ function verifiedClause(ctx: Workspace, turnId: string, task: string, text: stri
         eq(messages.botId, ctx.botId),
         eq(messages.cohubSessionId, ctx.mainSessionId),
         or(
-          eq(messages.cohubTurnId, turnId),
+          eq(messages.cohubTurnId, call.turnId),
           sql`json_extract(${messages.itemJson}, '$.status') = 'streaming'`,
         ),
       ),
     )
     .all()
-    .filter(({ item }) => item.role === "user");
-  const source = origins[0]?.item;
+    .filter(({ item }) => item.role === "user")
+    .map(({ item, ...row }) => {
+      const [part] = item.parts;
+      if (
+        item.id !== row.id ||
+        (item.botId !== undefined && item.botId !== ctx.botId) ||
+        item.status === "failed" ||
+        item.parts.length !== 1 ||
+        part.type !== "markdown"
+      )
+        fail("forbidden");
+      return { ...row, raw: part.text };
+    });
+  const current = origins.filter(({ id, turnId }) => turnId === call.turnId || id === pending?.id);
+  if (current.length !== 1) fail("forbidden");
+  const { id, raw, turnId, hash } = current[0];
+  if (pending && (id !== pending.id || raw !== pending.task || turnId !== null)) fail("forbidden");
+  if (hash !== null && hash !== digest(call.prompt)) fail("forbidden");
+  // Compare forward from user evidence. A literal reminder is itself valid user text.
+  if (wire !== raw && wire !== steeringTask(raw)) fail("forbidden");
+  // A streaming follow-up can still have a separate (or no) turn ID.
+  if (op.action === "learn" && (pending || origins.length !== 1 || wire !== raw)) fail("forbidden");
   if (
-    origins.length !== 1 ||
-    origins[0].turnId !== turnId ||
-    source.status === "failed" ||
-    source.parts.length !== 1 ||
-    source.parts[0].type !== "markdown" ||
-    source.parts[0].text !== task
+    "text" in op &&
+    (origins.some(({ raw }) => declinesMemory(raw)) || (wire !== raw && op.text.includes(wire)))
   )
-    fail("forbidden");
-  return clause;
+    fail("invalid_request");
+  return raw;
 }
 
-export async function memoryCommand(ctx: Workspace, call: CliCall, task: string) {
+export async function memoryCommand(ctx: Workspace, call: CliCall, wire: string | undefined) {
   const { scope, ...op } = parse(operation, call.payload);
   const target = scope === "shared" ? undefined : ctx.botId;
   if (op.action === "list" || !ctx.feed.memoryLoaded) await refreshAgentMemory(ctx);
   const snapshot = memorySnapshot(ctx).get(target);
   if (!snapshot) fail("unavailable");
   if (op.action === "list") return { entries: snapshot.entries };
+  const task = userTask(ctx, call, wire, op);
   if (op.action === "learn") {
-    const text = verifiedClause(ctx, call.turnId, task, op.text);
+    const text = verifiedClause(task, op.text);
     const changed = await changeAgentMemory(
       ctx,
       target,
@@ -110,6 +143,6 @@ export async function memoryCommand(ctx: Workspace, call: CliCall, task: string)
     );
     return { changed };
   }
-  if ("text" in op && (!publicContent(op.text) || declinesMemory(task))) fail("invalid_request");
+  if ("text" in op && !publicContent(op.text)) fail("invalid_request");
   return { changed: await changeAgentMemory(ctx, target, op, op.action !== "log") };
 }

@@ -118,6 +118,7 @@ export function workFixture(
       ]);
       assert.ok(app && receipt.workId === app.id && receipt.messageId && receipt.blockId);
       await run(["say", `[Counter](${origin}/w/${app.id}?view=wide#start) /w/alice/desk/counter`]);
+      return receipt;
     },
     async handle(req: Request, execution: boolean) {
       const { pathname } = new URL(req.url);

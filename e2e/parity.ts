@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { DatabaseSync } from "node:sqlite";
 import { expect, test, type Page } from "@playwright/test";
 import type { WorkbenchSnapshot } from "../packages/protocol/src";
 import { createCoboClient } from "../packages/sdk/src";
@@ -22,6 +23,45 @@ type Agent = {
   snapshot: () => Promise<WorkbenchSnapshot>;
   settled: (id: string, status?: "complete" | "failed") => Promise<WorkbenchSnapshot>;
 };
+
+export function expectDelta({ envelope }: PromptTrace, task: string) {
+  expect(envelope).toEqual({
+    delivery: "cli",
+    task,
+    outputDir: expect.stringMatching(/^bots\/cos\/deliverables\/[a-f0-9-]{36}$/),
+  });
+}
+
+function checkLiveRows(dir: string, script: Step[], prompts: PromptTrace[]) {
+  const db = new DatabaseSync(join(dir, "cobo.sqlite"), { readOnly: true });
+  try {
+    const users = db
+      .prepare(
+        "SELECT * FROM messages WHERE json_extract(item_json, '$.role') = 'user' ORDER BY rowid",
+      )
+      .all();
+    expect(users).toHaveLength(script.length);
+    expect(prompts).toHaveLength(script.length);
+    for (const [i, { task, mergedTasks }] of script.entries()) {
+      const { sessionId, envelope, promptHash } = prompts[i];
+      const row = users[i];
+      expect(JSON.parse(String(row.item_json))).toMatchObject({
+        parts: [{ type: "markdown", text: task }],
+        status: "complete",
+      });
+      expect(row.cohub_session_id).toEqual(sessionId);
+      expect(row.cohub_turn_id).toBeTruthy();
+      expect(row.agent_prompt_hash).toBe(envelope.bot ? null : promptHash);
+      if (mergedTasks) {
+        for (const merged of users.slice(i + 1, i + 1 + mergedTasks.length))
+          expect(merged.cohub_turn_id).toEqual(row.cohub_turn_id);
+      }
+      if (script[i].live === "race") expect(row.cohub_turn_id).not.toBe(users[i - 1].cohub_turn_id);
+    }
+  } finally {
+    db.close();
+  }
+}
 
 export function agentTest(title: string, script: Step[], check: (agent: Agent) => Promise<void>) {
   test(title, async ({ page }) => {
@@ -120,16 +160,23 @@ export function agentTest(title: string, script: Step[], check: (agent: Agent) =
           .toBe(status);
         return snapshot();
       }
+      const trace = async (): Promise<PromptTrace[]> =>
+        JSON.parse(await readFile(join(dir, "prompts.json"), "utf8"));
       await check({
         page,
         workspace,
         advance: (name) => server.stdin.write(name + "\n"),
         send,
         reload,
-        trace: async () => JSON.parse(await readFile(join(dir, "prompts.json"), "utf8")),
+        trace,
         snapshot,
         settled,
       });
+      const live = script.some((step) => step.live) ? await trace() : undefined;
+      if (live) checkLiveRows(dir, script, live);
+      const reminders = (live ?? []).flatMap(({ envelope }, i) =>
+        script[i].live ? [JSON.stringify(envelope.task)] : [],
+      );
       expect(refreshes).toHaveLength(reloads);
       await expect(page.locator("body")).not.toContainText(privateData);
       expect(await page.pageErrors()).toEqual([]);
@@ -150,10 +197,17 @@ export function agentTest(title: string, script: Step[], check: (agent: Agent) =
           accepted.push(user.id);
         }
         expect(users.map((item) => item.id)).toEqual(accepted);
+        for (const [i, user] of users.entries()) {
+          expect(user.parts).toEqual([
+            { type: "markdown", text: script[i].task.replaceAll("{{origin}}", origin) },
+          ]);
+        }
         expect(frame.thread.map((item) => item.id)).toEqual(
           final.thread.slice(0, frame.thread.length).map((item) => item.id),
         );
-        expect(JSON.stringify(frame)).not.toMatch(privateData);
+        const json = JSON.stringify(frame);
+        expect(json).not.toMatch(privateData);
+        for (const reminder of reminders) expect(json).not.toContain(reminder);
         expect(
           frame.bots!.every((bot) => final.bots!.some((member) => member.slug === bot.slug)),
         ).toBe(true);

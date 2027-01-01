@@ -10,6 +10,7 @@ import type { WorkbenchSnapshot } from "../packages/protocol/src";
 import { createCoboClient } from "../packages/sdk/src";
 import type { MemoryStep } from "../packages/server/test/agent-memory-fixture";
 import type { PromptTrace } from "../packages/server/test/natural-fixture";
+import { expectDelta } from "./parity";
 
 const button = (root: Page | Locator, name: string) =>
   root.getByRole("button", { name, exact: true });
@@ -350,6 +351,7 @@ test("legacy Agent chats upgrade in place; CLI and read-only passes update open 
       shared: [second, first],
       personal: [personal],
     });
+    expectDelta(prompts[2], edits[2].task);
     expect(prompts[3].envelope.preferences).toEqual({ shared: [], personal: [personal] });
     await open();
     await expect(note(fresh)).toBeVisible();

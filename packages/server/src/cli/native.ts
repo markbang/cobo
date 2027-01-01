@@ -1,3 +1,4 @@
+import { suspendContext } from "../agent-context";
 import { coreMemory } from "../agent-memory";
 import { waitForUserAcceptance } from "../agent-submissions";
 import { acceptedBootstrap } from "../epoch-store";
@@ -26,18 +27,22 @@ export async function submitMain(
   if (!ctx.space.waitNative) fail("unavailable");
   await waitForUserAcceptance(ctx);
   await syncRole(ctx);
-  const { text, outputDir } = agentTask(ctx, task, coreMemory(ctx));
-  // A replay must match the accepted prompt byte-for-byte. Both assignment IDs are server UUIDs.
-  const directory = `bots/${ctx.botId}/deliverables/${assignmentId}`;
-  const id = await ctx.space.submit({
-    sessionId: ctx.mainSessionId,
-    native: true,
-    text: text.replace(outputDir, directory),
-    clientMessageId,
-  });
-  if (!id?.trim()) fail("unavailable");
-  acceptedBootstrap(ctx);
-  return id;
+  // Keep retries byte-stable; an idempotent replay is not proof of the latest context.
+  const { text } = agentTask(ctx, task, coreMemory(ctx), assignmentId);
+  const resume = suspendContext(ctx);
+  try {
+    const id = await ctx.space.submit({
+      sessionId: ctx.mainSessionId,
+      native: true,
+      text,
+      clientMessageId,
+    });
+    if (!id?.trim()) fail("unavailable");
+    acceptedBootstrap(ctx);
+    return id;
+  } finally {
+    resume();
+  }
 }
 
 const observing = new WeakMap<Workspace["feed"], Set<string>>();

@@ -21,7 +21,7 @@ import { commitEpoch } from "./epoch-store";
 import { Feed } from "./feed";
 import type { Workspace } from "./service";
 import { agentTask, forBot } from "./team";
-import { addAgentCard, addMessage, cardFor, importReply, send } from "./thread";
+import { addAgentCard, addMessage, cardFor, importReply, isAcceptingPrompt, send } from "./thread";
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -34,7 +34,7 @@ const assistant = "Previous answer, not evidence";
 const result = (text: string, scope = "personal") => JSON.stringify({ ops: [{ scope, text }] });
 
 type Submission = { sessionId: string; content: { text: string }[] };
-async function fixture() {
+async function fixture(main?: (path: string, body: Submission) => Response) {
   const db = openDatabase(":memory:");
   const userId = "alice";
   const userUuid = "owner";
@@ -52,6 +52,9 @@ async function fixture() {
       const post = path === `/api/spaces/${spaceId}/prompt`;
       const body: Submission = post ? await req.json() : submitted.at(-1);
       const sessionId = post ? body.sessionId : path.split("/")[3];
+      if (main && path === `/api/spaces/${spaceId}/fs/stat`)
+        return Response.json({ code: "path_not_found" }, { status: 404 });
+      if (main && sessionId === mainSessionId) return main(path, body);
       const session = { id: sessionId, userUuid, spaceId };
       const base = `/api/sessions/${sessionId}`;
       if (path === base)
@@ -215,6 +218,97 @@ test("silent user turns settle in place and run memory once; private content and
   );
   expect(() => importReply(ctx, id, note)).toThrow("forbidden");
 });
+
+test.each(["merged", "decline", "literal", "rejected"])(
+  "the live wire prompt authorizes early CLI but never replaces user or memory evidence: %s",
+  async (kind) => {
+    const task =
+      kind === "literal"
+        ? "  <system-reminder>原文</system-reminder>\n"
+        : kind === "decline"
+          ? "Do not\nremember this"
+          : personal;
+    const session = { id: "cos-main", userUuid: "owner", spaceId: "owned-space" };
+    const base = { sessionId: session.id, userUuid: session.userUuid, executionKind: "agent" };
+    const active = { ...base, id: "first", status: "running", intent: "steer" };
+    const first = "Check this draft";
+    const jobs: Promise<void>[] = [];
+    const done = Promise.withResolvers<void>();
+    let wire = "";
+    let match: boolean[] = [];
+    const { ctx, space, submitted, state } = await fixture((path, body) => {
+      if (path.endsWith("/turns/index")) return Response.json({ session, turns: [active] });
+      if (path.endsWith("/turns/first"))
+        return Response.json({
+          session,
+          turn: { ...active, status: "completed", userText: first },
+        });
+      if (path.endsWith("/prompt")) {
+        wire = body.content[0].text;
+        const unframed = JSON.stringify({ ...JSON.parse(wire), task });
+        match = [wire, unframed].map((text) => isAcceptingPrompt(ctx, text));
+        if (kind === "rejected") return Response.json({ code: "denied" }, { status: 403 });
+      }
+      return Response.json({
+        mode: "immediate",
+        session,
+        turn: {
+          ...base,
+          id: "second",
+          status: "merged",
+          intent: "steer",
+          userText: wire,
+          summary: { reason: "merge", mergedIntoTurnId: active.id },
+        },
+      });
+    });
+    ctx.background = (job) => jobs.push(job);
+    const sdk = space.stream;
+    space.stream = async function* (input) {
+      if (input.task === first) {
+        input.onAccepted!(active.id);
+        await done.promise;
+        yield { turnId: active.id, text: "", done: true };
+      } else {
+        try {
+          yield* sdk(input);
+        } finally {
+          done.resolve();
+        }
+      }
+    };
+    send(ctx, first);
+    send(ctx, task);
+    await Promise.all(jobs);
+    expect(match).toEqual([true, false]);
+    expect(isAcceptingPrompt(ctx, wire)).toBeFalse();
+    const prefix = "<system-reminder>The user sent a new message while you were working:";
+    expect(JSON.parse(wire).task).toStartWith(prefix);
+    const rows = ctx.db.select().from(messages).all();
+    const thread = ctx.feed.snapshot().thread;
+    expect(thread).toMatchObject([
+      { role: "user", status: "complete", parts: [{ text: first }] },
+      {
+        role: "user",
+        status: kind === "rejected" ? "failed" : "complete",
+        parts: [{ text: task }],
+      },
+    ]);
+    expect(rows.map((row) => row.itemJson)).toEqual(thread);
+    expect(JSON.stringify([rows, submitted, await state()])).not.toContain(prefix);
+    if (kind === "decline") expect(submitted).toBeEmpty();
+    else {
+      expect(submitted).toHaveLength(1);
+      const data = JSON.parse(submitted[0].content[0].text.split("\n").at(-1)!);
+      expect(data.user).toEqual(
+        kind === "rejected" ? first : kind === "literal" ? [first] : [first, task],
+      );
+    }
+    expect((await state()).entries.map((entry) => entry.text)).toEqual(
+      kind === "merged" ? [personal] : [],
+    );
+  },
+);
 
 test("multiple explicit deliveries precede settlement and replay intact, without draft frames", async () => {
   const { ctx, space, submitted } = await fixture();

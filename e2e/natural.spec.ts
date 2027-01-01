@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { appendFile, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
-import { agentTest } from "./parity";
+import { agentTest, expectDelta } from "./parity";
 
 const question = {
   task: "帮我核对一下，今天有几项安排？",
@@ -65,6 +65,10 @@ agentTest(
       const part = parts[0];
       if (part.type !== "interaction" || part.spec.component.kind !== "artifact")
         throw new Error("Expected a delivered artifact");
+      const delivery = (await trace()).at(-1)!;
+      expectDelta(delivery, task);
+      expect(file.parentPath).toBe(join(workspace, delivery.envelope.outputDir));
+      expect(part.spec.component.artifactId).toBe(delivery.artifactId);
       const path = `/api/artifacts/${part.spec.component.artifactId}`;
       const query = new URLSearchParams({ messageId, blockId: part.blockId });
       expect(response.url()).toBe(`${new URL(page.url()).origin}${path}/preview?${query}`);
@@ -153,6 +157,7 @@ agentTest(
     expect(role).toContain(bot.instructions);
     expect(role).toContain(bot.antiJobs);
     const [prompt] = await trace();
+    expect(prompt.compactFirst).toBe(false);
     expect(prompt.envelope).toEqual({
       delivery: "cli",
       bot: { slug: "cos", name: bot.name },
@@ -180,11 +185,12 @@ agentTest(
     expect(await readFile(guide, "utf8")).toBe(conventions + custom);
     const prompts = await trace();
     expect(prompts).toHaveLength(5);
-    for (const { envelope, compactFirst, sessionId } of prompts) {
-      expect(sessionId).toBe(prompt.sessionId);
-      expect(compactFirst).toBe(false);
-      expect(envelope.roleVersion).toBe(prompt.envelope.roleVersion);
-      expect(envelope).not.toHaveProperty("bootstrap");
+    expect(prompts[0]).toEqual(prompt);
+    for (const [i, step] of [csv, followUp, markdown, thanks].entries()) {
+      const next = prompts[i + 1];
+      expect(next.sessionId).toBe(prompt.sessionId);
+      expect(next.compactFirst).toBe(false);
+      expectDelta(next, step.task);
     }
   },
 );

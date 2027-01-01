@@ -1,11 +1,17 @@
 import { ProductId } from "@cobo/protocol";
 import { SETTLED_TURN_STATUSES, type CohubClient, type SessionTurnResponse } from "@neta-art/cohub";
+import { z } from "zod";
 import { fail } from "../errors";
 import { verifyNative } from "./native";
 import { getMainSession, MainSessionFault, requireUnarchived } from "./session-fault";
 import { sourceText } from "./stream";
+import type { AssistantSpace } from "./types";
 
 type Space = ReturnType<CohubClient["space"]>;
+
+const deltaMarker = "cobo-context-delta-v1";
+// A busy workspace can confirm the mount, but cannot rerun setup.
+export const contextDelta = new WeakMap<AssistantSpace, { mount: string; supported?: boolean }>();
 
 async function mounted(space: Space, modSpaceId: string) {
   const { items } = await space.mods.list();
@@ -15,7 +21,7 @@ async function mounted(space: Space, modSpaceId: string) {
       item.mountPath === "/mods/cobo" ||
       item.modSpaceId === modSpaceId,
   );
-  if (!matches.length) return false;
+  if (!matches.length) return;
   const [mount] = matches;
   if (
     matches.length !== 1 ||
@@ -26,7 +32,7 @@ async function mounted(space: Space, modSpaceId: string) {
     mount.modSpaceId !== modSpaceId
   )
     fail("conflict");
-  return true;
+  return mount;
 }
 
 async function idle(client: CohubClient, space: Space) {
@@ -109,16 +115,24 @@ export async function prepareAgent(
   const { session } = await getMainSession(space, user, sessionId);
   verifyMain(session, space, user, sessionId);
   if (session.activeTurn && !allowFollowup) fail("conflict");
+  let mount = await mounted(space, modSpaceId);
+  const identity = () =>
+    typeof mount?.id === "string" &&
+    mount.id.trim() &&
+    (mount.updatedAt == null || typeof mount.updatedAt === "string")
+      ? JSON.stringify([space.id, modSpaceId, mount.id, mount.updatedAt])
+      : "";
   if (session.activeTurn || busy) {
-    if (!(await mounted(space, modSpaceId))) fail("conflict");
+    if (!mount) fail("conflict");
     if (session.activeTurn) {
       const { id } = session.activeTurn;
       if (!ProductId.safeParse(id).success) fail("forbidden");
       verifyNative(await target.turns.get(id), space, user, sessionId, id);
     }
-    return;
+    // A fresh probe can establish support; busy reuse needs the SDK's full mount identity.
+    return { mount: mount.updatedAt === undefined ? "" : identity() };
   }
-  if (!(await mounted(space, modSpaceId))) {
+  if (!mount) {
     const files = client.space(modSpaceId).checkpoints.latest().files;
     const guide = await files.get("AGENTS.md");
     const instructions = await guide?.text();
@@ -127,30 +141,40 @@ export async function prepareAgent(
     if (!(await files.get(".agents/SYSTEM.md"))?.size) fail("forbidden");
     await idle(client, space);
     await space.mods.create({ mountSlug: "cobo", modSpaceId });
-    if (!(await mounted(space, modSpaceId))) fail("unavailable");
+    mount = await mounted(space, modSpaceId);
+    if (!mount) fail("unavailable");
   }
   try {
-    await probe(client, space);
+    return { mount: identity(), supported: await probe(client, space) };
   } catch (error) {
     console.error("cobo.agent_preflight_failed", "setup");
     throw error;
   }
 }
 
+const successfulCommand = z.looseObject({
+  exitCode: z.literal(0),
+  ok: z.literal(true).optional(),
+  termination: z.looseObject({ reason: z.literal("exited"), exitCode: z.literal(0) }).nullish(),
+});
+
 async function probe(client: CohubClient, space: Space) {
   const { taskRunId } = await space.runCommand({
+    // Cohub merges stdout and stderr. Only the capability check may emit output.
     command: [
-      "test ! -e /mods/cobo/bin/cobo",
+      "{ test ! -e /mods/cobo/bin/cobo",
       ...["AGENTS.md", ".cohub/APPEND_SYSTEM.md", ".agents/skills/cobo-delivery/SKILL.md"].flatMap(
         (path) =>
-          ["v2", "v3"].map((version) => `grep -Fq cobo-delivery-${version} /mods/cobo/${path}`),
+          ["v2", "v3"].map(
+            (version) => `command -p grep -Fq cobo-delivery-${version} /mods/cobo/${path}`,
+          ),
       ),
       "test -r /mods/cobo/tools/cobo.ts",
-      "grep -Fq cobo-memory-v1 /mods/cobo/tools/cobo.ts",
+      "command -p grep -Fq cobo-memory-v1 /mods/cobo/tools/cobo.ts",
       "test -r /mods/cobo/tools/memory-state.ts",
-      "command -v flock >/dev/null",
-      "command -v node >/dev/null",
-      "grep -Fq cobo-memory-v1 /mods/cobo/.agents/skills/cobo-memory/SKILL.md",
+      "command -v flock",
+      "command -v node",
+      "command -p grep -Fq cobo-memory-v1 /mods/cobo/.agents/skills/cobo-memory/SKILL.md",
       "test -f /mods/cobo/.agents/SYSTEM.md",
       "test ! -L /mods/cobo/.agents/SYSTEM.md",
       "test -s /mods/cobo/.agents/SYSTEM.md",
@@ -160,7 +184,8 @@ async function probe(client: CohubClient, space: Space) {
       "test ! -L /workspace/.agents/SYSTEM.md",
       "cmp -s /mods/cobo/.agents/SYSTEM.md /workspace/.agents/SYSTEM.md",
       'test "$(command -v cobo)" = /home/node/.local/bin/cobo',
-      "cobo --help >/dev/null",
+      "cobo --help; } >/dev/null 2>&1",
+      `if test ! -L /mods/cobo/AGENTS.md && command -p grep -Fq ${deltaMarker} /mods/cobo/AGENTS.md; then echo ${deltaMarker}; else test "$?" -eq 1; fi 2>/dev/null`,
     ].join(" && "),
   });
   const run = await client.tasks.wait(taskRunId, { timeoutMs: 60_000 });
@@ -168,10 +193,24 @@ async function probe(client: CohubClient, space: Space) {
     run.id !== taskRunId ||
     run.spaceId !== space.id ||
     run.status !== "completed" ||
-    (run.result &&
-      typeof run.result === "object" &&
-      "exitCode" in run.result &&
-      run.result.exitCode !== 0)
+    run.errorMessage
   )
     fail("unavailable");
+  // Legacy completed tasks may omit the result entirely, never proving delta support.
+  if (run.result === undefined) return false;
+  const command = successfulCommand.safeParse(run.result).data;
+  if (!command) fail("unavailable");
+  const { termination } = command;
+  if (
+    ("truncated" in command && command.truncated !== false) ||
+    ("outputTruncated" in command && command.outputTruncated !== false) ||
+    (termination && "outputTruncated" in termination && termination.outputTruncated !== false) ||
+    ("output" in command && command.stderr)
+  )
+    return false;
+  const output = "output" in command ? command.output : command.stdout;
+  return (
+    (output === deltaMarker || output === `${deltaMarker}\n`) &&
+    (!("stdout" in command) || command.stdout === output)
+  );
 }

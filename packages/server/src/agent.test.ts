@@ -1,6 +1,6 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { appendFileSync, cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { WorkbenchSnapshot } from "@cobo/protocol";
@@ -46,6 +46,9 @@ function fixture() {
     fault: "",
     filename: "",
     response: "[file]",
+    probeOutput: "",
+    probeResult: undefined as Record<string, unknown> | undefined,
+    mount: { id: "mounted", updatedAt: null as string | null },
     writes: [] as string[],
     sessions: 0,
     creates: [] as unknown[],
@@ -158,7 +161,7 @@ function fixture() {
           return json({ ok: true });
         }
         const mod = {
-          id: "mounted",
+          ...observed.mount,
           spaceId,
           enabled: fault !== "disabled",
           mountSlug: "cobo",
@@ -180,8 +183,21 @@ function fixture() {
           run: {
             id: `check-${userUuid}`,
             spaceId,
-            status: "completed",
-            result: { exitCode: fault === "probe" ? 1 : 0, stderr: "private output" },
+            status: fault === "probe-failed" ? "failed" : "completed",
+            errorMessage: fault === "probe-error" ? "setup failed" : null,
+            result:
+              fault === "probe-legacy"
+                ? undefined
+                : (observed.probeResult ?? {
+                    ok: fault !== "probe",
+                    output: observed.probeOutput,
+                    content: [],
+                    exitCode: fault === "probe" ? 1 : 0,
+                    truncated: false,
+                    durationMs: 12,
+                    termination: { reason: "exited", exitCode: fault === "probe" ? 1 : 0 },
+                    outputTruncated: false,
+                  }),
           },
         });
       if (path === `${root}/fs/file`) {
@@ -262,7 +278,7 @@ function fixture() {
         const target = direct
           ? ""
           : (task.deliveryPath ??
-            `${task.outputDir}/${observed.filename || `${task.bot.slug}-inbox.md`}`);
+            `${task.outputDir}/${observed.filename || `${task.bot?.slug ?? task.outputDir.split("/")[1]}-inbox.md`}`);
         const inline = ["answer", "chat", "readonly", "scratch"].includes(fault);
         const turn = {
           id,
@@ -282,7 +298,7 @@ function fixture() {
             session,
             turn: {
               ...turn,
-              status: fault === "hold" ? "running" : "completed",
+              status: fault === "hold" || fault === "failed" ? "running" : "completed",
               meta: direct || fault === "start-chat" ? { mode: "chat" } : null,
               sessionId: fault === "misrouted" ? "other" : sessionId,
             },
@@ -298,7 +314,8 @@ function fixture() {
             turn: {
               ...turn,
               id: fault === "other-turn" ? "stale" : id,
-              status: fault === "unfinished" ? "running" : "completed",
+              status:
+                fault === "unfinished" ? "running" : fault === "failed" ? "failed" : "completed",
               meta: fault === "end-chat" ? { mode: "chat" } : null,
               userUuid: fault === "other-user" ? "bob" : userUuid,
               executionKind: fault === "note" ? "note" : "agent",
@@ -598,6 +615,56 @@ test("installation is opt-in, non-destructive, idle-only, verified and retryable
   );
 });
 
+test("the actual preflight isolates setup output and reads the Mod with a system grep", async () => {
+  const { start, observed } = fixture();
+  const { alice } = start();
+  await finish(
+    alice,
+    await alice.sendMessage({ text: "Start" }, (await alice.workbench()).viewer.id),
+  );
+  const home = mkdtempSync(join(tmpdir(), "cobo-probe-"));
+  cleanups.push(() => rmSync(home, { recursive: true, force: true }));
+  const mod = join(home, "mod");
+  cpSync(join(import.meta.dir, "../../cobo-cli/platform-mod"), mod, { recursive: true });
+  const marker = "cobo-context-delta-v1";
+  const guide = join(mod, "AGENTS.md");
+  writeFileSync(guide, readFileSync(guide, "utf8").replaceAll(marker, "legacy"));
+  const command = observed.commands[0]
+    .replaceAll("/mods/cobo", '"$MOD"')
+    .replaceAll("/home/node", '"$HOME"')
+    .replaceAll("/workspace", '"$PWD"');
+  function probe(code = 0) {
+    const result = Bun.spawnSync(["/bin/sh", "-c", `{ ${command}; } 2>&1`], {
+      cwd: home,
+      env: { HOME: home, MOD: mod, PATH: `${home}/.local/bin:${process.env.PATH}` },
+    });
+    expect(result.exitCode).toBe(code);
+    return result.stdout.toString();
+  }
+  expect(probe()).toBe("");
+  writeFileSync(join(home, ".local/bin/grep"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const setup = join(mod, ".cohub/setup.sh");
+  const original = readFileSync(setup, "utf8");
+  writeFileSync(setup, `echo ${marker} >&2\n${original}`);
+  expect(probe()).toBe("");
+  writeFileSync(setup, `echo ${marker}\n${original}`);
+  const cmp = join(home, ".local/bin/cmp");
+  writeFileSync(cmp, `#!/bin/sh\necho ${marker} >&2\ncommand -p cmp "$@"\n`, { mode: 0o755 });
+  const cli = join(mod, "tools/cli.ts");
+  appendFileSync(cli, `\nconsole.error("${marker}");\n`);
+  expect(probe()).toBe("");
+  appendFileSync(guide, `\n${marker}\n`);
+  expect(probe()).toBe(`${marker}\n`);
+  writeFileSync(cli, `console.error("${marker}"); process.exit(7);`);
+  expect(probe(7)).toBe("");
+  writeFileSync(cmp, "#!/bin/sh\nexit 8\n");
+  expect(probe(8)).toBe("");
+  const system = join(home, ".agents/SYSTEM.md");
+  writeFileSync(system, "handwritten");
+  expect(probe(1)).toBe("");
+  expect(readFileSync(system, "utf8")).toBe("handwritten");
+});
+
 test("failed probes log only a fixed category without changing the public error", async () => {
   const { start, observed } = fixture();
   const { alice } = start();
@@ -605,7 +672,11 @@ test("failed probes log only a fixed category without changing the public error"
   const submit = () => alice.sendMessage({ text: "private message" }, initial.viewer.id);
   const log = spyOn(console, "error").mockImplementation(() => {});
   try {
-    observed.fault = "probe";
+    observed.probeResult = {
+      exitCode: 1,
+      output: "cobo-context-delta-v1\n",
+      stderr: "private output",
+    };
     await expect(submit()).rejects.toMatchObject({
       status: 503,
       code: "unavailable",
@@ -613,6 +684,7 @@ test("failed probes log only a fixed category without changing the public error"
     });
     expect(log.mock.calls).toEqual([["cobo.agent_preflight_failed", "setup"]]);
     log.mockClear();
+    observed.probeResult = undefined;
     observed.fault = "probe-denied";
     await expect(submit()).rejects.toMatchObject({ status: 403, code: "forbidden" });
     expect(log.mock.calls).toEqual([["cobo.agent_preflight_failed", "setup"]]);
@@ -733,8 +805,209 @@ test("one read-only mount serves PM, CoS and later teammates; only verified byte
   }
 });
 
+test("delta requires a verified Mod and a warm accepted context, isolated per user and Bot", async () => {
+  const { start, observed } = fixture();
+  const { alice, bob, stop } = start();
+  observed.fault = "chat";
+  const text = "  Continue\n原样保留 🚀";
+  async function ask(client: CoboClient, botId = "cos") {
+    const owner = (await client.workbench()).viewer.id;
+    const state = await finish(client, await client.sendMessage({ text, botId }, owner));
+    expect(state.thread.at(-1)).toMatchObject({ status: "complete", parts: [{ text }] });
+    const raw = observed.prompts.at(-1)!.content[0].text;
+    return JSON.parse(raw);
+  }
+  for (const output of ["", "unexpected cobo-context-delta-v1"]) {
+    observed.probeOutput = output;
+    expect((await ask(alice)).bot.slug).toBe("cos");
+  }
+  observed.probeOutput = "cobo-context-delta-v1\n";
+  const full = await ask(alice);
+  expect(full.bot.slug).toBe("cos");
+  expect(observed.commands.at(-1)).toContain("grep -Fq cobo-context-delta-v1 /mods/cobo/AGENTS.md");
+  const delta = await ask(alice);
+  expect(delta).toEqual({
+    delivery: "cli",
+    task: text,
+    outputDir: expect.stringMatching(/^bots\/cos\/deliverables\/[a-f0-9-]{36}$/),
+  });
+  expect(delta.outputDir).not.toBe(full.outputDir);
+  expect((await ask(alice, "pm")).bot.slug).toBe("pm");
+  expect((await ask(bob)).bot.slug).toBe("cos");
+  expect(await ask(alice)).not.toHaveProperty("bot");
+  await stop();
+  const next = start();
+  expect((await ask(next.alice)).bot.slug).toBe("cos");
+  expect(await ask(next.alice)).not.toHaveProperty("bot");
+  observed.probeOutput = "";
+  expect((await ask(next.alice)).bot.slug).toBe("cos");
+});
+
+test("SDK command output and legacy stdout require exact, complete and consistent delta evidence", async () => {
+  const { start, observed } = fixture();
+  const { alice } = start();
+  const owner = (await alice.workbench()).viewer.id;
+  const marker = "cobo-context-delta-v1";
+  observed.fault = "chat";
+  observed.probeOutput = `${marker}\n`;
+  async function full() {
+    const state = await finish(alice, await alice.sendMessage({ text: "Next?" }, owner));
+    expect(state.thread.at(-1)?.status).toBe("complete");
+    return "bot" in JSON.parse(observed.prompts.at(-1)!.content[0].text);
+  }
+  expect(await full()).toBeTrue();
+  expect(await full()).toBeFalse();
+  for (const evidence of [
+    { output: marker },
+    { stdout: marker, stderr: "private output" },
+    { stdout: `${marker}\n` },
+    { output: marker, stdout: marker },
+    { output: marker, termination: null },
+  ]) {
+    observed.probeResult = { exitCode: 0, ...evidence };
+    expect(await full()).toBeFalse();
+  }
+  for (const evidence of [
+    { stderr: marker },
+    { output: ` ${marker}` },
+    { output: `${marker}\n\n` },
+    { stdout: `${marker}\r\n` },
+    { stdout: `${marker} ` },
+    { output: `${marker}\n`, stdout: marker },
+    { output: marker, stdout: "" },
+    { output: null, stdout: marker },
+    { output: marker, stdout: [marker] },
+    { output: marker, truncated: true },
+    { output: marker, outputTruncated: true },
+    { output: marker, stderr: marker },
+    { output: marker, termination: { reason: "exited", exitCode: 0, outputTruncated: true } },
+  ]) {
+    observed.probeResult = { exitCode: 0, ...evidence };
+    expect(await full()).toBeTrue();
+    observed.probeResult = undefined;
+    expect(await full()).toBeTrue();
+  }
+  observed.fault = "probe-legacy";
+  expect(await full()).toBeTrue();
+});
+
+test("failed or contradictory command receipts never start the agent", async () => {
+  const { start, observed } = fixture();
+  const { alice } = start();
+  const owner = (await alice.workbench()).viewer.id;
+  const submit = () => alice.sendMessage({ text: "Start" }, owner);
+  const success = { ok: true, exitCode: 0, output: "cobo-context-delta-v1\n" };
+  for (const evidence of [
+    {},
+    { ok: false },
+    { ...success, exitCode: undefined },
+    { ...success, ok: false },
+    { ...success, exitCode: 1 },
+    { ...success, exitCode: "0" },
+    { ...success, termination: "exited" },
+    { ...success, termination: { reason: "exited" } },
+    { ...success, termination: { reason: "exited", exitCode: 1 } },
+    { ...success, termination: { reason: "timed_out", exitCode: 0 } },
+    { ...success, termination: { reason: "aborted", exitCode: 0 } },
+  ]) {
+    observed.probeResult = evidence;
+    await expect(submit()).rejects.toMatchObject({ status: 503, code: "unavailable" });
+  }
+  observed.probeResult = success;
+  for (const fault of ["probe-failed", "probe-error"]) {
+    observed.fault = fault;
+    await expect(submit()).rejects.toMatchObject({ status: 503, code: "unavailable" });
+  }
+  expect(observed.prompts).toBeEmpty();
+});
+
+test("accepted failures can seed a delta but hashed user turns never offer file retry, even after recovery", async () => {
+  const { start, observed } = fixture();
+  const old = start();
+  const owner = (await old.alice.workbench()).viewer.id;
+  observed.probeOutput = "cobo-context-delta-v1";
+  async function send(text: string, fault: string) {
+    observed.fault = fault;
+    const state = await finish(old.alice, await old.alice.sendMessage({ text }, owner));
+    const item = state.thread.at(-1)!;
+    expect(item).toMatchObject({
+      role: "user",
+      parts: [{ text }],
+      status: fault === "chat" ? "complete" : "failed",
+    });
+    expect(item).not.toHaveProperty("canRecheck");
+    return item;
+  }
+  await send("Rejected", "start-chat");
+  await send("Accepted", "failed");
+  const failed = await send("Delta failure", "failed");
+  const last = await send("Delta success", "chat");
+  expect(observed.prompts.map((p) => !!JSON.parse(p.content[0].text).bot)).toEqual([
+    true,
+    true,
+    false,
+    false,
+  ]);
+  for (const item of [failed, last]) {
+    const row = old.db.select().from(messages).where(eq(messages.id, item.id)).get()!;
+    expect(row.agentPromptHash).toMatch(/^[a-f0-9]{64}$/);
+    await expect(old.alice.recheckFile(item.id)).rejects.toMatchObject({ status: 404 });
+  }
+  old.db
+    .update(messages)
+    .set({ itemJson: { ...last, status: "streaming" } })
+    .where(eq(messages.id, last.id))
+    .run();
+  await old.stop();
+  observed.fault = "failed";
+  const { alice, db } = start();
+  const initial = await alice.workbench();
+  const restored =
+    initial.thread.at(-1)?.status === "streaming" ? await finish(alice, initial) : initial;
+  expect(restored.thread.at(-1)).toEqual({ ...last, status: "failed" });
+  db.update(messages)
+    .set({ itemJson: { ...last, status: "failed", parts: [], canRecheck: true } })
+    .where(eq(messages.id, last.id))
+    .run();
+  expect((await alice.workbench()).thread.at(-1)).not.toHaveProperty("canRecheck");
+  await expect(alice.recheckFile(last.id)).rejects.toMatchObject({ status: 404 });
+  expect(observed.reads).toBeEmpty();
+});
+
+test("only changes to the transmitted shared and personal hints refresh the full context", async () => {
+  const { start, observed } = fixture();
+  const { alice } = start();
+  observed.fault = "chat";
+  observed.probeOutput = "cobo-context-delta-v1";
+  const owner = (await alice.workbench()).viewer.id;
+  async function ask() {
+    await finish(alice, await alice.sendMessage({ text: "Next?" }, owner));
+    return JSON.parse(observed.prompts.at(-1)!.content[0].text);
+  }
+  expect(await ask()).toHaveProperty("roleVersion");
+  await alice.addMemory({ text: "中".repeat(150) });
+  expect(await ask()).not.toHaveProperty("bot");
+  const shared = await alice.addMemory({ text: "Use Markdown" });
+  const id = shared.memory.find((item) => item.text === "Use Markdown")!.id;
+  expect((await ask()).preferences).toEqual({ shared: ["Use Markdown"], personal: [] });
+  expect(await ask()).not.toHaveProperty("bot");
+  const personal = await alice.addMemory({ text: "中文" }, "cos");
+  const own = personal.memory.find((item) => item.botId === "cos")!.id;
+  expect((await ask()).preferences).toEqual({ shared: ["Use Markdown"], personal: ["中文"] });
+  await alice.editMemory(own, { text: "English" }, "cos");
+  expect((await ask()).preferences.personal).toEqual(["English"]);
+  await alice.forgetMemory(id);
+  expect((await ask()).preferences).toEqual({ shared: [], personal: ["English"] });
+  await alice.forgetMemory(own, "cos");
+  const cleared = await ask();
+  expect(cleared).toHaveProperty("roleVersion");
+  expect(cleared).not.toHaveProperty("preferences");
+  expect(await ask()).not.toHaveProperty("bot");
+});
+
 test("preflight requires a verified member role and versions local additions without changing chats", async () => {
   const { start, observed, notes } = fixture();
+  observed.probeOutput = "cobo-context-delta-v1";
   const { alice } = start();
   const owner = (await alice.workbench()).viewer.id;
   const send = () => alice.sendMessage({ text: "Next?" }, owner);
@@ -753,6 +1026,8 @@ test("preflight requires a verified member role and versions local additions wit
   expect(JSON.parse(first.content[0].text).roleVersion).not.toBe(digest(edit));
   expect(JSON.parse(next.content[0].text).roleVersion).toBe(digest(edit));
   expect(next.content[0].text).not.toContain("Use plain language");
+  await finish(alice, await send());
+  expect(JSON.parse(observed.prompts[2].content[0].text)).not.toHaveProperty("roleVersion");
 });
 
 test("a public brand survives the task but neither agent notes nor automatic writes reach the user", async () => {
@@ -982,9 +1257,18 @@ test("legacy file retries still require write evidence and safe bytes", async ()
   }
 });
 
-test("a refresh preserves both user messages while the same Bot verifies them in flight", async () => {
+test.each([
+  { label: "legacy", marker: "", mount: {}, delta: false },
+  { label: "same", mount: {}, delta: true },
+  { label: "changed timestamp", mount: { updatedAt: "2026-12-31T16:00:00Z" }, delta: false },
+  { label: "missing timestamp", mount: { updatedAt: undefined }, delta: false },
+  { label: "non-string timestamp", mount: { updatedAt: 1 }, delta: false },
+  { label: "replaced", mount: { id: "another" }, delta: false },
+  { label: "unknown", mount: { id: "" }, delta: false },
+])("busy refresh and mount proof: $label", async ({ marker, mount, delta }) => {
   const { start, observed } = fixture();
   const { alice, db } = start();
+  observed.probeOutput = marker ?? "cobo-context-delta-v1";
   Object.assign(observed, { fault: "hold", response: `PRIVATE RAW ${question}` });
   const owner = (await alice.workbench()).viewer.id;
   const initial = await alice.sendMessage({ text: "怎么排？" }, owner);
@@ -993,6 +1277,7 @@ test("a refresh preserves both user messages while the same Bot verifies them in
   expect((await alice.workbench()).thread).toEqual(initial.thread);
   expect(observed.prompts).toHaveLength(1);
   observed.verifying = Promise.withResolvers<void>();
+  Object.assign(observed.mount, mount);
   const followup = await alice.sendMessage({ text: "Again" }, owner);
   expect(observed.mounts).toHaveLength(1);
   expect(observed.commands).toHaveLength(1);
@@ -1005,6 +1290,7 @@ test("a refresh preserves both user messages while the same Bot verifies them in
     "怎么排？",
     "Again",
   ]);
+  expect(observed.prompts.map((p) => !!JSON.parse(p.content[0].text).bot)).toEqual([true, !delta]);
   expect((await alice.workbench()).thread).toEqual(followup.thread);
   observed.release.resolve();
   const final = await finish(alice, followup);

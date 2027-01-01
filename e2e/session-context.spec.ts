@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { expect, test, type Page } from "@playwright/test";
 import type { WorkbenchSnapshot } from "../packages/protocol/src";
 import type { Step } from "../packages/server/test/natural-fixture";
-import { agentTest } from "./parity";
+import { agentTest, expectDelta } from "./parity";
 
 test.use({ viewport: { width: 1440, height: 900 }, locale: "zh-CN" });
 
@@ -152,6 +152,7 @@ agentTest(
     const prompts = await trace();
     expect(prompts).toHaveLength(3);
     expect(prompts[1].sessionId).toBe(prompts[0].sessionId);
+    expectDelta(prompts[1], hour.task);
     expect(prompts[2].sessionId).not.toBe(prompts[1].sessionId);
     await checkAccess(true);
   },
@@ -171,6 +172,11 @@ const prepare = {
   commands: [memoryQuery],
   answer: "先核对发布清单。",
 } satisfies Step;
+const remember = {
+  task: "周报用什么风格？",
+  answer: "短句。",
+  core: { shared: [preference], personal: [] },
+};
 const android = {
   task: "验收时先测试安卓端弱网下登录失败后重试的流程，版本为 Bangent v0.20.0。",
   commands: [["bot", "update", "cos", JSON.stringify(profile)]],
@@ -206,13 +212,14 @@ const confirm = { task: "确认。", answer: "好的。" };
 
 agentTest(
   "reset resumes the older project from STATE and exact CLI history, never a forgotten note",
-  [prepare, android, newsletter, title, resume, confirm],
+  [prepare, remember, android, newsletter, title, resume, confirm],
   async ({ page, workspace, send, settled, trace, reload }) => {
     const saved = await settled(await send(prepare.task));
     const guide = join(workspace, "AGENTS.md");
     const conventions = await readFile(guide, "utf8");
     expect(conventions).toContain("Shared team conventions");
     const file = join(workspace, "bots/cos/ROLE.md");
+    await settled(await send(remember.task));
     const supplement = "补充约定：用编号标注验收步骤。";
     await appendFile(file, `\n${supplement}\n`);
     const edited = await settled(await send(android.task));
@@ -226,7 +233,13 @@ agentTest(
     await reload();
     const done = await settled(await send(resume.task));
     expect(done.thread.slice(0, before.thread.length)).toEqual(before.thread);
-    const [start, a, b, last, recovered] = await trace();
+    const [start, prefs, a, b, last, recovered] = await trace();
+    for (const prompt of [prefs, a, b, last]) expect(prompt.sessionId).toBe(start.sessionId);
+    expect(start.envelope.roleVersion).toBeTruthy();
+    expect(start.envelope.preferences).toBeUndefined();
+    expect(prefs.envelope.roleVersion).toBe(start.envelope.roleVersion);
+    expect(prefs.envelope.preferences).toEqual(remember.core);
+    expect(b.envelope.preferences).toEqual(remember.core);
     expect(start.results).toEqual([{ entries: [{ ...saved.memory[0], scope: "shared" }] }]);
     expect(a.envelope.preferences).toEqual({ shared: [preference], personal: [] });
     expect(a.envelope.roleVersion).not.toBe(start.envelope.roleVersion);
@@ -253,9 +266,9 @@ agentTest(
       return { botId, role, text, createdAt };
     };
     const hit = {
-      ...line(2, android.task),
-      before: [line(1, prepare.answer)],
-      after: [line(3, android.answer)],
+      ...line(4, android.task),
+      before: [line(3, remember.answer)],
+      after: [line(5, android.answer)],
     };
     expect(recovered.results).toEqual([
       { matches: [hit] },
@@ -270,8 +283,25 @@ agentTest(
     await settled(await send(confirm.task));
     const next = (await trace()).at(-1)!;
     expect(next.sessionId).toBe(recovered.sessionId);
-    expect(next.envelope.bootstrap).toBeUndefined();
+    expectDelta(next, confirm.task);
     expect(await readFile(guide, "utf8")).toBe(conventions);
+  },
+);
+
+agentTest(
+  "a mounted v3 Mod without delta support keeps the complete assignment on every turn",
+  [{ ...day, legacyMod: true }, confirm],
+  async ({ send, settled, trace }) => {
+    await settled(await send(day.task));
+    await settled(await send(confirm.task));
+    const [first, second] = await trace();
+    expect(second.sessionId).toBe(first.sessionId);
+    expect(first.envelope.bot.slug).toBe("cos");
+    expect(second.envelope).toEqual({
+      ...first.envelope,
+      task: confirm.task,
+      outputDir: expect.not.stringMatching(first.envelope.outputDir),
+    });
   },
 );
 
@@ -310,8 +340,11 @@ agentTest(
     const ids = prompts.map((prompt) => prompt.sessionId);
     expect(ids.map((id) => ids.indexOf(id))).toEqual([0, 0, 0, 3, 4, 4, 6, 6]);
     for (const [i, { envelope }] of prompts.entries()) {
-      if (i === 0 || ids[i] === ids[i - 1]) expect(envelope.bootstrap).toBeUndefined();
-      else {
+      if (i > 0 && ids[i] === ids[i - 1]) expectDelta(prompts[i], lifecycle[i].task);
+      else if (i === 0) {
+        expect(envelope.bot.slug).toBe("cos");
+        expect(envelope.bootstrap).toBeUndefined();
+      } else {
         const previous = lifecycle.slice(0, i).findLast((step) => !step.failed)!;
         expect(envelope.bootstrap.recent.slice(-2)).toEqual([
           { role: "user", text: previous.task },

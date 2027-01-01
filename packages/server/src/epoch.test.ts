@@ -12,7 +12,7 @@ import { prepareMain, rotateMain } from "./epoch";
 import { needsBootstrap } from "./epoch-store";
 import { fail } from "./errors";
 import { createApiRuntime } from "./index";
-import { loopPrompt } from "./loops";
+import { legacyAgentLoopPrompt, loopPrompt } from "./loops";
 import type { Workspace } from "./service";
 import { botForSession, forBot } from "./team";
 import { addMessage } from "./thread";
@@ -476,17 +476,17 @@ async function scheduled() {
     })
     .run();
   space.checkScheduledTurns = async () => {};
-  return { ...runtime, job, spec };
+  return { ...runtime, job, spec, legacy: legacyAgentLoopPrompt(loop) };
 }
 
 test("manual reset waits for this teammate's native tick, but not another bot or delegation", async () => {
-  const { ctx, space, post, created, spec } = await scheduled();
+  const { ctx, space, post, created, spec, legacy } = await scheduled();
   const check = spyOn(space, "checkScheduledTurns").mockImplementationOnce(async () =>
     fail("conflict"),
   );
   const prepare = spyOn(space, "prepareAgent");
   expect((await post(reset)).status).toBe(409);
-  expect(check.mock.calls).toEqual([[ctx.mainSessionId, new Set([spec.text])]]);
+  expect(check.mock.calls).toEqual([[ctx.mainSessionId, new Set([spec.text, legacy])]]);
   expect(created).toBeEmpty();
   expect(prepare).not.toHaveBeenCalled();
   startHandoff(ctx);
@@ -500,10 +500,12 @@ test("manual reset waits for this teammate's native tick, but not another bot or
 });
 
 test("a tick starting during reset rolls back the staged schedule before switching", async () => {
-  const { ctx, db, space, post, job } = await scheduled();
+  const { ctx, db, space, post, job, spec, legacy } = await scheduled();
   const before = await space.listCronJobs();
   const checks: boolean[] = [];
-  space.checkScheduledTurns = async () => {
+  space.checkScheduledTurns = async (sessionId, prompts) => {
+    expect(sessionId).toBe(ctx.mainSessionId);
+    expect(prompts).toEqual(new Set([spec.text, legacy]));
     const jobs = await space.listCronJobs();
     checks.push(jobs.find(({ id }) => id === job)!.enabled);
     if (jobs.length === 2) fail("conflict");
