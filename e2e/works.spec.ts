@@ -10,10 +10,11 @@ import {
   type Locator,
   type Page,
   type Request,
+  type Response,
 } from "@playwright/test";
 import { checkIcons, isIconRequest } from "./icons";
 import { agentTest } from "./parity";
-import { mountWork, serveWorks } from "./work-origin";
+import { isWorkAsset, mountWork, serveWorks } from "./work-origin";
 
 const canonical = "/w/alice/desk/counter";
 const internal =
@@ -56,8 +57,99 @@ async function surface(page: Page, locale: string, dark: boolean, name?: string)
   expect(tone.paper).not.toBeNull();
   expect(tone.ink).not.toBeNull();
   expect(dark ? tone.ink! - tone.paper! : tone.paper! - tone.ink!).toBeGreaterThan(0.4);
-  if (name)
+  if (name) {
+    await page.evaluate(() => document.fonts.ready.then(() => undefined));
     await page.screenshot({ path: test.info().outputPath(`${name}.png`), animations: "disabled" });
+  }
+}
+
+const denied = [
+  "autoplay",
+  "microphone",
+  "camera",
+  "geolocation",
+  "clipboard-read",
+  "clipboard-write",
+  "fullscreen",
+  "encrypted-media",
+  "web-share",
+];
+
+function checkPolicy(response: Response, cover: boolean) {
+  const headers = response.headers();
+  expect(headers["cache-control"]).toContain("no-store");
+  expect(headers["referrer-policy"]).toBe("no-referrer");
+  expect(headers["x-frame-options"]).toBe("SAMEORIGIN");
+  expect(headers["x-content-type-options"]).toBe("nosniff");
+  const policy = headers["content-security-policy"].split("; ");
+  expect(policy).toEqual(
+    expect.arrayContaining([
+      "default-src 'none'",
+      "base-uri 'none'",
+      "form-action 'none'",
+      "frame-ancestors 'self'",
+      expect.stringMatching(/^style-src 'sha256-[a-zA-Z0-9+/=]+'$/),
+      "img-src 'self'",
+      "frame-src 'self' https://works.cohub.live",
+    ]),
+  );
+  if (cover) {
+    expect(policy).toContain("sandbox allow-scripts allow-same-origin");
+    expect(headers["permissions-policy"].split(", ")).toEqual(
+      expect.arrayContaining(denied.map((feature) => `${feature}=()`)),
+    );
+  }
+}
+
+async function checkCover(container: Locator, id: string, locale: string) {
+  const cover = container.locator(".work-cover");
+  await expect(cover).toHaveAttribute("data-state", "ready");
+  await expect(cover).toBeInViewport({ ratio: 1 });
+  const shell = cover.locator("iframe[inert][tabindex='-1']");
+  await expect(shell).toHaveAttribute("src", `/w/${id}?embed=1&lang=${locale}&cover=1`);
+  await expect(shell).toHaveAttribute("sandbox", "allow-scripts allow-same-origin");
+  await expect(shell).toHaveAttribute("referrerpolicy", "no-referrer");
+  expect((await shell.getAttribute("allow"))!.split("; ")).toEqual(
+    expect.arrayContaining(denied.map((feature) => `${feature} 'none'`)),
+  );
+  await expect(shell).toHaveCSS("opacity", "1");
+  const frame = shell.contentFrame().locator("main > iframe[inert][tabindex='-1']");
+  await expect(frame).toHaveAttribute("src", `/api/works/${id}/content?cover=1&lang=${locale}`);
+  await expect(frame).toHaveAttribute("referrerpolicy", "no-referrer");
+  await expect(frame).toHaveAttribute("sandbox", "allow-scripts allow-same-origin");
+  await expect(frame).not.toHaveAttribute("allow");
+  const counter = frame.contentFrame();
+  await expect(counter.locator("html")).toHaveAttribute("lang", locale);
+  await expect(counter.locator("output")).toHaveText("0");
+  await expect(counter.locator("button")).toHaveText("+1");
+  const box = await cover.evaluate((el) => {
+    const { x, y, width, height } = el.getBoundingClientRect();
+    const hit = document.elementFromPoint(x + width / 2, y + height / 2);
+    return {
+      width,
+      height,
+      preview: hit === el.closest(".work-card")!.querySelector(".work-preview"),
+    };
+  });
+  expect(box.preview).toBe(true);
+  expect(box.width).toBeGreaterThan(200);
+  expect(box.width / box.height).toBeCloseTo(16 / 10, 2);
+
+  // A loaded child document can still be hidden by the skeleton or a failed paint.
+  const png = await cover.screenshot({ animations: "disabled" });
+  const contrast = await cover.page().evaluate(
+    async (data) => {
+      const bitmap = await createImageBitmap(
+        new Blob([new Uint8Array(data)], { type: "image/png" }),
+      );
+      const ctx = new OffscreenCanvas(64, 64).getContext("2d")!;
+      ctx.drawImage(bitmap, 32 - bitmap.width / 2, 32 - bitmap.height / 2);
+      const red = ctx.getImageData(0, 0, 64, 64).data.filter((_, i) => i % 4 === 0);
+      return Math.max(...red) - Math.min(...red);
+    },
+    [...png],
+  );
+  expect(contrast).toBeGreaterThan(100);
 }
 
 async function play(shell: FrameLocator | Page, locale: string, keyboard = false) {
@@ -70,7 +162,10 @@ async function play(shell: FrameLocator | Page, locale: string, keyboard = false
     "allow",
     "fullscreen; clipboard-write; microphone; autoplay; encrypted-media; web-share",
   );
-  await expect(frame).toHaveAttribute("src", /^\/api\/works\/[a-f0-9-]{36}\/content/);
+  await expect(frame).toHaveAttribute(
+    "src",
+    /^\/api\/works\/[a-f0-9-]{36}\/content\?lang=(en|zh-CN)$/,
+  );
   const counter = frame.contentFrame();
   await expect(counter.locator("html")).toHaveAttribute("lang", locale);
   await expect(counter.getByRole("status")).toHaveText("0");
@@ -111,6 +206,8 @@ test.use({
   },
 });
 
+test.afterEach(() => mountWork());
+
 test("private text work resumes at the canonical page after signing in", async ({ page }) => {
   const server = spawn("bun", ["packages/server/test/work-fixture.ts"], {
     stdio: ["ignore", "pipe", "inherit"],
@@ -120,16 +217,100 @@ test("private text work resumes at the canonical page after signing in", async (
     const [url] = await once(createInterface({ input: server.stdout }), "line");
     expect(url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/w\/[a-f0-9-]{36}$/);
     const query = "?lang=zh-CN&part=a%2Bb&part=2";
+    await visit(page, url + query + "&cover=1", 401);
     await visit(page, url + query, 401);
     await page.getByRole("link", { name: "登录", exact: true }).click();
     await expect(page).toHaveURL(`${new URL(url).origin}/w/alex/studio/poem${query}`);
     await expect(page.getByRole("article")).toContainText("一只白鹭站在桥下");
     await expect(page.getByRole("article")).toContainText("Under the bridge");
     await expect(page.locator("iframe")).toHaveCount(0);
+    const response = await visit(page, url + query + "&cover=1", 200);
+    expect(response.request().redirectedFrom()).toBeNull();
+    expect(response.headers()["content-security-policy"]).toContain("; sandbox allow-same-origin");
+    await expect(page.locator("header, iframe")).toHaveCount(0);
+    await expect(page.getByRole("article")).toContainText("一只白鹭站在桥下");
   } finally {
     server.kill();
   }
 });
+
+const history = {
+  task: "列出 48 个计数器读数。",
+  answer: Array.from({ length: 48 }, (_, i) => `${i + 1}. 读数 ${i}`).join("\n"),
+};
+agentTest(
+  "offscreen covers unload and empty content failures leave the full work usable",
+  [{ task: job.task, work: { title: "互动计数器", subtitle: "从零开始" } }, history],
+  async ({ page, workspace, send, settled, reload }) => {
+    const { origin } = new URL(page.url());
+    const unexpected: string[] = [];
+    page.context().on("request", (request) => {
+      if (new URL(request.url()).origin !== origin && !isWorkAsset(request, origin))
+        unexpected.push(request.url());
+    });
+    const state = await settled(await send(job.task));
+    const part = state.thread[1].parts[0];
+    if (part.type !== "interaction" || part.spec.component.kind !== "work")
+      throw new Error("Expected a work card");
+    const { workId } = part.spec.component;
+    mountWork(await readFile(join(workspace, "published.html")));
+    await reload();
+    const chat = page.locator(".messages .work-card");
+    const cover = chat.locator(".work-cover");
+    for (const width of [1440, 390]) {
+      await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+      await checkCover(chat, workId, "zh-CN");
+      await surface(page, "zh-CN", false, `chat-${width}`);
+      await page.getByRole("button", { name: "交付物", exact: true }).click();
+      const panel = page.getByRole("dialog", { name: "交付物" });
+      await checkCover(panel, workId, "zh-CN");
+      await surface(page, "zh-CN", false, `deliverables-${width}`);
+      await panel.getByRole("button", { name: "关闭", exact: true }).click();
+      await expect(panel).not.toBeVisible();
+    }
+    await page.setViewportSize({ width: 320, height: 680 });
+    await checkCover(chat, workId, "zh-CN");
+    await surface(page, "zh-CN", false);
+    await settled(await send(history.task));
+    await expect(cover).not.toBeInViewport();
+    await expect(cover).toHaveAttribute("data-state", "offscreen");
+    await expect(cover.locator("iframe")).toHaveCount(0);
+    await cover.scrollIntoViewIfNeeded();
+    await checkCover(chat, workId, "zh-CN");
+    await page.setViewportSize({ width: 840, height: 800 });
+    await cover.scrollIntoViewIfNeeded();
+    await checkCover(chat, workId, "zh-CN");
+    await surface(page, "zh-CN", false);
+
+    const inner = `${origin}/api/works/${workId}/content?cover=1&lang=zh-CN`;
+    for (const status of [401, 403, 404, 503]) {
+      let attempts = 0;
+      await page.route(inner, (route) => {
+        attempts++;
+        return route.fulfill({ status, body: "" });
+      });
+      await reload();
+      await expect(cover).not.toBeInViewport();
+      await expect(cover).toHaveAttribute("data-state", "offscreen");
+      expect(attempts).toBe(0);
+      await cover.scrollIntoViewIfNeeded();
+      await expect(cover).toHaveAttribute("data-state", "failed");
+      await expect(cover).toHaveText("封面不可用");
+      await expect(cover.locator("iframe")).toHaveCount(0);
+      await chat.getByRole("button", { name: /^预览作品 / }).click();
+      const drawer = page.getByRole("dialog", { name: "互动计数器" });
+      await play(drawer.locator("iframe").contentFrame(), "zh-CN");
+      await page.keyboard.press("Shift+Tab");
+      await expect(drawer.getByRole("button", { name: "关闭预览" })).toBeFocused();
+      await page.keyboard.press("Escape");
+      await expect(drawer).toHaveCount(0);
+      await expect(cover).toHaveAttribute("data-state", "failed");
+      expect(attempts).toBe(1);
+      await page.unroute(inner);
+    }
+    expect(unexpected).toEqual([]);
+  },
+);
 
 function scenario(mobile: boolean, locale: "zh-CN" | "en", dark: boolean) {
   const english = locale === "en";
@@ -149,16 +330,20 @@ function scenario(mobile: boolean, locale: "zh-CN" | "en", dark: boolean) {
         const { origin } = new URL(page.url());
         const path = (suffix: string) => `${origin}/w/alice/desk/${suffix}`;
         const requests: string[] = [];
+        const fullLoads: string[] = [];
         function observe(request: Request) {
           const url = new URL(request.url());
+          if (url.origin !== origin && !isWorkAsset(request, origin)) requests.push(url.href);
           if (
-            url.origin !== origin &&
-            !(url.origin === "https://works.cohub.live" && request.resourceType() === "document")
+            url.origin === origin &&
+            /^\/(?:w|api\/works)\//.test(url.pathname) &&
+            url.searchParams.get("cover") !== "1"
           )
-            requests.push(url.href);
+            fullLoads.push(url.href);
         }
         page.context().on("request", observe);
         if (english) {
+          if (mobile) await page.getByRole("button", { name: /^切换成员/ }).click();
           await page.getByRole("button", { name: "设置" }).click();
           await page.getByRole("combobox", { name: "语言" }).selectOption("en");
           await page.getByRole("button", { name: "Close", exact: true }).click();
@@ -201,38 +386,82 @@ function scenario(mobile: boolean, locale: "zh-CN" | "en", dark: boolean) {
         expect(
           await links.evaluateAll((nodes) => nodes.map((node) => (node as HTMLAnchorElement).href)),
         ).toEqual([`${origin}${durable}?view=wide#start`, origin + canonical]);
+        const embed = `${durable}?embed=1&lang=${locale}`;
+        const coverResponse = page.waitForResponse(origin + embed + "&cover=1");
         await reload();
         await expect(chat).toHaveCount(1);
+        await checkCover(chat, card.workId, locale);
+        const response = await coverResponse;
+        expect(response.status()).toBe(200);
+        checkPolicy(response, true);
+        expect(page.context().pages()).toHaveLength(1);
         await surface(page, locale, dark, "chat");
+        const open = chat.getByRole("link", { name: english ? /^Open work / : /^打开作品 / });
+        await open.press("Shift+Tab");
+        await expect(chat.locator(".work-preview")).toBeFocused();
+        await page.keyboard.press("Tab");
+        await expect(open).toBeFocused();
         await page.context().grantPermissions(["clipboard-write", "clipboard-read"], { origin });
         await chat.getByRole("button", { name: english ? /^Copy link / : /^复制链接 / }).click();
         await expect(chat.getByRole("status")).toHaveText(english ? "Copied" : "已复制");
         expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(origin + durable);
+        expect(fullLoads).toEqual([]);
         const draft = page.getByRole("main").getByRole("textbox");
         await draft.fill("next version");
-        async function preview(container: Locator) {
+        const ready = page.locator('.work-cover[data-state="ready"] iframe');
+        async function preview(container: Locator, keyboard = false, instances = 1) {
+          await expect(ready).toHaveCount(instances);
           const button = container.getByRole("button", {
             name: english ? /^Preview work / : /^预览作品 /,
           });
-          await button.press("Enter");
+          if (keyboard) await button.press("Enter");
+          else {
+            const cover = (await container.locator(".work-cover").boundingBox())!;
+            const target = (await button.boundingBox())!;
+            const position = {
+              x: cover.x + cover.width / 2 - target.x,
+              y: cover.y + cover.height / 2 - target.y,
+            };
+            if (mobile) await button.tap({ position });
+            else await button.click({ position });
+          }
           const drawer = page.getByRole("dialog", { name: card.title, exact: true });
           const frame = drawer.locator("iframe");
-          await expect(frame).toHaveAttribute("src", `${durable}?embed=1&lang=${locale}`);
+          await expect(frame).toHaveAttribute("src", embed);
+          await expect(frame).toHaveAttribute("referrerpolicy", "no-referrer");
+          await expect(frame).toHaveAttribute(
+            "allow",
+            "fullscreen; clipboard-write; microphone; autoplay; encrypted-media; web-share",
+          );
           await expect(frame).toHaveAttribute("title", card.title);
+          await expect(page.locator(".work-cover iframe")).toHaveCount(0);
+          await expect(page.locator(".work-card dialog iframe")).toHaveCount(1);
           await play(frame.contentFrame(), locale);
           await expect(frame.contentFrame().locator("header")).toHaveCount(0);
-          await surface(page, locale, dark, container === chat ? "preview" : undefined);
+          await surface(
+            page,
+            locale,
+            dark,
+            !keyboard && container === chat ? "preview" : undefined,
+          );
           const close = drawer.getByRole("button", {
             name: english ? "Close preview" : "关闭预览",
           });
           await expect(close).toBeInViewport({ ratio: 1 });
+          const bounds = (await close.boundingBox())!;
+          expect(bounds.width).toBeGreaterThanOrEqual(44);
+          expect(bounds.height).toBeGreaterThanOrEqual(44);
+          expect(bounds.x + bounds.width).toBeLessThanOrEqual(options.viewport.width);
+          const heading = (await drawer.getByRole("heading").boundingBox())!;
+          expect(heading.x + heading.width).toBeLessThanOrEqual(bounds.x);
           await close.click();
           await expect(drawer).toHaveCount(0);
+          await expect(ready).toHaveCount(instances);
           await expect(button).toBeFocused();
         }
         await preview(chat);
+        await preview(chat, true);
         await expect(draft).toHaveValue("next version");
-        const open = chat.getByRole("link", { name: english ? /^Open work / : /^打开作品 / });
         await expect(open).toHaveAttribute("href", durable);
         const [popup] = await Promise.all([page.waitForEvent("popup"), open.click()]);
         await expect(popup).toHaveURL(origin + canonical);
@@ -241,15 +470,20 @@ function scenario(mobile: boolean, locale: "zh-CN" | "en", dark: boolean) {
         await surface(popup, locale, dark, "standalone");
         await popup.close();
         await test.step("current member and all members", async () => {
+          const deliveries = page.getByRole("button", { name: /^(交付物|Deliverables)$/ });
+          const panel = page.getByRole("dialog", { name: /^(交付物|Deliverables)$/ });
+          const item = panel.getByRole("article", { name: card.title, exact: true });
+          await deliveries.click();
+          await preview(item, true, 2);
+          await panel.getByRole("button", { name: /^(关闭|Close)$/ }).click();
+          await expect(panel).not.toBeVisible();
           if (mobile)
             await page.getByRole("button", { name: /^(切换成员|Switch teammate)/ }).click();
           await page
             .getByRole("group", { name: /^(团队|Team)$/ })
             .getByRole("button", { name: "PM", exact: true })
             .click();
-          await page.getByRole("button", { name: /^(交付物|Deliverables)$/ }).click();
-          const panel = page.getByRole("dialog", { name: /^(交付物|Deliverables)$/ });
-          const item = panel.getByRole("article", { name: card.title, exact: true });
+          await deliveries.click();
           await expect(item).toHaveCount(0);
           await panel.getByRole("radio", { name: /^(全部|All bots)$/ }).check();
           await expect(item).toContainText("CoS");
@@ -260,8 +494,10 @@ function scenario(mobile: boolean, locale: "zh-CN" | "en", dark: boolean) {
           );
           await expect(item.locator("time")).toHaveText(time);
           await expect(item.getByRole("link")).toHaveAttribute("href", durable);
+          await checkCover(item, card.workId, locale);
           await surface(page, locale, dark, "deliverables");
           await preview(item);
+          await preview(item, true);
           await panel.getByRole("radio", { name: /PM/ }).check();
           await expect(item).toHaveCount(0);
         });
@@ -288,11 +524,13 @@ function scenario(mobile: boolean, locale: "zh-CN" | "en", dark: boolean) {
               expect([302, 307]).toContain(redirect?.status());
               expect(redirect!.headers()["cache-control"]).toContain("no-store");
               await expect(guest).toHaveURL(origin + canonical + query);
+              checkPolicy(response, false);
               await checkIcons(guest, response);
               await play(guest, locale);
               await surface(guest, locale, dark);
             }
             const restricted = path("members") + query;
+            await visit(guest, restricted + "&cover=1", 401);
             await visit(guest, restricted, 401);
             const login = guest.getByRole("link", { name: english ? /Sign in/ : /登录/ });
             const href = new URL((await login.getAttribute("href"))!, origin);
@@ -306,6 +544,7 @@ function scenario(mobile: boolean, locale: "zh-CN" | "en", dark: boolean) {
               ["busy", 503],
               ["illegal!", 404],
             ] as const) {
+              await visit(guest, path(route) + query + "&cover=1", code);
               await visit(guest, path(route) + query, code);
               await surface(guest, locale, dark);
             }
@@ -315,6 +554,7 @@ function scenario(mobile: boolean, locale: "zh-CN" | "en", dark: boolean) {
             const signed = await page.context().newPage();
             await visit(signed, restricted, 200);
             await play(signed, locale);
+            await visit(signed, path("denied") + query + "&cover=1", 403);
             await visit(signed, path("denied") + query, 403);
             await surface(signed, locale, dark, "denied");
             await signed.close();
