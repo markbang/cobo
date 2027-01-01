@@ -31,6 +31,7 @@ export type Prompt = {
   task?: string;
   outputDir?: string;
   onFile?: () => void;
+  onSending?: (text: string) => void;
   onAccepted?: (turnId: string) => void;
   compactFirst?: boolean;
   native?: boolean;

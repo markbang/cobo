@@ -423,7 +423,11 @@ async function runAgent(
     pending.set(ctx.mainSessionId, prompt);
     const source = ctx.space.stream({
       ...prompt,
-      isUserTurn: submission.isUserTurn,
+      isUserTurn: allowRecovery ? submission.isUserTurn : undefined,
+      onSending(sent) {
+        if (!prompt || pending.get(ctx.mainSessionId) !== prompt) fail("conflict");
+        prompt.text = sent;
+      },
       onAccepted(id) {
         if (turnId) fail("conflict");
         submission.verify(id);

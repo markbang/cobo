@@ -5,7 +5,7 @@ import {
   type SessionTurnsPaginatedResponse,
 } from "@neta-art/cohub";
 import { z } from "zod";
-import { rejectedSession, requireUnarchived } from "./session-fault";
+import { requireUnarchived } from "./session-fault";
 import type { PromptCache } from "./types";
 
 type Space = ReturnType<CohubClient["space"]>;
@@ -54,17 +54,20 @@ export async function recentTurnIndex(
   return recent;
 }
 
-export async function readPromptCache(
-  client: CohubClient,
-  spaceId: string,
-  sessionId: string,
-  nativeOwner?: string,
-): Promise<PromptCache | null> {
+export async function readPromptCache(client: CohubClient, spaceId: string, sessionId: string) {
   const target = client.space(spaceId).session(sessionId);
-  const request = recentTurnIndex(target, { limit: 10, owner: nativeOwner, skipActive: true });
-  const index = await (nativeOwner ? request.catch(rejectedSession) : request);
-  if (!index) return null;
-  const last = index.turns
+  const index = await recentTurnIndex(target, { limit: 10, skipActive: true });
+  return index && cacheFromIndex(client, index);
+}
+
+export async function cacheFromIndex(
+  client: CohubClient,
+  { session, turns }: SessionTurnIndexResponse,
+  native = false,
+): Promise<PromptCache | null> {
+  if (native && (session.activeTurn || turns.some((turn) => turn.status === "running")))
+    return null;
+  const last = turns
     .filter((turn) => isAgentTurn(turn) && turn.status !== "cancelled" && turn.status !== "merged")
     .sort((a, b) => b.sequence - a.sequence)[0];
   if (
@@ -79,7 +82,7 @@ export async function readPromptCache(
   if (!last.model) return { completedAtMs };
 
   // Unlike the SDK's cost estimate, cache expiry needs neither usage nor a model price.
-  const catalog = await client.models.list({ spaceId }).catch(() => null);
+  const catalog = await client.models.list({ spaceId: session.spaceId }).catch(() => null);
   const provider = last.provider ?? "cohub";
   const entry = Object.values(catalog ?? {})
     .flat()
@@ -88,7 +91,7 @@ export async function readPromptCache(
   const seconds = z.number().positive();
   const ttl = z.object({ [slot]: seconds }).safeParse(entry?.model.promptCache);
   if (ttl.success) return { completedAtMs, ttlMs: ttl.data[slot] * 1000 };
-  if (nativeOwner && slot === "long") {
+  if (native && slot === "long") {
     const fallback = z.object({ short: seconds }).safeParse(entry?.model.promptCache);
     if (fallback.success) return { completedAtMs, ttlMs: fallback.data.short * 1000 };
   }
