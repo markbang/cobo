@@ -23,8 +23,8 @@
   color: var(--muted);
   cursor: pointer;
 }
-.panel-context .row {
-  margin-block-end: 4px;
+.panel-context p:not(:empty) {
+  margin-block-start: 4px;
 }
 .panel-context button {
   flex: none;
@@ -117,7 +117,8 @@
   display: none;
 }
 
-dialog:has(.panel-scope, .panel-updates, .panel-settings) button {
+dialog:has(.panel-scope, .panel-updates, .panel-settings) button,
+:is(.panel-notes, .panel-context) button {
   min-block-size: 44px !important;
   min-inline-size: 44px !important;
 }

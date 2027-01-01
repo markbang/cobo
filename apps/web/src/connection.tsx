@@ -77,8 +77,8 @@ export function useConnection() {
       if (
         !window.confirm(
           t(
-            "允许所有成员在你的专属工作区执行命令、读写文件吗？首次安装共享只读扩展会短暂重启工作区。发消息、确认卡片和盯办都可触发任务，成员可以互相派活。此浏览器会记住授权，可在设置中撤销。已启用的盯办需另行暂停。",
-            "Allow all teammates to run commands and read and write files in your dedicated workspace? Installing the shared read-only extension briefly restarts it. Messages, card choices and loops can trigger tasks. Teammates can delegate to each other. This browser remembers your choice until you revoke it in Settings. Pause active loops separately.",
+            "允许所有成员在你的专属工作区执行命令、读写文件并互相派活吗？\n首次安装扩展会短暂重启工作区。此浏览器会记住授权。撤销授权不会暂停盯办。",
+            "Allow all teammates to run commands, read and write files, and delegate tasks in your dedicated workspace?\nInitial setup briefly restarts the workspace. This browser remembers your choice. Revoking access won’t pause active loops.",
           ),
         )
       )
@@ -201,8 +201,8 @@ export function actionError(cause: unknown, t: ReturnType<typeof translator>, ag
     );
   if (agent && (code === "forbidden" || code === "unavailable"))
     return t(
-      "无法启用任务。请刷新重试，若仍失败请联系管理员检查团队扩展和账号权限。",
-      "Couldn’t start the task. Refresh and retry, or ask an administrator to check the team extension and your permissions.",
+      "无法启用任务，请刷新重试或联系管理员检查扩展和权限。",
+      "Couldn’t start the task. Retry or ask an admin to check the extension and permissions.",
     );
   if (code === "conflict")
     return t("内容有更新，请核对后重试。", "This changed. Review it and try again.");
