@@ -6,7 +6,14 @@ import {
   type WorkbenchSnapshot,
 } from "@cobo/protocol";
 import { expect, test } from "bun:test";
-import { profileChanges, reportedFiles, statusLabel, teamMembers, timeline } from "./team-model";
+import {
+  hasActiveRequest,
+  profileChanges,
+  reportedFiles,
+  statusLabel,
+  teamMembers,
+  timeline,
+} from "./team-model";
 
 const cos: BotProfile = {
   slug: "cos",
@@ -119,6 +126,22 @@ test("agent requests stay busy across complete deliveries, isolated by teammate"
     request,
     delivery,
   ]);
+});
+
+test("only a teammate's own streaming request prevents a context reset", () => {
+  const snapshot: WorkbenchSnapshot = {
+    ...initial,
+    agent: true,
+    bots: [cos, pm].map((bot) => ({ ...bot, status: "working" })),
+    handoffs: [{ ...job, status: "running", report: null, artifactIds: [] }],
+  };
+  expect(hasActiveRequest(snapshot, "cos")).toBe(false);
+  expect(hasActiveRequest(snapshot, "pm")).toBe(false);
+  const request = { ...initial.thread[0], status: "streaming" as const };
+  const active = { ...snapshot, thread: [request, initial.thread[2]] };
+  expect(hasActiveRequest(active, "cos")).toBe(true);
+  expect(hasActiveRequest(active, "pm")).toBe(false);
+  expect(hasActiveRequest({ ...snapshot, thread: [{ ...request, botId: "pm" }] }, "pm")).toBe(true);
 });
 
 test("without a roster, silent agent turns settle without an assistant placeholder", () => {

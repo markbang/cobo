@@ -1,9 +1,10 @@
 import type { NotificationItem, Preferences } from "@cobo/protocol";
 import { BotAvatar, Button, Toggle } from "@cobo/ui";
 import { Bell, Check, LogOut, Users } from "lucide-react";
-import { useEffect, useId, useLayoutEffect, useRef } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { useAction, useCobo } from "./connection";
 import { Decision } from "./interactions";
+import { hasActiveRequest } from "./team-model";
 import "./panels.css";
 
 export function Owner({ botId = "cos", only = false }: { botId?: string; only?: boolean }) {
@@ -142,8 +143,54 @@ export function Feed() {
   );
 }
 
+function ResetContext() {
+  const { snapshot, botId, t, resetContext } = useCobo();
+  const { run, busy, error } = useAction();
+  const [done, setDone] = useState(false);
+  const id = useId();
+  const active = hasActiveRequest(snapshot!, botId);
+  useEffect(() => {
+    if (!done) return;
+    const timer = setTimeout(() => setDone(false), 4000);
+    return () => clearTimeout(timer);
+  }, [done]);
+  function message() {
+    if (error)
+      return t("未能确认重置结果，请刷新后重试。", "Couldn’t confirm reset. Refresh and retry.");
+    if (busy) return t("正在重置…", "Resetting…");
+    if (done) return t("上下文已重置。", "Context reset.");
+    if (active) return t("请等当前回复结束后再重置。", "Wait for the current reply to finish.");
+    return t("保留聊天记录、记忆和进行中的任务。", "Keeps chat history, memory and ongoing tasks.");
+  }
+  return (
+    <div className="panel-context">
+      <div className="row">
+        <div id={id}>
+          <Owner botId={botId} />
+        </div>
+        <Button
+          tone="soft"
+          aria-describedby={`${id} ${id}-hint`}
+          aria-busy={busy}
+          pendingAnnouncement=""
+          disabled={active || busy || done}
+          focusableWhenDisabled
+          onClick={async () => {
+            if (await run(resetContext)) setDone(true);
+          }}
+        >
+          {t("重置上下文", "Reset context")}
+        </Button>
+      </div>
+      <p className="muted" id={`${id}-hint`} role={error ? "alert" : "status"}>
+        {message()}
+      </p>
+    </div>
+  );
+}
+
 export function Settings() {
-  const { snapshot, t, agentAllowed, revokeAgent } = useCobo();
+  const { snapshot, t, botId, agentAllowed, revokeAgent } = useCobo();
   const { api, run, busy, error } = useAction();
   const { displayName, preferences } = snapshot!.viewer;
   const change = (patch: Partial<Preferences>) => run(() => api.updatePreferences(patch));
@@ -179,6 +226,7 @@ export function Settings() {
       </label>
       {snapshot!.agent && (
         <>
+          {agentAllowed && <ResetContext key={botId} />}
           <p className="muted">
             {t(
               "成员共用你的工作区，可以互相派活。对话后，成员会整理长期偏好。记忆按角色区分，并非独立存储。你可以在「记忆」里查看、修改或忘记。",

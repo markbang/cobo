@@ -63,15 +63,17 @@ export function useConnection() {
       // Private browsing may limit consent to this tab.
     }
   }
+  function approved() {
+    if (!consentKey) return false;
+    try {
+      return localStorage.getItem(consentKey) === "yes";
+    } catch {
+      return allowed === consentKey;
+    }
+  }
   function consent() {
     if (!consentKey) return;
-    let approved = allowed === consentKey;
-    try {
-      approved = localStorage.getItem(consentKey) === "yes";
-    } catch {
-      // Storage-disabled tabs can only reuse their own in-memory choice.
-    }
-    if (!approved) {
+    if (!approved()) {
       if (
         !window.confirm(
           t(
@@ -149,6 +151,13 @@ export function useConnection() {
     api,
     agentAllowed: !!consentKey && consentKey === allowed,
     revokeAgent: () => rememberConsent(false),
+    resetContext() {
+      if (!approved()) {
+        setAllowed(undefined);
+        throw new Cancelled();
+      }
+      return api.resetContext(botId, snapshot!.viewer.id);
+    },
     sendMessage: (input: SendMessage) => api.sendMessage(input, consent()),
     interact: (input: InteractionAction) => api.interact(input, consent()),
     createLoop: (input: CreateLoop) => api.createLoop(input, consent()),
