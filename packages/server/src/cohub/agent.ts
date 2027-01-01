@@ -190,10 +190,16 @@ async function probe(client: CohubClient, space: Space) {
     (command && command.exitCode !== 0)
   )
     fail("unavailable");
+  if (
+    !command ||
+    ("ok" in command && command.ok !== true) ||
+    ("truncated" in command && command.truncated !== false) ||
+    ("outputTruncated" in command && command.outputTruncated !== false)
+  )
+    return false;
+  const output = "output" in command ? command.output : "stdout" in command ? command.stdout : null;
   return (
-    command !== null &&
-    "stdout" in command &&
-    typeof command.stdout === "string" &&
-    command.stdout.trim() === deltaMarker
+    (output === deltaMarker || output === `${deltaMarker}\n`) &&
+    (!("stdout" in command) || command.stdout === output)
   );
 }

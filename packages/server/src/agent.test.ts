@@ -47,6 +47,7 @@ function fixture() {
     filename: "",
     response: "[file]",
     probeOutput: "",
+    probeResult: undefined as Record<string, unknown> | undefined,
     mount: { id: "mounted", updatedAt: null as string | null },
     writes: [] as string[],
     sessions: 0,
@@ -183,10 +184,15 @@ function fixture() {
             id: `check-${userUuid}`,
             spaceId,
             status: "completed",
-            result: {
+            result: observed.probeResult ?? {
+              ok: fault !== "probe",
+              output: observed.probeOutput,
+              content: [],
               exitCode: fault === "probe" ? 1 : 0,
-              stderr: "private output",
-              stdout: observed.probeOutput,
+              truncated: false,
+              durationMs: 12,
+              termination: null,
+              outputTruncated: false,
             },
           },
         });
@@ -647,7 +653,11 @@ test("failed probes log only a fixed category without changing the public error"
   const submit = () => alice.sendMessage({ text: "private message" }, initial.viewer.id);
   const log = spyOn(console, "error").mockImplementation(() => {});
   try {
-    observed.fault = "probe";
+    observed.probeResult = {
+      exitCode: 1,
+      output: "cobo-context-delta-v1\n",
+      stderr: "private output",
+    };
     await expect(submit()).rejects.toMatchObject({
       status: 503,
       code: "unavailable",
@@ -655,6 +665,7 @@ test("failed probes log only a fixed category without changing the public error"
     });
     expect(log.mock.calls).toEqual([["cobo.agent_preflight_failed", "setup"]]);
     log.mockClear();
+    observed.probeResult = undefined;
     observed.fault = "probe-denied";
     await expect(submit()).rejects.toMatchObject({ status: 403, code: "forbidden" });
     expect(log.mock.calls).toEqual([["cobo.agent_preflight_failed", "setup"]]);
@@ -811,6 +822,51 @@ test("delta requires a verified Mod and a warm accepted context, isolated per us
   expect(await ask(next.alice)).not.toHaveProperty("bot");
   observed.probeOutput = "";
   expect((await ask(next.alice)).bot.slug).toBe("cos");
+});
+
+test("SDK command output and legacy stdout require exact, complete and consistent delta evidence", async () => {
+  const { start, observed } = fixture();
+  const { alice } = start();
+  const owner = (await alice.workbench()).viewer.id;
+  const marker = "cobo-context-delta-v1";
+  observed.fault = "chat";
+  observed.probeOutput = `${marker}\n`;
+  async function full() {
+    const state = await finish(alice, await alice.sendMessage({ text: "Next?" }, owner));
+    expect(state.thread.at(-1)?.status).toBe("complete");
+    return "bot" in JSON.parse(observed.prompts.at(-1)!.content[0].text);
+  }
+  expect(await full()).toBeTrue();
+  expect(await full()).toBeFalse();
+  for (const evidence of [
+    { output: marker },
+    { stdout: marker, stderr: "private output" },
+    { stdout: `${marker}\n` },
+    { output: marker, stdout: marker },
+  ]) {
+    observed.probeResult = { exitCode: 0, ...evidence };
+    expect(await full()).toBeFalse();
+  }
+  for (const evidence of [
+    { stderr: marker },
+    { output: ` ${marker}` },
+    { output: `${marker}\n\n` },
+    { stdout: `${marker}\r\n` },
+    { stdout: `${marker} ` },
+    { output: `${marker}\n`, stdout: marker },
+    { output: marker, stdout: "" },
+    { output: null, stdout: marker },
+    { output: marker, stdout: [marker] },
+    { output: marker, truncated: true },
+    { output: marker, outputTruncated: true },
+    { stdout: marker, ok: false },
+    { output: marker, exitCode: undefined },
+  ]) {
+    observed.probeResult = { exitCode: 0, ...evidence };
+    expect(await full()).toBeTrue();
+    observed.probeResult = undefined;
+    expect(await full()).toBeTrue();
+  }
 });
 
 test("accepted failures can seed a delta but hashed user turns never offer file retry, even after recovery", async () => {
