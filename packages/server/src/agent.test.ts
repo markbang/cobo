@@ -10,7 +10,7 @@ import { coreMemory } from "./agent-memory";
 import { findUser, registerUser } from "./auth/users";
 import { assistants, bots, messages } from "./db";
 import { createApiRuntime } from "./index";
-import { agentTask, digest, forBot } from "./team";
+import { botProfiles, digest, forBot } from "./team";
 import { addMessage } from "./thread";
 
 const env = {
@@ -77,6 +77,7 @@ function fixture() {
               : document,
     );
   }
+  const managedFile = /^(?:memory\/cobo\.json|bots\/[a-z0-9-]+\/(?:memory\/cobo\.json|ROLE\.md))$/;
   const notes = new Map<string, { content: string; mtimeMs: number; size: number }>();
   const upstream = Bun.serve({
     hostname: "127.0.0.1",
@@ -99,8 +100,7 @@ function fixture() {
         const files = [],
           errors = [];
         for (const name of body.paths) {
-          if (!/^(?:bots\/[a-z0-9-]+\/)?memory\/cobo\.json$/.test(name))
-            observed.unexpected.push(name);
+          if (!managedFile.test(name)) observed.unexpected.push(name);
           const note = notes.get(`${spaceId}/${name}`);
           if (note) files.push({ path: name, encoding: "utf-8", ...note });
           else
@@ -185,13 +185,13 @@ function fixture() {
       if (path === `${root}/fs/file`) {
         const write = req.method === "PUT" ? await req.json() : null;
         const name = write?.path ?? params.get("path");
-        if (!/^(?:bots\/[a-z0-9-]+\/)?memory\/cobo\.json$/.test(name))
-          observed.unexpected.push(name);
+        if (!managedFile.test(name)) observed.unexpected.push(name);
         const key = `${spaceId}/${name}`;
         const old = notes.get(key);
         if (write) {
           if (old?.mtimeMs !== write.expected?.mtimeMs || old?.size !== write.expected?.size)
             return json({ code: "version_conflict" }, { status: 409 });
+          if (fault === "dropped-role" && name.endsWith("/ROLE.md")) return json({ ok: true });
           notes.set(key, {
             content: write.content,
             size: Buffer.byteLength(write.content),
@@ -407,11 +407,22 @@ function fixture() {
     const historical = (text: string, botId = "pm") =>
       service.run(principals.get("alice")!, (workspace) => {
         const ctx = forBot(workspace, botId);
-        const input = agentTask(ctx, text, coreMemory(ctx));
-        const source = JSON.stringify({ ...JSON.parse(input.text), delivery: undefined });
+        const { slug, name, role, instructions, antiJobs } = botProfiles(
+          db,
+          ctx.userId,
+          "agent",
+        ).find((member) => member.slug === botId)!;
+        const outputDir = `bots/${slug}/deliverables/${crypto.randomUUID()}`;
+        const memory = coreMemory(ctx);
+        const source = JSON.stringify({
+          bot: { slug, name, role, instructions, antiJobs },
+          task: text,
+          outputDir,
+          memory: memory.shared.length || memory.personal.length ? memory : undefined,
+        });
         observed.prompts.push({ sessionId: ctx.mainSessionId, content: [{ text: source }] });
         const id = `private-turn-${observed.prompts.length}`;
-        writeTarget(`${input.outputDir}/${observed.filename || `${botId}-inbox.md`}`);
+        writeTarget(`${outputDir}/${observed.filename || `${botId}-inbox.md`}`);
         addMessage(ctx, "user", [{ type: "markdown", text }], id);
         const item = addMessage(ctx, "assistant", [], id);
         db.update(messages)
@@ -436,7 +447,7 @@ function fixture() {
       },
     };
   }
-  return { start, observed, files };
+  return { start, observed, files, notes };
 }
 
 async function finish(client: CoboClient, initial: WorkbenchSnapshot) {
@@ -609,7 +620,7 @@ test("failed probes log only a fixed category without changing the public error"
 });
 
 test("one read-only mount serves PM, CoS and later teammates; only verified bytes reach their owner", async () => {
-  const { start, observed, files } = fixture();
+  const { start, observed, files, notes } = fixture();
   const { alice, bob, db, historical } = start();
   const initial = await alice.workbench();
   expect(initial.bots?.[1].starters[0]).not.toContain("Markdown");
@@ -627,6 +638,9 @@ test("one read-only mount serves PM, CoS and later teammates; only verified byte
       });
     const bot = (await alice.workbench()).bots!.find((item) => item.slug === botId)!;
     expect(bot.starters[0]).not.toContain("Markdown");
+    const rolePath = `bots/${botId}/ROLE.md`;
+    const roleFile = () => notes.get(`personal-alice/${rolePath}`)!.content;
+    if (botId === "pm" || botId === "editor") expect(roleFile()).toContain(bot.instructions);
     const text = bot.starters.at(-1)!;
     expect(text).toContain("Markdown");
     const state = await finish(alice, await alice.sendMessage({ text, botId }, viewer.id));
@@ -642,13 +656,17 @@ test("one read-only mount serves PM, CoS and later teammates; only verified byte
     expect(prompt).not.toHaveProperty("systemPrompt");
     expect(prompt).not.toHaveProperty("env");
     const task = JSON.parse(prompt.content[0].text);
-    expect(task).toMatchObject({
-      bot: { slug: botId, instructions: bot.instructions, antiJobs: bot.antiJobs },
-      task: text,
+    for (const field of [bot.name, bot.role, bot.instructions, bot.antiJobs])
+      expect(roleFile()).toContain(JSON.stringify(field).slice(1, -1));
+    expect(task).toEqual({
       delivery: "cli",
+      bot: { slug: botId, name: bot.name },
+      rolePath,
+      roleVersion: digest(roleFile()),
+      statePath: `bots/${botId}/STATE.md`,
+      task: text,
+      outputDir: expect.stringMatching(new RegExp(`^bots/${botId}/deliverables/[a-f0-9-]{36}$`)),
     });
-    expect(task).not.toHaveProperty("deliveryPath");
-    expect(task.outputDir).toMatch(new RegExp(`^bots/${botId}/deliverables/[a-f0-9-]{36}$`));
     expect(JSON.stringify(state)).not.toMatch(
       /RAW OUTPUT|personal-alice|private-turn|deliverables\/|untrusted/,
     );
@@ -706,6 +724,28 @@ test("one read-only mount serves PM, CoS and later teammates; only verified byte
     expect(pass).toMatchObject({ mode: "agent", accessMode: "read_only", harness: "cohub" });
     expect(pass.content[0].text).toStartWith("Memory pass:");
   }
+});
+
+test("preflight requires a verified member role and versions local additions without changing chats", async () => {
+  const { start, observed, notes } = fixture();
+  const { alice } = start();
+  const owner = (await alice.workbench()).viewer.id;
+  const send = () => alice.sendMessage({ text: "Next?" }, owner);
+  observed.fault = "dropped-role";
+  await expect(send()).rejects.toThrow();
+  expect(observed.prompts).toBeEmpty();
+  observed.fault = "chat";
+  await finish(alice, await send());
+  const role = notes.get("personal-alice/bots/cos/ROLE.md")!;
+  const edit = `${role.content}\nUse plain language.\n`;
+  Object.assign(role, { content: edit, size: Buffer.byteLength(edit), mtimeMs: role.mtimeMs + 1 });
+  await finish(alice, await send());
+  const [first, next] = observed.prompts;
+  expect(next.sessionId).toBe(first.sessionId);
+  expect(notes.get("personal-alice/bots/cos/ROLE.md")!.content).toBe(edit);
+  expect(JSON.parse(first.content[0].text).roleVersion).not.toBe(digest(edit));
+  expect(JSON.parse(next.content[0].text).roleVersion).toBe(digest(edit));
+  expect(next.content[0].text).not.toContain("Use plain language");
 });
 
 test("a public brand survives the task but neither agent notes nor automatic writes reach the user", async () => {
