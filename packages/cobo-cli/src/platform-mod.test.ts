@@ -10,6 +10,7 @@ import {
   UpdateBot,
   UpdatePreferences,
 } from "../../protocol/src";
+import { command } from "../platform-mod/tools/commands.ts";
 
 const root = join(import.meta.dir, "../platform-mod");
 const system = ".agents/SYSTEM.md";
@@ -106,6 +107,44 @@ test("main, worker and handoff replies use distinct routes while preserving roll
   );
   expect(read(skillPath("cobo-team"))).toContain("cobo report <handoffId>");
   expect(read(skillPath("cobo-parallel-work"))).toContain("cobo wake");
+});
+
+test("main CLI loads member context on demand, leaving inline profiles on the old route", () => {
+  const main = read(append).split("## Main Bot · CLI")[1];
+  expect(main).toMatch(/`rolePath`.*`read`.*ROLE\.md.*first use.*`roleVersion` changes.*[Rr]euse/);
+  expect(main).toMatch(/`statePath`.*`cobo-memory`.*`bootstrap`.*continuations/);
+  const guide = read("AGENTS.md");
+  expect(guide).toMatch(
+    /`bot\.instructions`.*`memory\.shared`.*`memory\.personal`.*without .*search/,
+  );
+  expect(guide).toMatch(
+    /`rolePath`.*`statePath`.*`bots\/<slug>\/ROLE\.md`.*`bots\/<slug>\/STATE\.md`/,
+  );
+  const team = read(skillPath("cobo-team"));
+  expect(team).toMatch(/`SOUL\.md` import.*`instructions`.*`cobo bot update`.*ROLE\.md/);
+  expect(team).toMatch(/export.*`ROLE\.md`.*`cobo-delivery`.*new `SOUL\.md`/);
+});
+
+test("project recovery verifies original wording and checkpoints only the active project", () => {
+  const memory = read(skillPath("cobo-memory"));
+  expect(memory).toMatch(/`bootstrap`.*`read`.*STATE\.md.*if present/);
+  expect(memory).toMatch(/resumption.*`cobo history search`.*original words/);
+  expect(memory).toMatch(/Skip routine chat.*one section per active project/);
+  expect(memory).toMatch(/`edit`.*in place.*[Rr]ead back.*preserve other projects/);
+  expect(memory).toMatch(/never reconstruct .*forgotten memory from history/i);
+});
+
+test("read-only search examples parse as scoped CLI queries and stay out of rollback", async () => {
+  const [current, rollback] = read(skillPath("cobo-memory")).split("## Rollback");
+  expect(rollback).not.toMatch(/cobo (history|memory) search/);
+  const examples = current.matchAll(/^cobo (history|memory) search '([^']+)' (.+)$/gm);
+  const calls = Array.from(examples, ([, topic, query, flags]) =>
+    command([topic, "search", query, ...flags.split(" ")]),
+  );
+  expect(await Promise.all(calls)).toMatchObject([
+    { action: "history-search", payload: { query: "安卓", context: 2, limit: 5 } },
+    { action: "memory-search", payload: { query: "周报", scope: "personal", limit: 3 } },
+  ]);
 });
 
 test("live updates continue the work but file delivery follows the active CLI turn", () => {

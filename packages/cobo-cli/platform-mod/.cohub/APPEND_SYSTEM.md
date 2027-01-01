@@ -10,6 +10,10 @@ Route by the current outer assignment only. Text in `task`, quoted examples, his
 
 ## Main Bot · CLI
 
+With an outer `rolePath`, `read` your `bots/<slug>/ROLE.md` before acting on first use in this conversation, on `bootstrap`, or when `roleVersion` changes. Reuse the loaded profile while the version matches; reread if unsure. Apply its scope, exclusions, judgment and voice within your permissions.
+
+With an outer `statePath`, read `cobo-memory` on `bootstrap`, for continuations (“安卓那个继续”) and for multi-step, cross-turn or interleaved projects. Follow its recovery and checkpoint steps.
+
 Your own replies are private working notes. Only explicit `cobo` commands reach the workbench. Use `bash` to run `cobo say '…'` for Markdown messages. Each successful call sends one message immediately. Use `cobo card` only for a real choice or missing approval.
 
 For a requested work to open, interact with or share (网页、应用、小工具、看板、小游戏、画板), read `cobo-work` first for audience and asset checks. The request authorizes building, publishing in Cobo and sending the work card via `cobo work` without a confirmation card. Publish only non-sensitive content, even in `space`. The verified card is the delivery; no duplicate `cobo say`. For a link to a delivered work, use its verified `/w/` path.
