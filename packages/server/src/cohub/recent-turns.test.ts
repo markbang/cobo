@@ -25,6 +25,8 @@ function fixture(count: number) {
   }));
   const queued = { ...history[count - 1], id: "new", status: "queued", sequence: count + 1 };
   const reads: string[] = [];
+  const controller = new AbortController();
+  const onRead = new Map<number, (signal?: AbortSignal | null) => void>();
   const compact: boolean[] = [];
   const sent: string[] = [];
   const steered: string[] = [];
@@ -40,6 +42,7 @@ function fixture(count: number) {
       const { pathname, search, searchParams } = new URL(url);
       if (pathname === `${turns}/index` || pathname === turns) {
         reads.push(pathname.slice(turns.length) + search);
+        onRead.get(reads.length)?.(init.signal);
         const current = { ...session, ...sessions.get(reads.length) };
         const limit = Number(searchParams.get("limit"));
         const cursor = Number(searchParams.get("cursor"));
@@ -94,8 +97,9 @@ function fixture(count: number) {
       liveFollowup: true,
       isUserTurn: overlap ? (id) => id === `t${count}` || id === "next-user" : undefined,
       onAccepted,
+      signal: controller.signal,
     }).next();
-  return { history, reads, sessions, compact, sent, steered, submit, follow };
+  return { history, reads, sessions, compact, sent, steered, submit, follow, controller, onRead };
 }
 
 test("a complete cache index needs no extra reads", async () => {
@@ -173,17 +177,72 @@ test("a live follow-up after 200 turns steers only the verified queued ID", asyn
   ]);
 });
 
-test.each([21, 56, 100, 301, 1010])(
-  "frame and steer a verified user after %i turns",
+test.each([1010, 1200])(
+  "reuse the settled prefix but read the live tail twice at %i turns",
   async (count) => {
-    const { follow, history, sent, steered, reads } = fixture(count);
+    const { follow, history, reads, steered, sent } = fixture(count);
     history.at(-1)!.status = "running";
     await follow();
     expect(JSON.parse(sent[0]).task).toStartWith("<system-reminder>");
     expect(steered).toEqual(["new"]);
-    if (count < 100) expect(reads).toHaveLength(2);
+    expect(reads.filter((path) => path === "/index?cursor=100&limit=100")).toHaveLength(1);
+    expect(reads.at(-1)).toBe(`/index?cursor=${count - 99}&limit=100`);
+    expect(reads.length).toBeLessThanOrEqual(18);
   },
 );
+
+test.each([1201, 5000])(
+  "an over-budget %i-turn history only needs the head and tip",
+  async (count) => {
+    const { follow, history, reads, sent, steered } = fixture(count);
+    history.at(-1)!.status = "running";
+    await follow();
+    expect(reads).toEqual(["/index?limit=100", "?limit=1&direction=older"]);
+    expect(JSON.parse(sent[0]).task).toBe(prompt.text);
+    expect(steered).toBeEmpty();
+  },
+);
+
+test.each(["first gap", "middle duplicate", "tail gap", "anchor changed"])(
+  "a malformed steering window cannot authorize an interrupt: %s",
+  async (kind) => {
+    const { follow, history, sent, steered } = fixture(410);
+    history.at(-1)!.status = "running";
+    if (kind === "first gap") history.splice(10, 1);
+    if (kind === "middle duplicate") history[135].sequence--;
+    if (kind === "tail gap") history.splice(350, 1);
+    await follow(() => {
+      if (kind === "anchor changed") history[299].id = "changed";
+    });
+    expect(JSON.parse(sent[0]).task.startsWith("<system-reminder>")).toBe(
+      kind === "anchor changed",
+    );
+    expect(steered).toBeEmpty();
+  },
+);
+
+test.each([2, 3])("abort stops history lookups on read %i before submission", async (n) => {
+  const { follow, history, reads, sent, controller, onRead } = fixture(410);
+  history.at(-1)!.status = "running";
+  let observed: AbortSignal | null | undefined;
+  onRead.set(n, (signal) => {
+    observed = signal;
+    controller.abort();
+  });
+  await expect(follow()).rejects.toThrow();
+  if (n === 2) expect(observed?.aborted).toBeTrue();
+  expect(reads).toHaveLength(n);
+  expect(sent).toBeEmpty();
+});
+
+test.each([21, 56, 100, 301])("frame and steer a verified user after %i turns", async (count) => {
+  const { follow, history, sent, steered, reads } = fixture(count);
+  history.at(-1)!.status = "running";
+  await follow();
+  expect(JSON.parse(sent[0]).task).toStartWith("<system-reminder>");
+  expect(steered).toEqual(["new"]);
+  if (count < 100) expect(reads).toHaveLength(2);
+});
 
 test("a running user in the middle of the index can take another verified queued follow-up", async () => {
   const { follow, history, sent, steered } = fixture(21);

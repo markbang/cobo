@@ -7,13 +7,12 @@ import {
   type SessionTurnRecord,
   type SessionTurnResponse,
 } from "@neta-art/cohub";
-import { cacheFromIndex, recentTurnIndex } from "./prompt-cache";
+import { cacheFromIndex, nativeTurnIndex } from "./prompt-cache";
 import { compactionFailure, MainSessionFault, rejectedSession } from "./session-fault";
 import { sourceText } from "./stream";
 import type { Prompt, Reply, Steering } from "./types";
 
 type Space = ReturnType<CohubClient["space"]>;
-const steerWindow = 100;
 const agent = { mode: "agent", harness: "cohub", accessMode: "full_access" } as const;
 export const nativeDefaults = {
   ...agent,
@@ -112,12 +111,9 @@ export async function submitNative(
   signal?.throwIfAborted();
   if (input.chatSystem !== undefined) throw new Error("Native agent required");
   const follow = input.liveFollowup && input.task && input.outputDir && input.isUserTurn;
-  const index = await recentTurnIndex(space.session(sessionId), {
-    limit: follow ? steerWindow : 10,
-    owner: user,
-    skipActive: !follow,
-    signal,
-  }).catch(rejectedSession);
+  const target = space.session(sessionId);
+  const read = nativeTurnIndex(target, user, !!follow, signal);
+  const index = await read().catch(rejectedSession);
   const cache = index && (await cacheFromIndex(client, index, true));
   signal?.throwIfAborted();
   // The queued turn's text is immutable. Use the cache snapshot, then recheck before steering.
@@ -152,7 +148,18 @@ export async function submitNative(
     active && (active.id !== activeId || (active.status && active.status !== "running"))
       ? undefined
       : activeId;
-  return { turnId: turn.id, status: turn.status, text, steerFrom };
+  async function steerQueued() {
+    const latest = await read(true);
+    signal?.throwIfAborted();
+    if (latest && activeUserTurn(latest, user, input, turn.id) === steerFrom)
+      await target.steerTurn(turn.id);
+  }
+  return {
+    turnId: turn.id,
+    status: turn.status,
+    text,
+    steerQueued: steerFrom && turn.status === "queued" ? steerQueued : undefined,
+  };
 }
 
 type ExpectedTurn = { text: string; status: SessionTurnRecord["status"] };
@@ -300,24 +307,6 @@ function activeUserTurn(
   return verified ? active[0].id : undefined;
 }
 
-async function steerUserFollowup(
-  space: Space,
-  user: string,
-  input: Prompt,
-  turnId: string,
-  steerFrom: string,
-) {
-  const target = space.session(input.sessionId);
-  const index = await recentTurnIndex(target, {
-    limit: steerWindow,
-    owner: user,
-    signal: input.signal,
-  });
-  input.signal?.throwIfAborted();
-  if (index && activeUserTurn(index, user, input, turnId) === steerFrom)
-    await target.steerTurn(turnId);
-}
-
 export async function* privateStream(
   client: CohubClient,
   space: Space,
@@ -331,7 +320,7 @@ export async function* privateStream(
   if (outputDir !== undefined && (!outputDir || (await space.files.stat(outputDir, { signal }))))
     throw new Error("Invalid delivery target");
   const request = { ...input, signal };
-  const { turnId, status, text, steerFrom } = await submitNative(
+  const { turnId, status, text, steerQueued } = await submitNative(
     client,
     space,
     user,
@@ -339,10 +328,8 @@ export async function* privateStream(
     true,
   );
   input.onAccepted?.(turnId);
-  if (steerFrom && status === "queued") {
-    // Steering is best effort: the accepted prompt may already have become its own turn.
-    await steerUserFollowup(space, user, request, turnId, steerFrom).catch(() => {});
-  }
+  // Steering is best effort: the accepted prompt may already have become its own turn.
+  await steerQueued?.().catch(() => {});
   const root = await completedNativeTurn(
     space,
     user,
