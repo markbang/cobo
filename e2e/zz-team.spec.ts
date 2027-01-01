@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { expect, test as base, type Locator, type Page } from "@playwright/test";
+import { expect, test as base, type Locator, type Page, type Response } from "@playwright/test";
 import type { WorkbenchSnapshot } from "../packages/protocol/src";
 
 const internal =
@@ -79,6 +79,7 @@ async function capture(page: Page, name: string) {
       .locator("html, .scroll, dialog[open], dialog[open] .drawer-content")
       .evaluateAll((nodes) => nodes.every((node) => node.scrollWidth === node.clientWidth)),
   ).toBe(true);
+  await page.evaluate(() => document.fonts.ready);
   await page.screenshot({ path: test.info().outputPath(`${name}.png`), animations: "disabled" });
 }
 
@@ -161,18 +162,27 @@ async function send(page: Page, text: string) {
   ).toBeVisible();
 }
 
-async function checkDeliverables(page: Page, job: Locator, spec: string) {
-  const [preview] = await Promise.all([
-    page.waitForResponse(/\/preview\?/),
-    button(job, `预览 ${spec}`).click(),
-  ]);
+type Delivery = { name: string; href: string };
+
+async function openDelivery(page: Page, root: Locator, { name, href }: Delivery) {
+  const open = button(root, `打开 ${name}`);
+  await expect(open).toBeVisible();
+  await open.click();
+  const drawer = page.getByRole("dialog", { name, exact: true });
+  const download = drawer.getByRole("link", { name: "下载" });
+  await expect(download).toBeVisible();
+  await expect(download).toHaveAttribute("href", href);
+  await expect(drawer.locator(".artifact-contents > :is(.prose, pre, iframe)")).toBeVisible();
+  return drawer;
+}
+
+async function checkDeliverables(page: Page, job: Locator, spec: Delivery, preview: Response) {
   expect(preview.headers()["x-cobo-preview"]).toBe("markdown");
-  const inline = job.getByRole("region", { name: `预览 ${spec}` });
+  const inline = job.getByRole("region", { name: `预览 ${spec.name}` });
+  await inline.scrollIntoViewIfNeeded();
   await expect(inline.getByRole("heading", { name: "反馈箱产品规格" })).toBeInViewport();
   await capture(page, "desktop-zh-light-inline");
-  const open = button(job, `打开 ${spec}`);
-  await open.click();
-  const drawer = page.getByRole("dialog", { name: spec });
+  const drawer = await openDelivery(page, job, spec);
   await expect(drawer.getByRole("heading", { name: "里程碑与验收标准" })).toBeVisible();
   await expect(drawer).toContainText("只有一人成功");
   await capture(page, "desktop-zh-light-spec");
@@ -180,16 +190,17 @@ async function checkDeliverables(page: Page, job: Locator, spec: string) {
     page.waitForEvent("download"),
     drawer.getByRole("link", { name: "下载" }).click(),
   ]);
-  expect(download.suggestedFilename()).toBe(spec);
+  expect(download.suggestedFilename()).toBe(spec.name);
   expect(await readFile(await download.path())).toEqual(await preview.body());
   await page.keyboard.press("Escape");
-  await expect(open).toBeFocused();
-  await button(job, `收起 ${spec}`).click();
-  await button(job, "预览 验收清单.csv").click();
+  await expect(button(job, `打开 ${spec.name}`)).toBeFocused();
+  await expect(inline).toBeInViewport();
+  await expect(button(job, `收起 ${spec.name}`)).toHaveCount(0);
+  await button(job, "打开 验收清单.csv").scrollIntoViewIfNeeded();
   await expect(job.getByRole("region", { name: "预览 验收清单.csv" })).toContainText(
     "只有一人成功",
   );
-  await button(job, "预览 里程碑.html").click();
+  await button(job, "打开 里程碑.html").scrollIntoViewIfNeeded();
   const milestones = job.frameLocator("iframe");
   await expect(milestones.getByRole("heading", { level: 2 })).toHaveCount(3);
 }
@@ -208,7 +219,8 @@ test("CoS hands off a spec and the inbox answers PM on the original card", async
   const toggle = button(job, "CoS → PM · 已回报");
   await expect(toggle).toHaveAttribute("aria-expanded", "false");
   await expect(main.getByRole("article").last()).toContainText("建议反馈箱先只在站内显示结果");
-  await expect(button(job, `预览 ${spec}`)).toHaveCount(0);
+  await expect(button(job, `打开 ${spec}`)).toHaveCount(0);
+  await expect(job.getByRole("region", { name: `预览 ${spec}` })).toHaveCount(0);
   await expect(main.getByRole("heading", { name: question })).toHaveCount(0);
   await expect(button(main, option)).toHaveCount(0);
   await expect(main.getByRole("article").filter({ hasText: "反馈箱首版先解决" })).toHaveCount(0);
@@ -232,30 +244,70 @@ test("CoS hands off a spec and the inbox answers PM on the original card", async
   );
   expect(fresh).toMatchObject([{ title: question, botId: "pm", status: "pending" }]);
   const [{ id, messageId, blockId }] = fresh;
+  const deliveries = files.map((file) => {
+    for (const message of state.thread) {
+      if (message.botId !== "pm" || message.role !== "assistant") continue;
+      for (const part of message.parts) {
+        if (
+          part.type !== "interaction" ||
+          part.spec.component.kind !== "artifact" ||
+          part.spec.component.artifactId !== file.id
+        )
+          continue;
+        const query = new URLSearchParams({ messageId: message.id, blockId: part.blockId });
+        return { name: file.name, href: `/api/artifacts/${file.id}?${query}` };
+      }
+    }
+    throw new Error(`Missing PM origin for ${file.name}`);
+  });
+  const doc = deliveries.find((item) => item.name === spec)!;
+  const preview = page.waitForResponse(doc.href.replace("?", "/preview?"));
   await toggle.click();
   await expect(toggle).toHaveAttribute("aria-expanded", "true");
   await expect(job.getByText(transfer.report!, { exact: true })).toBeVisible();
   await job.scrollIntoViewIfNeeded();
+  await expect(job.getByRole("region", { name: "预览 验收清单.csv" })).toContainText(
+    "只有一人成功",
+  );
+  await expect(job.frameLocator("iframe").getByRole("heading", { level: 2 })).toHaveCount(3);
   await capture(page, "desktop-zh-light-handoff");
-  const links = files.map((file) => `a[href^="/api/artifacts/${file.id}?"]`);
-  for (const selector of links) await expect(job.locator(selector)).toHaveCount(1);
-  await checkDeliverables(page, job, spec);
+  await button(job, `打开 ${spec}`).scrollIntoViewIfNeeded();
+  await checkDeliverables(page, job, doc, await preview);
+  for (const file of deliveries) {
+    if (file === doc) continue;
+    const drawer = await openDelivery(page, job, file);
+    await button(drawer, "关闭").click();
+    await expect(button(job, `打开 ${file.name}`)).toBeFocused();
+  }
   await button(job, "查看 PM 的对话").click();
   await expect(main.getByRole("heading", { name: question }).last()).toBeVisible();
   const articles = main.getByRole("article");
-  for (const selector of links) await expect(articles.locator(selector)).toBeVisible();
+  for (const file of deliveries) {
+    const drawer = await openDelivery(page, articles, file);
+    await button(drawer, "关闭").click();
+    await expect(button(articles, `打开 ${file.name}`)).toBeFocused();
+  }
   await expect(articles.filter({ hasText: "反馈箱首版先解决" }).last()).toBeVisible();
   await capture(page, "desktop-zh-light-source");
   await choose(page, "CoS");
-  for (const selector of links) await expect(articles.locator(selector)).toHaveCount(0);
+  for (const file of files) {
+    await expect(button(articles, `打开 ${file.name}`)).toHaveCount(0);
+    await expect(articles.locator(`a[href^="/api/artifacts/${file.id}?"]`)).toHaveCount(0);
+  }
   await button(page, "交付物").click();
   const library = page.getByRole("dialog", { name: "交付物" });
-  for (const selector of links) await expect(library.locator(selector)).toHaveCount(0);
+  for (const file of files) {
+    await expect(button(library, `打开 ${file.name}`)).toHaveCount(0);
+    await expect(library.locator(`a[href^="/api/artifacts/${file.id}?"]`)).toHaveCount(0);
+  }
   await library.getByRole("radio", { name: "全部" }).check();
-  for (const selector of links)
-    await expect(
-      library.getByRole("article").filter({ has: page.locator(selector) }),
-    ).toContainText("PM");
+  for (const file of deliveries) {
+    const card = library.getByRole("article", { name: file.name, exact: true });
+    await expect(card).toContainText("PM");
+    const drawer = await openDelivery(page, card, file);
+    await button(drawer, "关闭").click();
+    await expect(button(card, `打开 ${file.name}`)).toBeFocused();
+  }
   await button(library, "关闭").click();
 
   await page.getByRole("button", { name: /^待拍板 / }).click();
@@ -407,6 +459,7 @@ test.describe("phone", () => {
   test("the English team picker has full touch targets and returns to the selected draft", async ({
     page,
   }) => {
+    await button(page, "切换成员，当前 CoS").tap();
     await button(page, "设置").tap();
     await page.getByRole("combobox", { name: "语言" }).selectOption("en");
     await button(page, "Close").tap();
@@ -427,6 +480,20 @@ test.describe("phone", () => {
     expect(sizes.length).toBeGreaterThanOrEqual(12);
     expect(Math.min(...sizes)).toBeGreaterThanOrEqual(44);
     await capture(page, "phone-en-dark-team");
+    const menu = page.getByRole("dialog", { name: "Team", exact: true });
+    const rect = (await menu.boundingBox())!;
+    expect(rect.x).toBe(0);
+    expect(rect.y).toBe(0);
+    expect(rect.height).toBe(844);
+    expect(rect.width).toBeGreaterThan(260);
+    expect(390 - rect.width).toBeGreaterThanOrEqual(44);
+    await expect(page.locator(".mast .cobo-mark")).toBeInViewport({ ratio: 1 });
+    await expect(picker).toHaveAttribute("aria-expanded", "true");
+    await page.touchscreen.tap(375, 400);
+    await expect(menu).toBeHidden();
+    await expect(picker).toHaveAttribute("aria-expanded", "false");
+    await expect(picker).toBeFocused();
+    await picker.tap();
     await choose(page, "PM");
     await expect(compose(page)).toHaveValue("");
     await capture(page, "phone-en-dark-pm");
@@ -443,6 +510,7 @@ test.describe("phone", () => {
     await picker.tap();
     await choose(page, "CoS");
     await expect(compose(page)).toHaveValue("Review my priorities");
+    await picker.tap();
     await button(page, "Settings").tap();
     await page.getByRole("combobox", { name: "Language" }).selectOption("zh-CN");
     await button(page, "关闭").tap();
@@ -453,5 +521,62 @@ test.describe("phone", () => {
     await expect(
       page.getByRole("main").getByText("What can wait until after the pilot? · Votes").last(),
     ).toBeVisible();
+  });
+
+  test("a long teammate name fits the single row and a short screen keeps navigation usable", async ({
+    page,
+  }) => {
+    const name = "跨团队产品需求与体验验收负责人".repeat(3);
+    const slug = `qa-${randomUUID().slice(0, 8)}`;
+    await button(page, "切换成员，当前 CoS").tap();
+    await button(page, "新建成员").tap();
+    const form = page.getByRole("form", { name: "新建成员" });
+    await expect(form.locator("p, [aria-describedby]")).toHaveCount(0);
+    for (const [label, text] of [
+      ["名称", name],
+      ["成员标识", slug],
+      ["一句话角色", "验收负责人"],
+      ["工作指令", "核对上线标准。"],
+      ["反职责", "不发布。"],
+    ]) {
+      await form.getByRole("textbox", { name: label }).fill(text);
+    }
+    await button(form, "创建").tap();
+    const details = button(page, `成员详情 · ${name}`);
+    await expect(details).toBeVisible();
+    for (const [width, height] of [
+      [390, 844],
+      [320, 340],
+    ]) {
+      await page.setViewportSize({ width, height });
+      await compose(page).fill("检查移动端");
+      await expect(compose(page)).toBeFocused();
+      await expect(page.locator(".composer")).toBeInViewport({ ratio: 1 });
+      await expect(page.locator(".dock:visible")).toBeInViewport({ ratio: 1 });
+      await expect(details).toBeInViewport({ ratio: 1 });
+      await expect(details.locator("bdi")).toHaveCSS("text-overflow", "ellipsis");
+      const menu = button(page, `切换成员，当前 ${name}`);
+      const left = (await menu.boundingBox())!;
+      const middle = (await details.boundingBox())!;
+      const right = (await page.locator(".mast .cobo-mark").boundingBox())!;
+      expect(left.x + left.width).toBeLessThan(middle.x);
+      expect(middle.x + middle.width).toBeLessThan(right.x);
+      expect(middle.x + middle.width / 2).toBeCloseTo(width / 2, 0);
+      await capture(page, `phone-${width}-long`);
+      await details.tap();
+      const panel = page.getByRole("dialog", { name: "成员详情" });
+      await expect(panel.getByRole("heading", { name, exact: true })).toBeVisible();
+      await expect(button(panel, "关闭")).toBeInViewport({ ratio: 1 });
+      await capture(page, `phone-${width}-details`);
+      await button(panel, "关闭").tap();
+      await expect(details).toBeFocused();
+      await menu.tap();
+      await expect(button(page, name)).toHaveAttribute("aria-current", "page");
+      await button(page, "设置").tap();
+      await expect(button(page, "关闭")).toBeInViewport({ ratio: 1 });
+      await page.keyboard.press("Escape");
+      await expect(menu).toBeFocused();
+      await expect(compose(page)).toHaveValue("检查移动端");
+    }
   });
 });
