@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { expect, test as base, type Locator, type Page, type Response } from "@playwright/test";
+import { expect, type Locator, type Page, type Response } from "@playwright/test";
+import { test as base } from "./demo-locale";
 import type { WorkbenchSnapshot } from "../packages/protocol/src";
 
 const internal =

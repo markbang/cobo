@@ -1,6 +1,7 @@
 import { createHmac, randomUUID } from "node:crypto";
 import type { WebhookConfig, WorkbenchSnapshot } from "../packages/protocol/src";
-import { expect, test, type Page } from "@playwright/test";
+import { expect, type Page } from "@playwright/test";
+import { test } from "./demo-locale";
 
 const button = (page: Page, name: string) => page.getByRole("button", { name, exact: true });
 

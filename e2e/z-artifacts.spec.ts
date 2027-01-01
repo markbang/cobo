@@ -1,4 +1,5 @@
-import { expect, test, type Locator, type Page, type Response } from "@playwright/test";
+import { expect, type Locator, type Page, type Response } from "@playwright/test";
+import { test } from "./demo-locale";
 import { readFile } from "node:fs/promises";
 import type { WorkbenchSnapshot } from "../packages/protocol/src";
 

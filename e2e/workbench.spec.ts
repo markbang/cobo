@@ -1,4 +1,5 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, type Page } from "@playwright/test";
+import { test } from "./demo-locale";
 
 const desktop = { width: 1440, height: 900 };
 const phone = { width: 390, height: 844 };

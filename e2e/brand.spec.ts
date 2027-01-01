@@ -1,4 +1,5 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, type Page } from "@playwright/test";
+import { test } from "./demo-locale";
 import { checkIcons } from "./icons";
 
 async function checkMark(page: Page, region: string, name?: string) {
