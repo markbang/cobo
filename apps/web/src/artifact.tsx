@@ -33,51 +33,65 @@ function fileIcon(mime: string) {
   return FileCode;
 }
 
-function Unavailable() {
+function Unavailable({ excerpt }: { excerpt: boolean }) {
   const { t } = useCobo();
-  return <p role="alert">{t("无法预览", "Preview unavailable")}</p>;
+  return (
+    <div className="artifact-error">
+      <p role="alert">{t("无法预览", "Preview unavailable")}</p>
+      {excerpt && (
+        <span>
+          {t("打开", "Open")}
+          <ChevronRight size={16} aria-hidden="true" />
+        </span>
+      )}
+    </div>
+  );
 }
 
-class PreviewBoundary extends Component<{ children: ReactNode }> {
+class PreviewBoundary extends Component<{ children: ReactNode; onFailure: () => void }> {
   state = { failed: false };
   static getDerivedStateFromError() {
     return { failed: true };
   }
+  componentDidCatch() {
+    this.props.onFailure();
+  }
   render() {
-    return this.state.failed ? <Unavailable /> : this.props.children;
+    return this.state.failed ? null : this.props.children;
   }
 }
 
-function Picture({ blob, name }: { blob: Blob; name: string }) {
+function Picture({ blob, name, onFailure }: { blob: Blob; name: string; onFailure: () => void }) {
   const image = useRef<HTMLImageElement>(null);
-  const [failed, setFailed] = useState(false);
   useLayoutEffect(() => {
-    if (failed) return;
     const url = URL.createObjectURL(blob);
     image.current!.src = url;
     return () => URL.revokeObjectURL(url);
-  }, [blob, failed]);
-  if (failed) return <Unavailable />;
+  }, [blob]);
   return (
     <img
       ref={image}
       alt={name}
       onLoad={({ currentTarget }) => {
+        if (!currentTarget.naturalWidth || !currentTarget.naturalHeight) return onFailure();
         const ratio = currentTarget.naturalWidth / currentTarget.naturalHeight;
         currentTarget.style.setProperty("--image-ratio", String(ratio));
       }}
-      onError={() => setFailed(true)}
+      onError={onFailure}
     />
   );
 }
 
-function usePreview(input: ArtifactOpen, active: boolean, attempt: number) {
-  const { api, locale, snapshot } = useCobo();
-  const { theme } = snapshot!.viewer.preferences;
+function usePreview(input: ArtifactOpen, active: boolean) {
+  const { api } = useCobo();
   const { messageId, blockId, artifactId } = input;
   const [preview, setPreview] = useState<Preview | null>();
   useEffect(() => {
-    setPreview(undefined);
+    if (preview !== undefined) {
+      if (active) return;
+      const timer = setTimeout(() => setPreview(undefined), 400);
+      return () => clearTimeout(timer);
+    }
     if (!active) return;
     const controller = new AbortController();
     const { signal } = controller;
@@ -87,7 +101,7 @@ function usePreview(input: ArtifactOpen, active: boolean, attempt: number) {
           { type: "artifact.open", messageId, blockId, artifactId },
           signal,
         );
-        const result = await readPreview(response, signal, { locale, theme });
+        const result = await readPreview(response, signal);
         if (!signal.aborted) setPreview(result);
       } catch {
         if (!signal.aborted) setPreview(null);
@@ -95,20 +109,22 @@ function usePreview(input: ArtifactOpen, active: boolean, attempt: number) {
     }
     void load();
     return () => controller.abort();
-  }, [active, attempt, api, messageId, blockId, artifactId, locale, theme]);
-  return preview;
+  }, [active, preview, api, messageId, blockId, artifactId]);
+  return { preview, fail: () => setPreview(null), retry: () => setPreview(undefined) };
 }
 
 function Contents({
   preview,
   name,
+  onFailure,
   excerpt = false,
 }: {
   preview: Preview | null | undefined;
   name: string;
+  onFailure: () => void;
   excerpt?: boolean;
 }) {
-  const { t } = useCobo();
+  const { t, snapshot } = useCobo();
   if (preview === undefined)
     return (
       <LoaderCircle
@@ -117,9 +133,21 @@ function Contents({
         aria-label={t("正在预览", "Loading preview")}
       />
     );
-  if (!preview) return <Unavailable />;
-  if (preview.kind === "image") return <Picture blob={preview.blob} name={name} />;
-  return <ArtifactDocument preview={preview} name={name} excerpt={excerpt} />;
+  if (!preview) return <Unavailable excerpt={excerpt} />;
+  return (
+    <PreviewBoundary onFailure={onFailure}>
+      {preview.kind === "image" ? (
+        <Picture blob={preview.blob} name={name} onFailure={onFailure} />
+      ) : (
+        <ArtifactDocument
+          preview={preview}
+          name={name}
+          excerpt={excerpt}
+          preferences={snapshot!.viewer.preferences}
+        />
+      )}
+    </PreviewBoundary>
+  );
 }
 
 export function Artifact({
@@ -166,7 +194,7 @@ function PreviewCard({
   const { t } = useCobo();
   const [open, setOpen] = useState(false);
   const [visible, setVisible] = useState(false);
-  const [attempt, setAttempt] = useState(0);
+  const wasOpen = useRef(false);
   const resized = useContext(PreviewResized);
   const card = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -177,9 +205,11 @@ function PreviewCard({
     return () => observer.disconnect();
   }, []);
   useLayoutEffect(() => {
-    if (open) resized();
+    if (open === wasOpen.current) return;
+    wasOpen.current = open;
+    resized();
   }, [open, resized]);
-  const content = usePreview(input, visible || open, attempt);
+  const { preview: content, fail, retry } = usePreview(input, visible || open);
   const image = file.mime.toLowerCase().startsWith("image/");
   const Icon = fileIcon(file.mime);
   const preview = t("预览", "Preview");
@@ -191,10 +221,8 @@ function PreviewCard({
         aria-label={`${preview} ${file.name}`}
       >
         <div className="artifact-excerpt">
-          {(visible || open) && (
-            <PreviewBoundary key={attempt}>
-              <Contents preview={content} name={file.name} excerpt />
-            </PreviewBoundary>
+          {visible && !open && (
+            <Contents preview={content} name={file.name} onFailure={fail} excerpt />
           )}
         </div>
         {!image && (
@@ -226,11 +254,9 @@ function PreviewCard({
             </a>
           </div>
           <section className="artifact-contents" aria-label={preview} tabIndex={0}>
-            <PreviewBoundary key={attempt}>
-              <Contents preview={content} name={file.name} />
-            </PreviewBoundary>
+            <Contents preview={content} name={file.name} onFailure={fail} />
             {content === null && (
-              <Button type="button" tone="soft" onClick={() => setAttempt(attempt + 1)}>
+              <Button type="button" tone="soft" onClick={retry}>
                 {t("重试", "Retry")}
               </Button>
             )}

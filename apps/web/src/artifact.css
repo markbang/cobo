@@ -60,7 +60,7 @@
 .artifact-excerpt .prose h2 {
   font-size: 1.2rem;
 }
-.artifact-excerpt > :is(.spin, [role="alert"]) {
+.artifact-excerpt > :is(.spin, .artifact-error) {
   position: absolute;
   inset: 0;
   margin: auto;
@@ -156,7 +156,23 @@
 .artifact-contents .prose h2 {
   font-size: 1.5rem;
 }
-.artifact-contents > [role="alert"] {
+.artifact-error,
+.artifact-error span {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.artifact-error {
+  justify-content: center;
+  gap: 12px;
+}
+.artifact-error span {
+  color: var(--accent);
+  font-weight: 550;
+  font-size: 0.9rem;
+}
+.artifact-contents > .artifact-error {
+  justify-content: start;
   margin-block-end: 12px;
 }
 .artifact :is(.artifact-excerpt, .artifact-contents) > pre {

@@ -46,8 +46,7 @@ test("the static HTML preview preserves typography but never document controls o
     <a href="https://example.org">Reference</a><img src="cover.png"><iframe></iframe>
     <form><input type="text"></form><script>ignored</script><svg><title>Logo</title></svg>
     <code>&lt;title&gt; &amp; &lt;hr&gt;</code></main></body></html>`,
-    preferences,
-  );
+  )(preferences);
   expect(preview).toContain("default-src 'none'; base-uri 'none'; form-action 'none'");
   expect(preview).toContain("color-scheme: dark");
   expect(preview.split("<body>")[1].replace(/\s+/g, " ")).toBe(
@@ -56,8 +55,8 @@ test("the static HTML preview preserves typography but never document controls o
 });
 
 test("documents without static content or beyond the display depth fall back to download", () => {
-  expect(() => htmlPreview("<form><input></form>", preferences)).toThrow("No previewable content");
-  expect(() => htmlPreview("<div>".repeat(65), preferences)).toThrow("Document too deep");
+  expect(() => htmlPreview("<form><input></form>")).toThrow("No previewable content");
+  expect(() => htmlPreview("<div>".repeat(65))).toThrow("Document too deep");
 });
 
 test("the preview header and transport type must agree before display", async () => {
@@ -68,16 +67,21 @@ test("the preview header and transport type must agree before display", async ()
         headers: { "X-Cobo-Preview": kind, "Content-Type": type },
       }),
       signal,
-      preferences,
     );
   expect(await preview("code", "text/plain; charset=utf-8")).toEqual({
     kind: "code",
     text: "<h1>Briefing</h1>",
   });
-  expect(await preview("html", "text/plain")).toMatchObject({
-    kind: "html",
-    text: expect.stringContaining("<body><h1>Briefing</h1></body>"),
-  });
+  const html = await preview("html", "text/plain");
+  if (html.kind !== "html") throw new Error("Expected HTML preview");
+  const dark = html.render(preferences);
+  expect(dark).toContain("<body><h1>Briefing</h1></body>");
+  expect(dark).toContain("color-scheme: dark");
+  expect(html.render(preferences)).toBe(dark);
+  const light = html.render({ locale: "zh-CN", theme: "light" });
+  expect(light).toContain('<html lang="zh-CN">');
+  expect(light).toContain("color-scheme: light");
+  expect(light.split("<body>")[1]).toBe(dark.split("<body>")[1]);
   await expect(preview("html", "text/html")).rejects.toThrow("Unsupported");
   await expect(preview("image", "image/svg+xml")).rejects.toThrow("Unsupported");
   await expect(preview("unknown", "text/plain")).rejects.toThrow("Unsupported");

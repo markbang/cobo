@@ -4,8 +4,14 @@ import { ArtifactDocument } from "./artifact-document";
 import { htmlPreview } from "./artifact-html";
 
 function render(kind: "markdown" | "code" | "html", text: string, excerpt: boolean) {
+  const preview = kind === "html" ? ({ kind, render: htmlPreview(text) } as const) : { kind, text };
   return renderToStaticMarkup(
-    <ArtifactDocument name="Briefing" preview={{ kind, text }} excerpt={excerpt} />,
+    <ArtifactDocument
+      name="Briefing"
+      preview={preview}
+      excerpt={excerpt}
+      preferences={{ locale: "en", theme: "dark" }}
+    />,
   );
 }
 
@@ -37,8 +43,18 @@ test("code stays literal and only the excerpt is shortened", () => {
   expect(render("code", text, false)).toEndWith("\nend</code></pre>");
 });
 
+test("excerpt boundaries never split a surrogate pair or trim a complete one", () => {
+  for (const kind of ["markdown", "code"] as const) {
+    const split = "x".repeat(1535) + "🐦tail";
+    expect(render(kind, split, true)).toBe(render(kind, "x".repeat(1535), false));
+    expect(render(kind, split, false)).toContain(split);
+    const fits = "x".repeat(1534) + "🐦";
+    expect(render(kind, fits + "tail", true)).toBe(render(kind, fits, false));
+  }
+});
+
 test("the HTML summary cannot take focus; the reader keeps the same sandbox", () => {
-  const text = htmlPreview("<main>Briefing</main>", { locale: "en", theme: "dark" });
+  const text = "<main>Briefing</main>";
   const card = render("html", text, true);
   const reader = render("html", text, false);
   for (const html of [card, reader]) {
