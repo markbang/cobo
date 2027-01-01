@@ -290,6 +290,12 @@ test.each(["received", "submitted"] as const)(
     space.waitWebhooks = async (names) => {
       expect(names).toEqual(["trigger-daily"]);
     };
+    const runJson = {
+      status,
+      summary: null,
+      turnId: status === "submitted" ? "live" : null,
+      failures: status === "received" ? 2 : 0,
+    };
     db.insert(loops)
       .values({
         id: "daily",
@@ -299,7 +305,7 @@ test.each(["received", "submitted"] as const)(
         hookName: "trigger-daily",
         triggerJson: { kind: "webhook" },
         lastTriggeredAt: Date.now(),
-        runJson: { status, summary: null, turnId: status === "submitted" ? "live" : null },
+        runJson,
       })
       .run();
     const path = "/api/bots/pm/reset-context";
@@ -308,15 +314,27 @@ test.each(["received", "submitted"] as const)(
     expect((await post(reset)).status).toBe(200);
     expect(ctx.feed.snapshot().resetBlocked).toEqual(["pm"]);
     db.update(loops)
-      .set({ lastTriggeredAt: Date.now() - 31 * 60_000 })
+      .set({ lastTriggeredAt: Date.now() - 6 * 60_000 })
       .run();
-    if (status === "received") {
-      const refreshed = await app.request("/api/workbench");
-      expect(WorkbenchSnapshot.parse(await refreshed.json())).not.toHaveProperty("resetBlocked");
+    if (status === "submitted") {
+      expect(ctx.feed.snapshot().resetBlocked).toEqual(["pm"]);
+      db.update(loops)
+        .set({ lastTriggeredAt: Date.now() - 31 * 60_000 })
+        .run();
     }
+    const before = db.select().from(loops).get();
+    const refreshed = await app.request("/api/workbench");
+    const snapshot = WorkbenchSnapshot.parse(await refreshed.json());
+    expect(snapshot).not.toHaveProperty("resetBlocked");
+    expect(snapshot.notifications).toBeEmpty();
+    expect(snapshot.loops[0]).toMatchObject({ enabled: true, lastRun: { status } });
+    expect(db.select().from(loops).get()).toEqual(before);
     expect((await post(path)).status).toBe(200);
-    expect(ctx.feed.snapshot().loops[0].lastRun?.status).toBe("failed");
-    expect(ctx.feed.snapshot()).not.toHaveProperty("resetBlocked");
+    const after = ctx.feed.snapshot();
+    expect(after.loops[0].lastRun?.status).toBe("failed");
+    expect(after.loops[0].enabled).toBe(status === "submitted");
+    expect(after.notifications).toHaveLength(status === "received" ? 1 : 0);
+    expect(after).not.toHaveProperty("resetBlocked");
   },
 );
 

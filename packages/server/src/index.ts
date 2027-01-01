@@ -146,13 +146,7 @@ export function createApiRuntime(env: Environment = process.env) {
   const slug = (c: Context) => parse(BotId, c.req.param("slug"));
   app.get(
     "/workbench",
-    product(
-      (ctx) => {
-        if (ctx.feed.integration === "agent") expireLoopRuns(ctx);
-        return ctx.feed.snapshot();
-      },
-      { refreshMemory: true },
-    ),
+    product((ctx) => ctx.feed.snapshot(), { refreshMemory: true }),
   );
   app.post(
     "/bots",

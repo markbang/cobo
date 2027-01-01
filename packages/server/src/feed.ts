@@ -22,6 +22,7 @@ import {
 import { readMessage } from "./db/message";
 import { deliveryId } from "./delivery";
 import { fail } from "./errors";
+import { pendingLoopRuns } from "./loop-runs";
 import { botProfiles } from "./team";
 
 export function notify(db: CoboDatabase, input: Omit<typeof notifications.$inferInsert, "id">) {
@@ -140,12 +141,7 @@ export class Feed {
     const runs = db
       .select({ botId: loops.botId })
       .from(loops)
-      .where(
-        and(
-          eq(loops.userId, userId),
-          inArray(sql`json_extract(${loops.runJson}, '$.status')`, ["received", "submitted"]),
-        ),
-      )
+      .where(pendingLoopRuns(userId, "live"))
       .all();
     for (const { botId } of [...reports, ...runs]) blocked.add(botId);
     const pending = db

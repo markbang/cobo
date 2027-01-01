@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { InteractionParser, type LoopRun } from "@cobo/protocol";
-import { and, eq, lte, or, sql } from "drizzle-orm";
+import { and, eq, gt, isNull, lte, or, sql } from "drizzle-orm";
 import { readViewer } from "./auth";
 import { publicContent } from "./cli/content";
 import type { SettledTurn } from "./cohub";
@@ -157,6 +157,22 @@ async function observe(ctx: Workspace, id: string, turnId: string) {
   if (status === "failed") await stopFailedSchedules(ctx);
 }
 
+export function pendingLoopRuns(userId: string, age: "live" | "expired") {
+  const now = Date.now();
+  const status = sql`json_extract(${loops.runJson}, '$.status')`;
+  const matches = (timeout: number) =>
+    age === "expired"
+      ? lte(loops.lastTriggeredAt, now - timeout)
+      : or(isNull(loops.lastTriggeredAt), gt(loops.lastTriggeredAt, now - timeout));
+  return and(
+    eq(loops.userId, userId),
+    or(
+      and(eq(status, "submitted"), matches(maxRunMs)),
+      and(eq(status, "received"), matches(relayTimeoutMs)),
+    ),
+  );
+}
+
 export function expireLoopRuns({
   db,
   userId,
@@ -168,20 +184,10 @@ export function expireLoopRuns({
   space: { id: string };
   feed?: Feed;
 }) {
-  const now = Date.now();
-  const status = sql`json_extract(${loops.runJson}, '$.status')`;
   const expired = db
     .select({ id: loops.id, run: loops.runJson })
     .from(loops)
-    .where(
-      and(
-        eq(loops.userId, userId),
-        or(
-          and(eq(status, "submitted"), lte(loops.lastTriggeredAt, now - maxRunMs)),
-          and(eq(status, "received"), lte(loops.lastTriggeredAt, now - relayTimeoutMs)),
-        ),
-      ),
-    )
+    .where(pendingLoopRuns(userId, "expired"))
     .all();
   for (const { id, run } of expired) {
     if (run) recordAgentRun(db, space.id, id, { ...run, status: "failed" });
