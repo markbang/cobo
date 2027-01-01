@@ -7,14 +7,16 @@ import {
   type InteractionSpec,
   type MessagePart,
 } from "@cobo/protocol";
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull, type SQL } from "drizzle-orm";
 import { coreMemory } from "./agent-memory";
 import { trackSubmission } from "./agent-submissions";
 import { readViewer } from "./auth";
 import { publicContent } from "./cli/content";
 import type { Prompt } from "./cohub";
+import { MainSessionFault } from "./cohub/session-fault";
 import { decisions, messages } from "./db";
 import { readMessage, storeMessage } from "./db/message";
+import { rotateMain } from "./epoch";
 import { acceptedBootstrap, ownsMain } from "./epoch-store";
 import { fail } from "./errors";
 import type { Workspace } from "./service";
@@ -291,18 +293,21 @@ export function send(ctx: Workspace, input: string | InteractionAction) {
   return snapshot;
 }
 
-function write(ctx: Workspace, item: ThreadItem, turnId?: string) {
-  ctx.db
+function messageKey(ctx: Workspace, id: string) {
+  return and(eq(messages.userId, ctx.userId), eq(messages.botId, ctx.botId), eq(messages.id, id));
+}
+
+function write(ctx: Workspace, item: ThreadItem, turnId?: string, guard?: SQL) {
+  const update = ctx.db
     .update(messages)
     .set({
       itemJson: ThreadItem.parse(item),
       updatedAt: Date.now(),
       cohubTurnId: turnId,
     })
-    .where(
-      and(eq(messages.userId, ctx.userId), eq(messages.botId, ctx.botId), eq(messages.id, item.id)),
-    )
-    .run();
+    .where(and(messageKey(ctx, item.id), guard));
+  if (guard) return update.returning({ id: messages.id }).get();
+  update.run();
 }
 
 function markdown(part: MessagePart): MessagePart {
@@ -356,14 +361,54 @@ export function isAcceptingPrompt(ctx: Workspace, text: string) {
   return accepting.get(ctx.feed)?.get(ctx.mainSessionId)?.text === text;
 }
 
+function streaming(ctx: Workspace, user: ThreadItem, turnId?: string) {
+  return and(
+    eq(messages.itemJson, user),
+    eq(messages.cohubSessionId, ctx.mainSessionId),
+    turnId ? eq(messages.cohubTurnId, turnId) : isNull(messages.cohubTurnId),
+  );
+}
+
+async function recover(
+  ctx: Workspace,
+  user: ThreadItem,
+  text: string,
+  turnId: string | undefined,
+  retry: () => boolean,
+) {
+  if (!ctx.exclusive || ctx.signal.aborted) return;
+  return ctx.exclusive(async () => {
+    const guard = and(messageKey(ctx, user.id), streaming(ctx, user, turnId));
+    if (!ctx.db.select({ id: messages.id }).from(messages).where(guard).get()) return;
+    const next = await rotateMain(ctx, user.id);
+    if (ctx.signal.aborted || !retry()) return;
+    const moved = ctx.db
+      .update(messages)
+      .set({ cohubSessionId: next.mainSessionId, cohubTurnId: null, updatedAt: Date.now() })
+      .where(guard)
+      .returning({ id: messages.id })
+      .get();
+    if (!moved) return;
+    // Enqueue first, but release the request lock before observing the replacement turn.
+    return { job: runAgent(next, user, text, false) };
+  });
+}
+
 // The user item owns the turn lifecycle. Only explicit deliveries create assistant items.
-async function runAgent(ctx: Workspace, user: ThreadItem, text: string) {
+async function runAgent(
+  ctx: Workspace,
+  user: ThreadItem,
+  text: string,
+  allowRecovery = true,
+): Promise<void> {
   const submission = trackSubmission(ctx, user.id, text);
   const pending = accepting.get(ctx.feed) ?? new Map<string, Prompt>();
   accepting.set(ctx.feed, pending);
   let prompt: Prompt | undefined;
   let turnId: string | undefined;
-  let complete = false;
+  let root: string | undefined;
+  let fault: MainSessionFault | undefined;
+  let observed = false;
   try {
     // Only serialize native acceptance, never the HTTP response or model execution.
     if (submission.previous) await submission.previous;
@@ -384,7 +429,7 @@ async function runAgent(ctx: Workspace, user: ThreadItem, text: string) {
         if (turnId) fail("conflict");
         submission.verify(id);
         ctx.db.transaction(() => {
-          write(ctx, user, id);
+          if (!write(ctx, user, id, streaming(ctx, user))) fail("conflict");
           acceptedBootstrap(ctx);
         });
         pending.delete(ctx.mainSessionId);
@@ -393,29 +438,46 @@ async function runAgent(ctx: Workspace, user: ThreadItem, text: string) {
       },
     });
     for await (const reply of source) {
+      observed = true;
       if (!turnId || reply.turnId !== turnId) fail("unavailable");
       if (reply.done) {
         if (reply.mergedIntoTurnId !== undefined) {
           if (reply.mergedIntoTurnId === turnId) fail("unavailable");
           submission.verify(reply.mergedIntoTurnId, true);
-          turnId = reply.mergedIntoTurnId;
         }
-        complete = true;
+        root = reply.mergedIntoTurnId ?? turnId;
         break;
       }
     }
-  } catch {
-    complete = false;
+  } catch (error) {
+    root = undefined;
+    if (allowRecovery && error instanceof MainSessionFault) fault = error;
   } finally {
     if (pending.get(ctx.mainSessionId) === prompt) pending.delete(ctx.mainSessionId);
   }
   try {
+    if (fault) {
+      submission.accepted();
+      const safe = fault.retrySafe && !observed && (!turnId || fault.reason === "overflow");
+      const next = await recover(
+        ctx,
+        user,
+        text,
+        turnId,
+        () => safe && submission.canRetry(),
+      ).catch(() => undefined);
+      if (next) return next.job;
+    }
     // Shutdown stops the observer, not the accepted native turn. Startup resumes its binding.
-    if (ctx.signal.aborted && turnId && !complete) return;
-    write(ctx, { ...user, status: complete ? "complete" : "failed" }, turnId);
+    if (ctx.signal.aborted && turnId && !root) return;
+    const item = { ...user, status: root ? "complete" : "failed" } as const;
+    if (!write(ctx, item, root ?? turnId, streaming(ctx, user, turnId))) {
+      root = undefined;
+      return;
+    }
     ctx.feed.publish();
   } finally {
-    await submission.finish(complete ? turnId : undefined);
+    await submission.finish(root);
   }
 }
 

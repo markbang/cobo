@@ -2,16 +2,27 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { eq } from "drizzle-orm";
 import { initializeAgentMemory } from "./agent-memory";
 import * as memory from "./agent-pass";
-import { waitForUserAcceptance } from "./agent-submissions";
+import { noteAgentAction, waitForUserAcceptance } from "./agent-submissions";
 import { openArtifact } from "./artifacts";
 import { FakeCohubAdapter, type Prompt } from "./cohub";
-import { assistants, bots, decisions, messages, openDatabase, userPreferences, users } from "./db";
+import { MainSessionFault } from "./cohub/session-fault";
+import {
+  assistants,
+  bots,
+  decisions,
+  hookDeliveries,
+  messages,
+  openDatabase,
+  userPreferences,
+  users,
+} from "./db";
+import { deliveryId } from "./delivery";
 import { commitEpoch, needsBootstrap } from "./epoch-store";
 import { Feed } from "./feed";
 import { recheckFile } from "./recheck";
 import type { Workspace } from "./service";
 import { forBot } from "./team";
-import { addAgentCard, addMessage, send } from "./thread";
+import { addAgentCard, addMessage, isAcceptingPrompt, send } from "./thread";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
@@ -221,6 +232,162 @@ test("a queued follow-up carries bootstrap only if its predecessor was not accep
   expect(needsBootstrap(current)).toBeFalse();
   await Promise.all(jobs);
   expect(requests.map(({ text }) => !!JSON.parse(text).bootstrap)).toEqual([true, true, false]);
+});
+
+async function recoveryFixture() {
+  const base = await fixture();
+  const { ctx, space } = base;
+  const created: string[] = [];
+  const unlocked = Promise.withResolvers<void>();
+  let locked = false;
+  ctx.modSpaceId = "mod";
+  ctx.exclusive = async (work) => {
+    if (locked) throw new Error("nested acquisition");
+    locked = true;
+    try {
+      return await work();
+    } finally {
+      locked = false;
+      unlocked.resolve();
+    }
+  };
+  space.createMain = async () => {
+    if (!locked) throw new Error("rotation outside lock");
+    const id = await space.createSession("main");
+    created.push(id);
+    return id;
+  };
+  space.prepareAgent = async (id) => space.checkSession(id);
+  return { ...base, created, unlocked: unlocked.promise };
+}
+
+test.each(["missing", "overflow"] as const)(
+  "a safe %s recovers the same user item once and releases the lock before completion",
+  async (reason) => {
+    const { ctx, feed, jobs, space, rows, pass, created, unlocked } = await recoveryFixture();
+    const requests: Prompt[] = [];
+    space.stream = async function* (input) {
+      if (requests.push(input) === 1) {
+        if (reason === "overflow") input.onAccepted!("old-turn");
+        throw new MainSessionFault(reason, true);
+      }
+      await unlocked;
+      input.onAccepted!("new-turn");
+      yield { turnId: "new-turn", text: "private trace", done: true };
+    };
+    const text = "安卓那个继续";
+    const [initial] = send(ctx, text).thread;
+    await Promise.all(jobs);
+    expect(created).toHaveLength(1);
+    expect(requests).toMatchObject([
+      { task: text, sessionId: ctx.mainSessionId, clientMessageId: initial.id },
+      { task: text, sessionId: created[0], clientMessageId: initial.id },
+    ]);
+    expect(JSON.parse(requests[1].text).bootstrap.recent).toEqual([]);
+    expect(isAcceptingPrompt(ctx, requests[0].text)).toBeFalse();
+    expect(rows()).toMatchObject([
+      { id: initial.id, cohubSessionId: created[0], cohubTurnId: "new-turn" },
+    ]);
+    expect(feed.snapshot().thread).toEqual([{ ...initial, status: "complete" }]);
+    expect(pass).toHaveBeenCalledTimes(1);
+    expect(pass.mock.calls[0].slice(1, 3)).toEqual(["new-turn", text]);
+    expect(needsBootstrap(forBot(ctx, ctx.botId))).toBeFalse();
+  },
+);
+
+test.each(["ambiguous", "cli", "early-cli", "receipt", "delivery", "partial"])(
+  "terminal overflow with %s rotates for the next request but never replays",
+  async (effect) => {
+    const { ctx, space, rows, jobs, created, pass } = await recoveryFixture();
+    const turnId = "old-turn";
+    const action = { source: "turn", sessionId: ctx.mainSessionId, turnId } as const;
+    const requests: Prompt[] = [];
+    space.stream = async function* (input) {
+      requests.push(input);
+      if (effect === "early-cli") noteAgentAction(ctx, action);
+      input.onAccepted!(turnId);
+      if (effect === "cli") noteAgentAction(ctx, action);
+      if (effect === "delivery")
+        addMessage(ctx, "assistant", [{ type: "markdown", text: "Delivered" }], turnId);
+      if (effect === "receipt") {
+        const deliveryKey = `turn-settled:${deliveryId("turn-settled", [ctx.botId, turnId])}`;
+        ctx.db
+          .insert(hookDeliveries)
+          .values({ userId: ctx.userId, cohubSpaceId: space.id, deliveryKey })
+          .run();
+      }
+      if (effect === "partial") yield { turnId, done: false, text: "private partial" };
+      throw new MainSessionFault("overflow", effect !== "ambiguous");
+    };
+    send(ctx, "Ship");
+    await Promise.all(jobs);
+    expect(requests).toHaveLength(1);
+    expect(created).toHaveLength(1);
+    expect(needsBootstrap(forBot(ctx, ctx.botId))).toBeTrue();
+    expect(rows()).toMatchObject([
+      { cohubSessionId: ctx.mainSessionId, cohubTurnId: turnId, itemJson: { status: "failed" } },
+    ]);
+    expect(pass).not.toHaveBeenCalled();
+  },
+);
+
+test("a second fault stops; a later request can still use the replacement", async () => {
+  const { ctx, space, rows, jobs, created } = await recoveryFixture();
+  const requests: Prompt[] = [];
+  space.stream = async function* (input) {
+    requests.push(input);
+    if (input.task === "first") throw new MainSessionFault("missing", true);
+    input.onAccepted!("ok");
+    yield { turnId: "ok", done: true, text: "" };
+  };
+  send(ctx, "first");
+  await Promise.all(jobs);
+  expect(created).toHaveLength(1);
+  expect(requests).toHaveLength(2);
+  const current = forBot(ctx, ctx.botId);
+  expect(needsBootstrap(current)).toBeTrue();
+  send(current, "second");
+  await Promise.all(jobs);
+  expect(requests).toHaveLength(3);
+  expect(rows().map(({ itemJson }) => itemJson.status)).toEqual(["failed", "complete"]);
+});
+
+test.each(["abort", "transient", "race", "overlap"])("no recovery after %s", async (scenario) => {
+  const { ctx, space, rows, jobs, created } = await recoveryFixture();
+  const controller = new AbortController();
+  ctx.signal = controller.signal;
+  const release = Promise.withResolvers<void>();
+  if (scenario === "race") {
+    const lock = ctx.exclusive!;
+    ctx.exclusive = (work) => {
+      const [{ id, itemJson }] = rows();
+      ctx.db
+        .update(messages)
+        .set({ itemJson: { ...itemJson, status: "complete" } })
+        .where(eq(messages.id, id))
+        .run();
+      return lock(work);
+    };
+  }
+  space.stream = async function* (input) {
+    if (input.task === "later") {
+      input.onAccepted!("later");
+      await release.promise;
+      yield { turnId: "later", text: "", done: true };
+      return;
+    }
+    if (scenario === "abort") controller.abort();
+    if (scenario === "transient") throw new Error("session not found");
+    throw new MainSessionFault("missing", true);
+  };
+  send(ctx, "first");
+  if (scenario === "overlap") send(ctx, "later");
+  await jobs[0];
+  release.resolve();
+  await Promise.all(jobs);
+  expect(created).toBeEmpty();
+  expect(rows()[0].itemJson.status).toBe(scenario === "race" ? "complete" : "failed");
+  if (scenario === "overlap") expect(rows()[1].itemJson.status).toBe("complete");
 });
 
 test.each([0, 2])(
