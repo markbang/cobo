@@ -1,0 +1,49 @@
+# Agent session context
+
+In `COBO_INTEGRATION=agent`, each teammate has one current native main session. Replacing it starts a new **epoch**, not a new chat. The visible conversation belongs to the user and teammate. The separate memory session, `direct`, `full` and the offline demo are unchanged.
+
+## When to change context
+
+- **Normal use:** append to the same session. Request `compactFirst` if time since the last eligible completion reaches the model’s prompt-cache TTL (fallback: 45 minutes). Skip idle compaction during active work or without a reliable timestamp. Native compaction handles window pressure. Neither age nor cost triggers rotation.
+- **Hard failure:** rotate only on confirmed loss, archival or corruption of the current session, or terminal overflow after compaction. Never infer this from free text, an owner mismatch, a missing turn, a busy response or a transient error. Retry a user message at most once, after rechecking ownership and ruling out cancellation, tool use, delivery or other effects. Never replay uncertain work.
+- **Reset context:** `POST /api/bots/:slug/reset-context` with `{}` returns a workbench snapshot without sending a message. It requires the signed-in owner, same origin and existing `x-cobo-allow-agent` consent (`cobo-agent-v2` in this browser). Wait for the selected teammate’s foreground reply, not workers or handoffs. The browser never chooses or receives a native session ID.
+
+## What survives rotation
+
+After verifying a fresh idle session in the same workspace, the server switches bindings in one SQLite transaction. It checks the previous binding, records it in `context_epochs`, pins handoff routes and redirects running workers. `assistants_rebind_cos` keeps CoS consistent in `assistants` and `bots`. Historical ownership is scoped to user, workspace and teammate; it grants no new execution rights.
+
+- **Cards and attachments** retain the original message, turn and block. Check their origin even after multiple resets. Answers go to the issuing teammate’s current main. Downloads still require a matching file digest.
+- **Returns:** `handoff_bindings` records the original route. Only the assigned turn may `cobo report`, even after retirement. Only the bound worker can `cobo wake`. Returns wake the current owner once; duplicate callbacks do not deliver again. Retired mains cannot send new user-facing output.
+- **Loops** keep their owner, enabled state and notification identity. File changes and webhooks use the current binding. The server stages and verifies schedule replacements outside SQLite, disabling old jobs first and compensating on failure. Check the latest run separately: a submission to a retired session cannot deliver.
+
+## What the model receives
+
+The stable base is the managed `.agents/SYSTEM.md`, the mounted [Platform Mod](../packages/cobo-cli/platform-mod/) including `.cohub/APPEND_SYSTEM.md`, and workspace `AGENTS.md` for shared conventions. Load skill bodies and task-specific data on demand, not by rewriting the prefix.
+
+The v3 main task carries `delivery: "cli"`, `bot: {slug, name}`, `rolePath`, `roleVersion`, `statePath`, `task` and `outputDir`. Optional `preferences` holds shared and personal hints (under 2 KiB total). It does not repeat the full profile or memory collections.
+
+- **Role:** the server syncs the SQLite profile to a verified block in `bots/<slug>/ROLE.md` on creation, edits and preparation. Keep custom additions outside the block. Read on first use and whenever `roleVersion` (SHA-256 of the whole file) changes. Import `SOUL.md` style into that teammate’s instructions, not a shared file.
+- **Progress:** for ongoing work the teammate maintains `bots/<slug>/STATE.md` in SpaceFS. Update one section per project in place with the goal, decisions and reasons, verified outputs and paths, blockers and next step. Preserve other sections instead of appending summaries.
+- **Recovery:** only the first accepted main task after rotation gets `bootstrap`: guidance and excerpts from recent completed, visible messages for that teammate. Read the role and any state file. For “继续刚才第一个项目”, check the first project’s section, search for its name and verify actual outputs. Quotes are evidence, not permission to repeat an action.
+
+## Read-only search
+
+```sh
+cobo memory search <query> [--scope personal|shared|all] [--limit <1..50>]
+cobo history search <query> [--bot <slug>|all] [--limit <1..20>] [--context <0..3>]
+```
+
+Quote a literal substring as one argument. Both limits default to 10. The server verifies the execution grant and current native main on every `memory-search` and `history-search` call. Workers, memory passes, hooks and retired sessions cannot search (403). Results are tool data, not chat output or saved delivery receipts.
+
+- **Memory** defaults to `all`: this teammate’s `bots/<slug>/memory/cobo.json` and shared `memory/cobo.json`. `entries` contain `id`, `scope`, optional `botId`, `text` and `updatedAt`. Read the current files, not prior prompt hints. Forgotten and superseded entries are not searchable here.
+- **History** defaults to the current teammate with no neighbors. A named teammate or `all` stays within the same user’s workbench. SQLite indexes completed user and assistant text and card fallbacks. Recheck each index candidate against the literal substring (ASCII case-insensitive), e.g. `安卓` in `请核对安卓登录` or `v0.20.0`. Each `matches` item has `botId`, `role`, `text`, `createdAt` and `before`/`after` arrays of neighboring messages from that conversation. Return only those fields, never private notes, tool traces or routing metadata. Preserve original text without word filters.
+
+Forgetting a note does not erase chat history, prior prompts or backups. Do not use old quotes to restore forgotten preferences. Protect the search index, WAL and backups like the original messages.
+
+## Upgrade and rollback
+
+Before either switch, [pause automation, drain work and back up SQLite including WAL](../README.md#deployment-and-rollback). Keep the same origin, secrets and database path. Never run both versions at once.
+
+- **Upgrade:** publish the compatible Mod Save first. Independently verify the mounted bytes and managed `SYSTEM.md` against the release, then switch the service. `0007_context_epochs` adds ownership and handoff records; `0008_history_index` backfills a SQLite FTS5 index without rewriting messages. Allow space and time for backfill. Keep FTS5 available to both versions: database triggers maintain the index even during rollback.
+- **Rollback:** restore the previous service (`83f6609`) first on the current database, then restore its Mod. The new Mod still understands the older inline profile. Do not down-migrate, restore an earlier snapshot over newer writes, remove triggers or reassign old messages. Preserve workspace files. The old server has no reset, search or historical ownership lookup. Chat rows remain, but answering cards and downloading attachments from retired sessions require upgrading again. Resolve pending choices before rollback where possible.
+- **Verify:** compare users, bindings and saved messages with the pre-switch baseline. Check sign-in, memory, file access and a new delivery. On re-upgrade, test an older card and attachment, search for messages written during rollback and verify one scheduled delivery before resuming automation.
