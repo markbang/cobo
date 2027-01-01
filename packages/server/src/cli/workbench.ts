@@ -223,7 +223,7 @@ export async function workbenchCommand(ctx: Workspace, call: CliCall): Promise<o
       parse(empty, payload);
       return { artifacts: feed.snapshot().artifacts };
     case "memory":
-      return memoryCommand(ctx, call, source(ctx, call)?.task ?? "");
+      return memoryCommand(ctx, call, source(ctx, call)?.task);
     case "notify": {
       const input = parse(notice, payload);
       check(input);

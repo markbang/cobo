@@ -364,8 +364,13 @@ export function importReply(ctx: Workspace, turnId: string, text: string) {
 // A verified CLI callback can arrive before the native prompt returns its turn ID.
 const accepting = new WeakMap<Workspace["feed"], Map<string, Prompt>>();
 
+export function acceptingMessage(ctx: Workspace, text: string) {
+  const prompt = accepting.get(ctx.feed)?.get(ctx.mainSessionId);
+  if (prompt?.text === text) return { id: prompt.clientMessageId, task: prompt.task };
+}
+
 export function isAcceptingPrompt(ctx: Workspace, text: string) {
-  return accepting.get(ctx.feed)?.get(ctx.mainSessionId)?.text === text;
+  return !!acceptingMessage(ctx, text);
 }
 
 function streaming(ctx: Workspace, user: ThreadItem, turnId?: string) {

@@ -7,6 +7,7 @@ import { initializeAgentMemory } from "../agent-memory";
 import { openArtifact } from "../artifacts";
 import { FakeCohubAdapter, type WorkInput } from "../cohub";
 import { contextDelta } from "../cohub/agent";
+import { steeringTask } from "../cohub/native";
 import { artifacts, assistants, bots, messages, openDatabase, userPreferences, users } from "../db";
 import { acceptedBootstrap, commitEpoch } from "../epoch-store";
 import { fail } from "../errors";
@@ -449,6 +450,8 @@ test("compact grants bind the exact accepted prompt, Bot, turn and output root f
   expect(ctx.feed.snapshot().memory).toBeEmpty();
   expect(await run("artifact", { path }, grant)).toHaveProperty("artifactId");
   expect(await run("work", work, grant)).toHaveProperty("workId");
+  const full = agentTask(ctx, task, undefined, crypto.randomUUID());
+  await expect(run("memory", learn, { ...grant, prompt: full.text })).rejects.toThrow("forbidden");
   expect(await run("memory", learn, grant)).toEqual({ changed: true });
 });
 
@@ -953,6 +956,140 @@ test("learn cannot borrow an unbound user or bypass a pending or merged correcti
     await expect(root.run("memory", learn)).rejects.toThrow("forbidden");
   }
   expect(ctx.feed.snapshot().memory).toBeEmpty();
+});
+
+async function memoryFollowup(raw: string, delta: boolean) {
+  const { ctx, run, turn } = await fixture();
+  if (delta) contextDelta.set(ctx.space, { mount: "verified", supported: true });
+  const jobs: Promise<void>[] = [];
+  ctx.background = (job) => jobs.push(job);
+  const sent = Promise.withResolvers<string>();
+  const accept = Promise.withResolvers<void>();
+  const accepted = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<"merged" | "failed">();
+  const root = { turnId: "first", prompt: "" };
+  ctx.space.stream = async function* (input) {
+    if (input.task !== raw) {
+      root.prompt = input.text;
+      input.onAccepted!(root.turnId);
+      await finish.promise;
+      yield { turnId: root.turnId, done: true, text: "" };
+      return;
+    }
+    const wire = JSON.stringify({ ...JSON.parse(input.text), task: steeringTask(raw) });
+    input.onSending!(wire);
+    sent.resolve(wire);
+    await accept.promise;
+    input.onAccepted!("second");
+    accepted.resolve();
+    if ((await finish.promise) === "failed") throw new Error("failed after acceptance");
+    yield { turnId: "second", done: true, text: wire, mergedIntoTurnId: root.turnId };
+  };
+  send(ctx, "Check the draft");
+  send(ctx, raw);
+  const grant = { turnId: "second", prompt: await sent.promise };
+  expect("bot" in JSON.parse(grant.prompt)).toBe(!delta);
+  return {
+    ctx,
+    run,
+    turn,
+    root,
+    grant,
+    accept() {
+      accept.resolve();
+      return accepted.promise;
+    },
+    finish(status: "merged" | "failed") {
+      finish.resolve(status);
+      return Promise.all(jobs);
+    },
+  };
+}
+
+test.each([false, true])(
+  "steered memory writes honor the raw opt-out before and after acceptance (delta: %s)",
+  async (delta) => {
+    const text = "I prefer short replies";
+    const raw = `${text}. Do not\nremember this.`;
+    const { ctx, run, root, grant, accept, finish } = await memoryFollowup(raw, delta);
+    const remember = { action: "remember", text };
+    for (const stage of ["sending", "accepted"]) {
+      if (stage === "accepted") await accept();
+      for (const payload of [remember, { ...remember, scope: "shared" }, { action: "log", text }])
+        await expect(run("memory", payload, grant)).rejects.toThrow("invalid_request");
+      await expect(run("memory", remember, root)).rejects.toThrow("invalid_request");
+    }
+    await finish("merged");
+    for (const call of [root, grant])
+      await expect(run("memory", remember, call)).rejects.toThrow("forbidden");
+    expect(ctx.feed.snapshot().thread.slice(1)).toMatchObject([
+      { role: "user", status: "complete" },
+      { role: "user", status: "complete", parts: [{ text: raw }] },
+    ]);
+    expect(ctx.feed.snapshot().memory).toBeEmpty();
+    const state = parseState((await ctx.space.files.read("bots/cos/memory/cobo.json"))!.content);
+    expect(state.log).toBeEmpty();
+  },
+);
+
+test("memory binds the exact pending wire and never borrows a failed or unbound turn", async () => {
+  const raw = "Remember my preference";
+  const note = { action: "remember", text: "Concise" };
+  const { ctx, run, turn, grant, accept, finish } = await memoryFollowup(raw, true);
+  const { prompt } = grant;
+  const other = turn(raw, ctx, false);
+  await expect(other.run("memory", note)).rejects.toThrow("forbidden");
+  await expect(run("memory", note, { prompt })).rejects.toThrow("forbidden");
+  await expect(run("memory", note, { ...grant, prompt: `${prompt} ` })).rejects.toThrow(
+    "forbidden",
+  );
+  expect(await run("memory", note, grant)).toEqual({ changed: true });
+  await accept();
+  expect(await run("memory", note, grant)).toEqual({ changed: false });
+  await finish("failed");
+  await expect(run("memory", { action: "log", text: raw }, grant)).rejects.toThrow("forbidden");
+  const state = ctx.feed.snapshot();
+  expect(state.memory).toMatchObject([{ text: note.text }]);
+  expect(state.thread.at(-1)).toMatchObject({
+    role: "user",
+    status: "failed",
+    parts: [{ text: raw }],
+  });
+  expect(state.thread.at(-1)?.canRecheck).toBeUndefined();
+});
+
+test("only literal user frames can be saved; a model frame is not learning evidence", async () => {
+  const { ctx, turn } = await fixture();
+  const text = "I prefer short replies";
+  const frame = steeringTask(text);
+  const note = { action: "remember", text: frame };
+  const user = turn(text);
+  const grant = { prompt: JSON.stringify({ ...JSON.parse(user.prompt), task: frame }) };
+  await expect(user.run("memory", note, grant)).rejects.toThrow("invalid_request");
+  await expect(user.run("memory", { action: "learn", text }, grant)).rejects.toThrow("forbidden");
+  for (const task of [`${frame} `, steeringTask(`${text} `), steeringTask(frame)]) {
+    const prompt = JSON.stringify({ ...JSON.parse(user.prompt), task });
+    await expect(user.run("memory", { ...note, text }, { prompt })).rejects.toThrow("forbidden");
+  }
+  expect(await user.run("memory", { ...note, text }, grant)).toEqual({ changed: true });
+  const [own] = ctx.feed.snapshot().memory;
+  const decline = turn("Do not\nremember this");
+  const prompt = JSON.stringify({
+    ...JSON.parse(decline.prompt),
+    task: steeringTask("Do not\nremember this"),
+  });
+  await expect(
+    decline.run("memory", { action: "edit", text: "Other", id: own.id }, { prompt }),
+  ).rejects.toThrow("invalid_request");
+  const literal = turn(frame);
+  expect(await literal.run("memory", note)).toEqual({ changed: true });
+  const example = steeringTask("Do not\nremember this");
+  const nested = turn(example);
+  const wire = JSON.stringify({ ...JSON.parse(nested.prompt), task: steeringTask(example) });
+  expect(await nested.run("memory", { ...note, text: example }, { prompt: wire })).toEqual({
+    changed: true,
+  });
+  expect(ctx.feed.snapshot().memory.map((entry) => entry.text)).toEqual([text, frame, example]);
 });
 
 test("a foreground learn commits while the user turn is still running without an assistant receipt", async () => {
