@@ -34,14 +34,14 @@ function Loop({ loop, team }: { loop: LoopSpec; team: boolean }) {
           </p>
         </div>
       </div>
+      <Toggle
+        label={`${loop.enabled ? t("暂停", "Pause") : t("启用", "Resume")} ${loop.title}`}
+        checked={loop.enabled}
+        disabled={busy}
+        onCheckedChange={(enabled) => run(() => updateLoop(loop.id, { enabled }))}
+      />
       <div className="actions loop-actions">
         <LatestRun loop={loop} locale={locale} />
-        <Toggle
-          label={`${loop.enabled ? t("暂停", "Pause") : t("启用", "Resume")} ${loop.title}`}
-          checked={loop.enabled}
-          disabled={busy}
-          onCheckedChange={(enabled) => run(() => updateLoop(loop.id, { enabled }))}
-        />
         <Button
           tone="choice"
           disabled={!loop.enabled || busy}

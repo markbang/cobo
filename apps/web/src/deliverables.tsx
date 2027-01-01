@@ -7,9 +7,11 @@ import { Owner, PanelScope, type Scope } from "./feed";
 import { Work } from "./work";
 
 export function Deliverables() {
-  const { snapshot, botId, locale, t } = useCobo();
+  const { snapshot, botId, team, locale, t } = useCobo();
   const [scope, setScope] = useState<Scope>("bot");
-  const items = deliveries(snapshot!, scope === "team" ? undefined : botId);
+  const all = scope === "team";
+  const items = deliveries(snapshot!, all ? undefined : botId);
+  const owner = all ? undefined : team.find((member) => member.slug === botId)?.name;
   return (
     <>
       <PanelScope value={scope} onChange={setScope} />
@@ -24,18 +26,21 @@ export function Deliverables() {
           key={"work" in item ? `${item.origin.messageId}:${item.origin.blockId}` : item.file.id}
           className="panel-file"
           aria-label={"work" in item ? item.work.title : item.file.name}
+          aria-description={owner}
         >
-          <div className="row">
-            <Owner botId={item.botId} />
-            {item.origin && (
-              <time>
-                {new Date(item.origin.createdAt).toLocaleString(locale, {
-                  dateStyle: "short",
-                  timeStyle: "short",
-                })}
-              </time>
-            )}
-          </div>
+          {(all || item.origin) && (
+            <div className="row">
+              {all && <Owner botId={item.botId} />}
+              {item.origin && (
+                <time>
+                  {new Date(item.origin.createdAt).toLocaleString(locale, {
+                    dateStyle: "short",
+                    timeStyle: "short",
+                  })}
+                </time>
+              )}
+            </div>
+          )}
           {"work" in item ? (
             <Work card={item.work} />
           ) : item.origin ? (

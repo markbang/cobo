@@ -1,22 +1,44 @@
 .loop {
+  position: relative;
   padding: 12px;
   background: var(--soft);
   border-radius: var(--panel-radius);
   line-height: 1.45;
 }
-.loop .loop-actions .toggle {
+.loop > .panel-owner,
+.loop > .caption:first-child h2 {
+  margin-inline-end: 48px;
+}
+.loop > .caption:first-child p {
+  margin-block-start: 8px;
+}
+.loop.panel-loop > .toggle {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-end: 8px;
   margin-inline-end: 0;
+  width: 44px;
+  border-width: 11px 4px;
+  border-radius: 15px / 22px;
+  padding: 3px;
+}
+.loop .toggle span {
+  width: 16px;
+  height: 16px;
+}
+.loop .toggle[aria-checked="true"] span {
+  transform: translateX(14px);
 }
 .loop-actions {
   margin-block-start: 10px;
 }
-.loop-actions > button:not(.toggle),
+.loop-actions > button,
 .loop-form .actions > button {
   --radius: var(--panel-radius);
   flex: 1 0 auto;
   max-inline-size: 100%;
 }
-.loop-actions > button:not(.toggle):disabled {
+.loop-actions > button:disabled {
   --accent: var(--muted);
   --on-accent: var(--paper);
 }

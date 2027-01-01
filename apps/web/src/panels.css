@@ -87,6 +87,10 @@
   flex-wrap: wrap;
   gap: 6px 12px;
 }
+.panel-file > .row:has(> time:only-child) {
+  justify-content: center;
+  margin-block-end: 6px;
+}
 .panel-notes:not([hidden]) {
   display: flex;
   flex-direction: column;
