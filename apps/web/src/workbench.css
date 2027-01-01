@@ -725,9 +725,19 @@ dialog textarea {
     display: none;
   }
 }
-@media (max-width: 385px) {
-  .identity > svg {
-    display: none;
+@media (max-width: 439px) {
+  .mast:has(nav button:nth-child(3)) {
+    display: grid;
+    grid-template-columns: auto 1fr;
+  }
+  .mast .identity {
+    min-inline-size: 136px;
+    max-inline-size: 100%;
+    margin-inline: auto 0;
+  }
+  .mast nav {
+    grid-column: 1 / -1;
+    justify-content: space-between;
   }
 }
 @media (pointer: coarse) {

@@ -1,5 +1,5 @@
 import { expect, mock, test } from "bun:test";
-import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { serverOptions } from "./server";
@@ -112,13 +112,54 @@ test("offline auth requires explicit local development or test", async () => {
   await expect(serverOptions({ PORT: "65536" }, api)).rejects.toThrow("PORT");
 });
 
-test("the built app serves API, client assets and sanitized SSR from one listener", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "cobo-assets-"));
+test("the built app serves only the three site icons from the client root", async () => {
+  const clientDir = mkdtempSync(join(tmpdir(), "cobo-icons-"));
   try {
+    mkdirSync(join(clientDir, "assets"));
+    const icons = [
+      ["/favicon.ico", "image/x-icon"],
+      ["/favicon.svg", "image/svg+xml"],
+      ["/apple-touch-icon.png", "image/png"],
+    ] as const;
+    for (const [path] of icons) await Bun.write(join(clientDir, path), path);
+    await Bun.write(join(clientDir, "other.svg"), "private");
+    const options = await serverOptions({ NODE_ENV: "test" }, api, async () => ({
+      ssr: { fetch: () => new Response("rendered") },
+      clientDir,
+    }));
+    using server = Bun.serve({ ...options, port: 0 });
+    const get = (path: string, method = "GET") => fetch(new URL(path, server.url), { method });
+    for (const [path, type] of icons) {
+      for (const method of ["GET", "HEAD"]) {
+        const response = await get(`${path}?v=1`, method);
+        expect(response.status).toBe(200);
+        expect(response.headers.get("content-type")).toBe(type);
+        expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+        expect(response.headers.get("cache-control")).toBe("public, max-age=3600");
+        expect(await response.text()).toBe(method === "HEAD" ? "" : path);
+      }
+      const post = await get(path, "POST");
+      expect(post.status).toBe(405);
+      expect(post.headers.get("allow")).toBe("GET, HEAD");
+    }
+    for (const path of ["/other.svg", "/favicon.svg/", "/nested/favicon.ico"]) {
+      expect(await (await get(path)).text()).toBe("rendered");
+    }
+  } finally {
+    rmSync(clientDir, { recursive: true });
+  }
+});
+
+test("the built app serves API, client assets and sanitized SSR from one listener", async () => {
+  const clientDir = mkdtempSync(join(tmpdir(), "cobo-assets-"));
+  try {
+    const dir = join(clientDir, "assets");
+    mkdirSync(dir);
     await Bun.write(join(dir, "main-1x2Y3z4_.js"), "export {}");
     await Bun.write(join(dir, "style.css"), "body {}");
     await Bun.write(join(dir, "main.js.map"), "private");
     symlinkSync("main.js.map", join(dir, "link.js"));
+    symlinkSync("assets/main.js.map", join(clientDir, "favicon.svg"));
     const ssr = {
       fetch(request: Request) {
         const path = new URL(request.url).pathname;
@@ -129,7 +170,7 @@ test("the built app serves API, client assets and sanitized SSR from one listene
     };
     const options = await serverOptions({ NODE_ENV: "test", PORT: "4173" }, api, async () => ({
       ssr,
-      dir,
+      clientDir,
     }));
     expect(options.port).toBe(4173);
     expect(options.hostname).toBe("127.0.0.1");
@@ -138,6 +179,8 @@ test("the built app serves API, client assets and sanitized SSR from one listene
     expect(await (await get("/api")).text()).toBe("/api");
     expect(await (await get("/api/workbench")).text()).toBe("/api/workbench");
     expect(await (await get("/w/user/project/demo")).text()).toBe("/w/user/project/demo");
+    expect((await get("/favicon.ico")).status).toBe(404);
+    expect((await get("/favicon.svg")).status).toBe(404);
     const page = await get("/apiary");
     expect(await page.text()).toBe("rendered");
     expect(page.headers.get("cache-control")).toBe("no-store");
@@ -159,6 +202,6 @@ test("the built app serves API, client assets and sanitized SSR from one listene
       expect(await response.text()).toBe("Internal Server Error");
     }
   } finally {
-    rmSync(dir, { recursive: true });
+    rmSync(clientDir, { recursive: true });
   }
 });

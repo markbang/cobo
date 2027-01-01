@@ -11,6 +11,7 @@ import {
   type Page,
   type Request,
 } from "@playwright/test";
+import { checkIcons, isIconRequest } from "./icons";
 import { agentTest } from "./parity";
 import { mountWork, serveWorks } from "./work-origin";
 
@@ -276,7 +277,8 @@ function scenario(mobile: boolean, locale: "zh-CN" | "en", dark: boolean) {
               if (
                 url.origin === origin &&
                 !url.pathname.startsWith("/w/") &&
-                !url.pathname.startsWith("/api/works/")
+                !url.pathname.startsWith("/api/works/") &&
+                !isIconRequest(req)
               )
                 boot.push(url.pathname);
             });
@@ -286,6 +288,7 @@ function scenario(mobile: boolean, locale: "zh-CN" | "en", dark: boolean) {
               expect([302, 307]).toContain(redirect?.status());
               expect(redirect!.headers()["cache-control"]).toContain("no-store");
               await expect(guest).toHaveURL(origin + canonical + query);
+              await checkIcons(guest, response);
               await play(guest, locale);
               await surface(guest, locale, dark);
             }

@@ -36,7 +36,7 @@ export function Landscape() {
         opacity=".52"
         strokeLinecap="round"
       />
-      <g transform="translate(139 11) rotate(-10 35 35)">
+      <g className="cobo-mark" transform="translate(139 11) rotate(-10 35 35)">
         <CoboMark size={69} />
       </g>
     </svg>

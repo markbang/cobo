@@ -149,7 +149,8 @@ function content(body: WorkBody, title: string, page: URL, lang: Language) {
       };
     case "image":
       return {
-        policy: `; img-src ${sources}`,
+        policy: "",
+        imageSources: sources,
         markup: html`<img alt="${title}" src="${src}" />`,
       };
     case "audio":
@@ -188,6 +189,7 @@ export async function renderWork(view: WorkView, request: Request): Promise<Resp
       ? content(view.body, title, page, lang)
       : { policy: "", markup: unavailable(view.status, page, t) };
   if (!result) return renderWork({ status: 404 }, request);
+  const imageSources = "imageSources" in result ? result.imageSources : "'self'";
 
   const document = await html`<!doctype html>
     <html lang="${lang}">
@@ -196,6 +198,9 @@ export async function renderWork(view: WorkView, request: Request): Promise<Resp
         <meta name="viewport" content="width=device-width, initial-scale=1" />
         <meta name="color-scheme" content="light dark" />
         <title>${title} · Cobo</title>
+        <link rel="icon" href="/favicon.ico" type="image/x-icon" sizes="16x16 32x32 48x48" />
+        <link rel="icon" type="image/svg+xml" sizes="any" href="/favicon.svg" />
+        <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
         <style>${raw(styles)}</style>
       </head>
       <body>
@@ -208,7 +213,7 @@ export async function renderWork(view: WorkView, request: Request): Promise<Resp
     headers: {
       "Content-Type": "text/html; charset=utf-8",
       "Content-Language": lang,
-      "Content-Security-Policy": `default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; style-src 'sha256-${styleHash}'${result.policy}`,
+      "Content-Security-Policy": `default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; style-src 'sha256-${styleHash}'; img-src ${imageSources}${result.policy}`,
       "X-Content-Type-Options": "nosniff",
       "X-Frame-Options": "SAMEORIGIN",
       "Cache-Control": "no-store",
