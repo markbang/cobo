@@ -24,3 +24,23 @@ CREATE TABLE `handoff_bindings` (
 	FOREIGN KEY (`user_id`,`handoff_id`) REFERENCES `handoffs`(`user_id`,`id`) ON UPDATE no action ON DELETE cascade,
 	CONSTRAINT "handoff_bindings_distinct" CHECK("from_session_id" <> "to_session_id")
 );
+--> statement-breakpoint
+CREATE TRIGGER bots_no_retired_insert BEFORE INSERT ON bots BEGIN
+	SELECT RAISE(ABORT, 'retired session') FROM context_epochs
+	WHERE user_id = NEW.user_id AND retired_session_id IN (NEW.main_session_id, NEW.memory_session_id);
+END;
+--> statement-breakpoint
+CREATE TRIGGER bots_no_retired_update BEFORE UPDATE OF main_session_id, memory_session_id ON bots BEGIN
+	SELECT RAISE(ABORT, 'retired session') FROM context_epochs
+	WHERE user_id = NEW.user_id AND retired_session_id IN (NEW.main_session_id, NEW.memory_session_id);
+END;
+--> statement-breakpoint
+CREATE TRIGGER workers_no_retired_insert BEFORE INSERT ON workers BEGIN
+	SELECT RAISE(ABORT, 'retired session') FROM context_epochs
+	WHERE user_id = NEW.user_id AND retired_session_id = NEW.session_id;
+END;
+--> statement-breakpoint
+CREATE TRIGGER workers_no_retired_update BEFORE UPDATE OF session_id ON workers BEGIN
+	SELECT RAISE(ABORT, 'retired session') FROM context_epochs
+	WHERE user_id = NEW.user_id AND retired_session_id = NEW.session_id;
+END;

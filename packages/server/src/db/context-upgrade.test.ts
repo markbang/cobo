@@ -124,6 +124,15 @@ test("0006 WAL upgrade, primary swap, old-service writes and reopen preserve ori
           .query("SELECT main_session_id,memory_session_id FROM assistants WHERE user_id='a'")
           .get(),
       ).toEqual({ main_session_id: "new", memory_session_id: "memory" });
+      for (const write of [
+        "UPDATE assistants SET main_session_id='main' WHERE user_id='a'",
+        "UPDATE bots SET memory_session_id='main' WHERE user_id='a' AND slug='pm'",
+        "INSERT INTO bots(user_id,slug,main_session_id) VALUES ('a','ops','main')",
+        "UPDATE workers SET session_id='main' WHERE id='1'",
+        `INSERT INTO workers(id,user_id,bot_id,cohub_space_id,owner_session_id,session_id,spawn_key,status)
+         VALUES ('6','a','cos','space-a','new','main','k6','running')`,
+      ])
+        expect(() => oldAgain.exec(write)).toThrow(/retired/);
       oldAgain.exec("UPDATE bots SET name='Chief' WHERE user_id='a' AND slug='cos'");
     } finally {
       oldAgain.close();
