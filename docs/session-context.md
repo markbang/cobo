@@ -24,7 +24,7 @@ After verifying a fresh idle session in the same workspace, the server switches 
 
 ## What the model receives
 
-The stable base is the managed `.agents/SYSTEM.md`, the mounted [Platform Mod](../packages/cobo-cli/platform-mod/) including `.cohub/APPEND_SYSTEM.md`, and workspace `AGENTS.md` for shared conventions. Load skill bodies and task-specific data on demand, not by rewriting the prefix.
+The stable base is the managed `.agents/SYSTEM.md`, the mounted [Platform Mod](../packages/cobo-cli/platform-mod/) including `.cohub/APPEND_SYSTEM.md`, and workspace `AGENTS.md` for shared conventions. Setup creates the root `AGENTS.md` only if absent; it never overwrites existing content or rewrites the file each turn. Load skills and task data on demand.
 
 The v3 main task carries `delivery: "cli"`, `bot: {slug, name}`, `rolePath`, `roleVersion`, `statePath`, `task` and `outputDir`. Optional `preferences` holds shared and personal hints (under 2 KiB total). It does not repeat the full profile or memory collections.
 
