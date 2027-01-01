@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
+import { ProductId } from "@cobo/protocol";
 import {
   createCohubClient,
   HttpError,
@@ -211,6 +212,26 @@ function bind(client: CohubClient, space: Space, user: string): AssistantSpace {
         title: role === "main" ? "Cobo" : "Cobo Memory",
       });
       if (!session.id || session.spaceId !== space.id) throw new Error("Unexpected session owner");
+      return session.id;
+    },
+    async createMain() {
+      const { session } = await space.sessions.create({ title: "Cobo" });
+      const fresh = (item: SessionTurnResponse["session"]) =>
+        item.id === session.id &&
+        item.spaceId === space.id &&
+        item.userUuid === user &&
+        item.archivedAt == null &&
+        !item.activeTurn &&
+        !item.lastMessageId &&
+        !item.lastMessageAt &&
+        !item.lastTurnIssue &&
+        !item.totalMessages &&
+        !item.totalToolCalls;
+      if (!ProductId.safeParse(session.id).success || !fresh(session))
+        throw new Error("Unexpected main session");
+      const index = await space.session(session.id).turns.index({ limit: 1 });
+      if (!fresh(index.session) || index.hasMore !== false || index.turns.length !== 0)
+        throw new Error("Unexpected main session");
       return session.id;
     },
     async checkSession(id) {

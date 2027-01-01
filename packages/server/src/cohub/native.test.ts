@@ -41,6 +41,8 @@ async function fixture() {
   const state = {
     session: { ...session, activeTurn: null as { id: string } | null },
     worker: { ...session, id: "worker" },
+    main: { ...session, id: "fresh" },
+    freshIndex: { session: { ...session, id: "fresh" }, turns: [] as unknown[], hasMore: false },
     accepted: { ...turn } as Record<string, unknown>,
     readback: {
       ...turn,
@@ -99,7 +101,9 @@ async function fixture() {
             other: [{ id: "custom", provider: "other", model: { promptCache: state.ttl } }],
           });
         case "POST /api/spaces/mine/sessions":
-          return Response.json({ session: state.worker });
+          return Response.json({ session: body.title === "Cobo" ? state.main : state.worker });
+        case "GET /api/sessions/fresh/turns/index":
+          return Response.json(state.freshIndex);
         case "POST /api/spaces/mine/prompt":
           observed.prompts.push(body);
           if (body.schedule) return Response.json({ mode: "repeat", cronJobId: "job", sessionId });
@@ -188,6 +192,38 @@ test("native wake accepts a queued ID without waiting or steering; use the prior
   await space.submit(prompt);
   expect(prompts.map((p) => p.compactFirst)).toEqual([true, false, true, false, true, false]);
   expect(requests.join(" ")).not.toMatch(/steer|turns\/new/);
+});
+
+test("rotation requires an empty, idle main owned by the same user on creation and readback", async () => {
+  const { space, state, requests } = await fixture();
+  expect(await space.createMain!()).toBe("fresh");
+  expect(requests.slice(-2)).toEqual([
+    "POST /api/spaces/mine/sessions",
+    "GET /api/sessions/fresh/turns/index",
+  ]);
+  const original = state.main;
+  for (const patch of [
+    { id: "../other" },
+    { userUuid: "foreign" },
+    { spaceId: "other" },
+    { archivedAt: ago(1) },
+    { activeTurn: { id: "running" } },
+    { totalMessages: 1 },
+    { lastMessageId: "existing" },
+  ]) {
+    state.main = { ...original, ...patch };
+    await expect(space.createMain!()).rejects.toThrow("Unexpected main session");
+    expect(requests.at(-1)).toBe("POST /api/spaces/mine/sessions");
+    state.main = original;
+    state.freshIndex.session = { ...original, ...patch };
+    await expect(space.createMain!()).rejects.toThrow();
+  }
+  state.freshIndex.session = original;
+  state.freshIndex.hasMore = true;
+  await expect(space.createMain!()).rejects.toThrow("Unexpected main session");
+  state.freshIndex.hasMore = false;
+  state.freshIndex.turns = [{ ...previous, sessionId: "fresh" }];
+  await expect(space.createMain!()).rejects.toThrow("Unexpected main session");
 });
 
 test("worker creation checks the owner; native prompts carry explicit worker settings", async () => {
