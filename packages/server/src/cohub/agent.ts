@@ -116,7 +116,11 @@ export async function prepareAgent(
   if (session.activeTurn && !allowFollowup) fail("conflict");
   let mount = await mounted(space, modSpaceId);
   const identity = () =>
-    mount?.id ? JSON.stringify([space.id, modSpaceId, mount.id, mount.updatedAt]) : "";
+    typeof mount?.id === "string" &&
+    mount.id.trim() &&
+    (mount.updatedAt == null || typeof mount.updatedAt === "string")
+      ? JSON.stringify([space.id, modSpaceId, mount.id, mount.updatedAt])
+      : "";
   if (session.activeTurn || busy) {
     if (!mount) fail("conflict");
     if (session.activeTurn) {
@@ -124,7 +128,8 @@ export async function prepareAgent(
       if (!ProductId.safeParse(id).success) fail("forbidden");
       verifyNative(await target.turns.get(id), space, user, sessionId, id);
     }
-    return { mount: identity() };
+    // A fresh probe can establish support; busy reuse needs the SDK's full mount identity.
+    return { mount: mount.updatedAt === undefined ? "" : identity() };
   }
   if (!mount) {
     const files = client.space(modSpaceId).checkpoints.latest().files;
@@ -152,25 +157,27 @@ async function probe(client: CohubClient, space: Space) {
       "test ! -e /mods/cobo/bin/cobo",
       ...["AGENTS.md", ".cohub/APPEND_SYSTEM.md", ".agents/skills/cobo-delivery/SKILL.md"].flatMap(
         (path) =>
-          ["v2", "v3"].map((version) => `grep -Fq cobo-delivery-${version} /mods/cobo/${path}`),
+          ["v2", "v3"].map(
+            (version) => `command -p grep -Fq cobo-delivery-${version} /mods/cobo/${path}`,
+          ),
       ),
       "test -r /mods/cobo/tools/cobo.ts",
-      "grep -Fq cobo-memory-v1 /mods/cobo/tools/cobo.ts",
+      "command -p grep -Fq cobo-memory-v1 /mods/cobo/tools/cobo.ts",
       "test -r /mods/cobo/tools/memory-state.ts",
       "command -v flock >/dev/null",
       "command -v node >/dev/null",
-      "grep -Fq cobo-memory-v1 /mods/cobo/.agents/skills/cobo-memory/SKILL.md",
+      "command -p grep -Fq cobo-memory-v1 /mods/cobo/.agents/skills/cobo-memory/SKILL.md",
       "test -f /mods/cobo/.agents/SYSTEM.md",
       "test ! -L /mods/cobo/.agents/SYSTEM.md",
       "test -s /mods/cobo/.agents/SYSTEM.md",
-      "/bin/bash /mods/cobo/.cohub/setup.sh",
+      "/bin/bash /mods/cobo/.cohub/setup.sh >/dev/null",
       "test ! -L /workspace/.agents",
       "test -f /workspace/.agents/SYSTEM.md",
       "test ! -L /workspace/.agents/SYSTEM.md",
       "cmp -s /mods/cobo/.agents/SYSTEM.md /workspace/.agents/SYSTEM.md",
       'test "$(command -v cobo)" = /home/node/.local/bin/cobo',
       "cobo --help >/dev/null",
-      `if test ! -L /mods/cobo/AGENTS.md && /usr/bin/grep -Fq ${deltaMarker} /mods/cobo/AGENTS.md; then echo ${deltaMarker}; fi`,
+      `if test ! -L /mods/cobo/AGENTS.md && command -p grep -Fq ${deltaMarker} /mods/cobo/AGENTS.md; then echo ${deltaMarker}; fi`,
     ].join(" && "),
   });
   const run = await client.tasks.wait(taskRunId, { timeoutMs: 60_000 });

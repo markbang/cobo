@@ -1,6 +1,6 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { appendFileSync, cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { WorkbenchSnapshot } from "@cobo/protocol";
@@ -47,6 +47,7 @@ function fixture() {
     filename: "",
     response: "[file]",
     probeOutput: "",
+    mount: { id: "mounted", updatedAt: null as string | null },
     writes: [] as string[],
     sessions: 0,
     creates: [] as unknown[],
@@ -159,7 +160,7 @@ function fixture() {
           return json({ ok: true });
         }
         const mod = {
-          id: "mounted",
+          ...observed.mount,
           spaceId,
           enabled: fault !== "disabled",
           mountSlug: "cobo",
@@ -287,7 +288,7 @@ function fixture() {
             session,
             turn: {
               ...turn,
-              status: fault === "hold" ? "running" : "completed",
+              status: fault === "hold" || fault === "failed" ? "running" : "completed",
               meta: direct || fault === "start-chat" ? { mode: "chat" } : null,
               sessionId: fault === "misrouted" ? "other" : sessionId,
             },
@@ -303,7 +304,8 @@ function fixture() {
             turn: {
               ...turn,
               id: fault === "other-turn" ? "stale" : id,
-              status: fault === "unfinished" ? "running" : "completed",
+              status:
+                fault === "unfinished" ? "running" : fault === "failed" ? "failed" : "completed",
               meta: fault === "end-chat" ? { mode: "chat" } : null,
               userUuid: fault === "other-user" ? "bob" : userUuid,
               executionKind: fault === "note" ? "note" : "agent",
@@ -583,7 +585,7 @@ test("installation is opt-in, non-destructive, idle-only, verified and retryable
         "test -f /mods/cobo/.agents/SYSTEM.md",
         "test ! -L /mods/cobo/.agents/SYSTEM.md",
         "test -s /mods/cobo/.agents/SYSTEM.md",
-        "/bin/bash /mods/cobo/.cohub/setup.sh",
+        "/bin/bash /mods/cobo/.cohub/setup.sh >/dev/null",
         "test ! -L /workspace/.agents",
         "test -f /workspace/.agents/SYSTEM.md",
         "test ! -L /workspace/.agents/SYSTEM.md",
@@ -601,6 +603,41 @@ test("installation is opt-in, non-destructive, idle-only, verified and retryable
   expect(observed.commands[0]).toContain(
     "grep -Fq cobo-memory-v1 /mods/cobo/.agents/skills/cobo-memory/SKILL.md",
   );
+});
+
+test("the actual preflight isolates setup output and reads the Mod with a system grep", async () => {
+  const { start, observed } = fixture();
+  const { alice } = start();
+  await finish(
+    alice,
+    await alice.sendMessage({ text: "Start" }, (await alice.workbench()).viewer.id),
+  );
+  const home = mkdtempSync(join(tmpdir(), "cobo-probe-"));
+  cleanups.push(() => rmSync(home, { recursive: true, force: true }));
+  const mod = join(home, "mod");
+  cpSync(join(import.meta.dir, "../../cobo-cli/platform-mod"), mod, { recursive: true });
+  const marker = "cobo-context-delta-v1";
+  const guide = join(mod, "AGENTS.md");
+  writeFileSync(guide, readFileSync(guide, "utf8").replaceAll(marker, "legacy"));
+  const command = observed.commands[0]
+    .replaceAll("/mods/cobo", '"$MOD"')
+    .replaceAll("/home/node", '"$HOME"')
+    .replaceAll("/workspace", '"$PWD"');
+  function probe() {
+    const result = Bun.spawnSync(["/bin/sh", "-c", command], {
+      cwd: home,
+      env: { HOME: home, MOD: mod, PATH: `${home}/.local/bin:${process.env.PATH}` },
+    });
+    expect(result.exitCode).toBe(0);
+    return result.stdout.toString();
+  }
+  expect(probe()).toBe("");
+  writeFileSync(join(home, ".local/bin/grep"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const setup = join(mod, ".cohub/setup.sh");
+  writeFileSync(setup, `echo ${marker}\n${readFileSync(setup, "utf8")}`);
+  expect(probe()).toBe("");
+  appendFileSync(guide, `\n${marker}\n`);
+  expect(probe()).toBe(`${marker}\n`);
 });
 
 test("failed probes log only a fixed category without changing the public error", async () => {
@@ -774,6 +811,59 @@ test("delta requires a verified Mod and a warm accepted context, isolated per us
   expect(await ask(next.alice)).not.toHaveProperty("bot");
   observed.probeOutput = "";
   expect((await ask(next.alice)).bot.slug).toBe("cos");
+});
+
+test("accepted failures can seed a delta but hashed user turns never offer file retry, even after recovery", async () => {
+  const { start, observed } = fixture();
+  const old = start();
+  const owner = (await old.alice.workbench()).viewer.id;
+  observed.probeOutput = "cobo-context-delta-v1";
+  async function send(text: string, fault: string) {
+    observed.fault = fault;
+    const state = await finish(old.alice, await old.alice.sendMessage({ text }, owner));
+    const item = state.thread.at(-1)!;
+    expect(item).toMatchObject({
+      role: "user",
+      parts: [{ text }],
+      status: fault === "chat" ? "complete" : "failed",
+    });
+    expect(item).not.toHaveProperty("canRecheck");
+    return item;
+  }
+  await send("Rejected", "start-chat");
+  await send("Accepted", "failed");
+  const failed = await send("Delta failure", "failed");
+  const last = await send("Delta success", "chat");
+  expect(observed.prompts.map((p) => !!JSON.parse(p.content[0].text).bot)).toEqual([
+    true,
+    true,
+    false,
+    false,
+  ]);
+  for (const item of [failed, last]) {
+    const row = old.db.select().from(messages).where(eq(messages.id, item.id)).get()!;
+    expect(row.agentPromptHash).toMatch(/^[a-f0-9]{64}$/);
+    await expect(old.alice.recheckFile(item.id)).rejects.toMatchObject({ status: 404 });
+  }
+  old.db
+    .update(messages)
+    .set({ itemJson: { ...last, status: "streaming" } })
+    .where(eq(messages.id, last.id))
+    .run();
+  await old.stop();
+  observed.fault = "failed";
+  const { alice, db } = start();
+  const initial = await alice.workbench();
+  const restored =
+    initial.thread.at(-1)?.status === "streaming" ? await finish(alice, initial) : initial;
+  expect(restored.thread.at(-1)).toEqual({ ...last, status: "failed" });
+  db.update(messages)
+    .set({ itemJson: { ...last, status: "failed", parts: [], canRecheck: true } })
+    .where(eq(messages.id, last.id))
+    .run();
+  expect((await alice.workbench()).thread.at(-1)).not.toHaveProperty("canRecheck");
+  await expect(alice.recheckFile(last.id)).rejects.toMatchObject({ status: 404 });
+  expect(observed.reads).toBeEmpty();
 });
 
 test("only changes to the transmitted shared and personal hints refresh the full context", async () => {
@@ -1059,9 +1149,18 @@ test("legacy file retries still require write evidence and safe bytes", async ()
   }
 });
 
-test("a refresh preserves both user messages while the same Bot verifies them in flight", async () => {
+test.each([
+  { label: "legacy", marker: "", mount: {}, delta: false },
+  { label: "same", mount: {}, delta: true },
+  { label: "changed timestamp", mount: { updatedAt: "2026-12-31T16:00:00Z" }, delta: false },
+  { label: "missing timestamp", mount: { updatedAt: undefined }, delta: false },
+  { label: "non-string timestamp", mount: { updatedAt: 1 }, delta: false },
+  { label: "replaced", mount: { id: "another" }, delta: false },
+  { label: "unknown", mount: { id: "" }, delta: false },
+])("busy refresh and mount proof: $label", async ({ marker, mount, delta }) => {
   const { start, observed } = fixture();
   const { alice, db } = start();
+  observed.probeOutput = marker ?? "cobo-context-delta-v1";
   Object.assign(observed, { fault: "hold", response: `PRIVATE RAW ${question}` });
   const owner = (await alice.workbench()).viewer.id;
   const initial = await alice.sendMessage({ text: "怎么排？" }, owner);
@@ -1070,6 +1169,7 @@ test("a refresh preserves both user messages while the same Bot verifies them in
   expect((await alice.workbench()).thread).toEqual(initial.thread);
   expect(observed.prompts).toHaveLength(1);
   observed.verifying = Promise.withResolvers<void>();
+  Object.assign(observed.mount, mount);
   const followup = await alice.sendMessage({ text: "Again" }, owner);
   expect(observed.mounts).toHaveLength(1);
   expect(observed.commands).toHaveLength(1);
@@ -1082,6 +1182,7 @@ test("a refresh preserves both user messages while the same Bot verifies them in
     "怎么排？",
     "Again",
   ]);
+  expect(observed.prompts.map((p) => !!JSON.parse(p.content[0].text).bot)).toEqual([true, !delta]);
   expect((await alice.workbench()).thread).toEqual(followup.thread);
   observed.release.resolve();
   const final = await finish(alice, followup);
