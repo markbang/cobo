@@ -1,6 +1,7 @@
 import { Preferences, ProductId } from "@cobo/protocol";
 import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
+import { noteAgentAction } from "../agent-submissions";
 import { readAgentExecution } from "../auth/agent-execution";
 import { hookDeliveries } from "../db";
 import { bindReceipt, deliveryId } from "../delivery";
@@ -98,6 +99,7 @@ const receipt = z.object({
 });
 
 async function deliver(workspace: Workspace, call: CliCall) {
+  noteAgentAction(workspace, call);
   const { db, userId, space } = workspace;
   const { source, action, sessionId, turnId, deliveryKey, payload } = call;
   const command = commands[action as keyof typeof commands];
