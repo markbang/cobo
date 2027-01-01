@@ -22,6 +22,8 @@ export type Prompt = {
   onAccepted?: (turnId: string) => void;
   compactFirst?: boolean;
   native?: boolean;
+  liveFollowup?: boolean;
+  isUserTurn?: (turnId: string) => boolean;
   privateNotes?: boolean;
   model?: string;
   provider?: string;
@@ -39,7 +41,13 @@ export type FileRecheck = {
 };
 export type SettledTurn = { prompt: string; text: string; failed?: boolean };
 // Full snapshots, not deltas: a new model round can replace earlier text.
-export type Reply = { turnId: string; text: string; done: boolean; deliveryPath?: string };
+export type Reply = {
+  turnId: string;
+  text: string;
+  done: boolean;
+  deliveryPath?: string;
+  mergedIntoTurnId?: string;
+};
 export type Mount = { id: string; modSpaceId: string; mountSlug: string; enabled: boolean };
 export type CronSpec = {
   native?: boolean;
@@ -59,7 +67,12 @@ export interface AssistantSpace {
   readonly files: SpaceFiles;
   createSession(role: "main" | "memory"): Promise<string>;
   checkSession(sessionId: string): Promise<void>;
-  prepareAgent?(sessionId: string, modSpaceId: string, busy: boolean): Promise<void>;
+  prepareAgent?(
+    sessionId: string,
+    modSpaceId: string,
+    busy: boolean,
+    allowFollowup?: boolean,
+  ): Promise<void>;
   recheckFile?(turnId: string, input: FileRecheck): Promise<string>;
   stream(input: Prompt): AsyncIterable<Reply>;
   submit(input: Prompt): Promise<string>;
@@ -69,6 +82,7 @@ export interface AssistantSpace {
     sessionId: string,
     turnId: string,
     signal: AbortSignal,
+    onMerged?: (mergedIntoTurnId: string) => void,
   ): Promise<"completed" | "failed">;
   memoryPass?(input: Prompt): Promise<string>;
   promptCache(sessionId: string): Promise<PromptCache | null>;

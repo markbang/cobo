@@ -10,12 +10,12 @@ import {
 } from "@neta-art/cohub";
 import { prepareAgent } from "./agent";
 import {
+  completedNativeTurn,
   nativeDefaults,
   privateStream,
   steer,
   submitNative,
   verifyNative,
-  waitNative,
 } from "./native";
 import { readPromptCache } from "./prompt-cache";
 import { recheckDelivery, sourceText, streamReply, textOf } from "./stream";
@@ -191,11 +191,11 @@ function bind(client: CohubClient, space: Space, user: string): AssistantSpace {
       if (session.id !== id || session.spaceId !== space.id)
         throw new Error("Unexpected session owner");
     },
-    prepareAgent: (sessionId, modSpaceId, busy) =>
-      prepareAgent(client, space, user, sessionId, modSpaceId, busy),
+    prepareAgent: (sessionId, modSpaceId, busy, allowFollowup) =>
+      prepareAgent(client, space, user, sessionId, modSpaceId, busy, allowFollowup),
     recheckFile: (turnId, input) => recheckDelivery(space, input, user, turnId),
     stream: (input) =>
-      input.privateNotes || input.native || input.outputDir !== undefined
+      input.privateNotes || input.native || input.liveFollowup || input.outputDir !== undefined
         ? privateStream(client, space, user, input)
         : streamReply(space, input),
     async createWorker() {
@@ -211,7 +211,12 @@ function bind(client: CohubClient, space: Space, user: string): AssistantSpace {
       return session.id;
     },
     steer: (input) => steer(space, user, input),
-    waitNative: (sessionId, turnId, signal) => waitNative(space, user, sessionId, turnId, signal),
+    async waitNative(sessionId, turnId, signal, onMerged) {
+      const root = await completedNativeTurn(space, user, sessionId, turnId, signal, !!onMerged);
+      if (!root) return "failed";
+      if (root !== turnId) onMerged?.(root);
+      return "completed";
+    },
     async submit(input) {
       if (input.native) return (await submitNative(client, space, user, input)).turnId;
       const { sessionId, clientMessageId, compactFirst, text } = input;

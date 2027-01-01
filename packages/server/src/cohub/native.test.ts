@@ -56,7 +56,17 @@ async function fixture() {
     } as Record<string, unknown>,
     history: [previous] as Record<string, unknown>[],
     ttl: { short: 300, long: 3600 } as Record<string, number>,
+    active: { ...turn, id: "active", status: "running", userText: "original", intent: "steer" },
+    middle: {
+      ...turn,
+      id: "middle",
+      status: "merged",
+      userText: "second",
+      intent: "steer",
+      summary: { reason: "merge", mergedIntoTurnId: "active" },
+    } as Record<string, unknown>,
     steered: { ...turn, intent: "steer" },
+    lostRace: false,
     replacement: "",
     mounted: true,
     webhookLists: [] as unknown[][],
@@ -98,11 +108,11 @@ async function fixture() {
         case "GET /api/sessions/main/turns/new":
           return Response.json({ session: state.session, turn: state.readback });
         case "GET /api/sessions/main/turns/active":
-          return Response.json({
-            session: state.session,
-            turn: { ...turn, id: "active", status: "running" },
-          });
+          return Response.json({ session: state.session, turn: state.active });
+        case "GET /api/sessions/main/turns/middle":
+          return Response.json({ session: state.session, turn: state.middle });
         case "POST /api/spaces/mine/sessions/main/turns/new/steer":
+          if (state.lostRace) return Response.json({ code: "not_queued" }, { status: 409 });
           return Response.json({ ok: true, turn: state.steered, affectedTurns: [] });
         case "POST /api/spaces/mine/sessions/main/turns/new/cancel":
           return Response.json({ ok: true, turn: { ...turn, status: "cancelled" } });
@@ -353,6 +363,226 @@ test("worker wait returns only verified outcomes and honours abort while queued"
   await expect(wait()).rejects.toThrow("Unverified");
 });
 
+async function live() {
+  const fixtureState = await fixture();
+  const { state, space } = fixtureState;
+  state.history = [{ ...state.active }, { ...turn }];
+  state.active.status = "completed";
+  const users = new Set(["new", "active", "middle"]);
+  const text = JSON.stringify({
+    delivery: "cli",
+    bot: { slug: "cos" },
+    task: prompt.text,
+    outputDir: "bots/cos/deliverables/new",
+  });
+  state.readback.userContent = [{ type: "text", text }];
+  state.readback.userText = text;
+  const events: unknown[] = [];
+  async function consume(signal?: AbortSignal) {
+    for await (const reply of space.stream({
+      ...prompt,
+      text,
+      signal,
+      liveFollowup: true,
+      isUserTurn: (id) => users.has(id),
+      onAccepted: (id) => events.push(id),
+    }))
+      events.push(reply);
+    return events;
+  }
+  return { ...fixtureState, consume, text, events, users };
+}
+
+const merged = {
+  status: "merged",
+  intent: "steer",
+  summary: { reason: "merge", mergedIntoTurnId: "active" },
+};
+const continued = {
+  status: "interrupted",
+  intent: "followup",
+  summary: { reason: "steer", continuedByTurnId: "middle" },
+};
+
+test.each(["merged", "interrupted"])(
+  "steer continuation through %s settles at the final canonical turn, including on recovery",
+  async (status) => {
+    const { state, space, consume, prompts, requests } = await live();
+    state.accepted.status = "running";
+    Object.assign(state.readback, continued);
+    if (status === "interrupted")
+      Object.assign(state.middle, {
+        status,
+        summary: { reason: "steer", continuedByTurnId: "active" },
+      });
+    expect(await consume()).toEqual([
+      "new",
+      { turnId: "new", done: true, text: "", mergedIntoTurnId: "active" },
+    ]);
+    expect(prompts).toHaveLength(1);
+    expect(requests.slice(-3)).toEqual([
+      "GET /api/sessions/main/turns/new",
+      "GET /api/sessions/main/turns/middle",
+      "GET /api/sessions/main/turns/active",
+    ]);
+    const roots: string[] = [];
+    const signal = AbortSignal.timeout(1000);
+    expect(await space.waitNative!(sessionId, "new", signal)).toBe("failed");
+    expect(await space.waitNative!(sessionId, "new", signal, (id) => roots.push(id))).toBe(
+      "completed",
+    );
+    expect(roots).toEqual(["active"]);
+  },
+);
+
+test("continuations require explicit steer links and consistent native identities throughout", async () => {
+  const { state, consume } = await live();
+  state.accepted.status = "running";
+  Object.assign(state.readback, continued);
+  const original = state.middle;
+  for (const patch of [
+    { sessionId: "other" },
+    { userUuid: "other" },
+    { id: "other" },
+    { sourceTurnId: "other" },
+    { sourceSessionId: "other" },
+    { intent: "followup" },
+    { userText: null },
+    { summary: { mergedIntoTurnId: "new" } },
+    { summary: { reason: "abort", mergedIntoTurnId: "active" } },
+    { status: "interrupted", summary: { reason: "abort", continuedByTurnId: "active" } },
+    { status: "interrupted", summary: { reason: "steer", interruptedByTurnId: "active" } },
+    {
+      status: "interrupted",
+      summary: { reason: "steer", continuedByTurnId: "active", mergedIntoTurnId: "active" },
+    },
+  ]) {
+    state.middle = { ...original, ...patch };
+    await expect(consume()).rejects.toThrow();
+  }
+  state.middle = original;
+  state.active.intent = "followup";
+  await expect(consume()).rejects.toThrow();
+});
+
+test.each(["internal", "queued internal", "raced", "foreign"])(
+  "a queued user follows but never interrupts %s work",
+  async (kind) => {
+    const { state, users, consume, requests, prompts } = await live();
+    if (kind === "internal") users.delete("active");
+    if (kind === "queued internal") state.history.push({ ...turn, id: "report" });
+    if (kind === "raced") state.history[0].status = "completed";
+    if (kind === "foreign") state.history[0].userUuid = "foreign";
+    expect(await consume()).toEqual(["new", { turnId: "new", done: true, text: "" }]);
+    expect(prompts).toHaveLength(1);
+    expect(requests.join(" ")).not.toMatch(/steer|cancel|abort/);
+  },
+);
+
+test.each([true, false])(
+  "live prompt verifies the queued ID and its completed root even on steer conflict=%s",
+  async (lostRace) => {
+    const { state, requests, prompts, text, consume } = await live();
+    Object.assign(state.readback, merged);
+    state.lostRace = lostRace;
+    expect(await consume()).toEqual([
+      "new",
+      { turnId: "new", done: true, text: "", mergedIntoTurnId: "active" },
+    ]);
+    expect(prompts).toEqual([
+      {
+        ...defaults,
+        sessionId,
+        clientMessageId: prompt.clientMessageId,
+        compactFirst: false,
+        content: [{ type: "text", text }],
+        intent: "followup",
+      },
+    ]);
+    expect(requests.slice(2)).toEqual([
+      "POST /api/spaces/mine/prompt",
+      "GET /api/sessions/main/turns/index",
+      "POST /api/spaces/mine/sessions/main/turns/new/steer",
+      "GET /api/sessions/main/turns/new",
+      "GET /api/sessions/main/turns/active",
+    ]);
+  },
+);
+
+test("an already merged prompt rechecks its root without steering again", async () => {
+  const { state, consume, requests } = await live();
+  Object.assign(state.accepted, merged);
+  Object.assign(state.readback, merged);
+  expect(await consume()).toEqual([
+    "new",
+    { turnId: "new", done: true, text: "", mergedIntoTurnId: "active" },
+  ]);
+  expect(requests.at(-1)).toBe("GET /api/sessions/main/turns/active");
+  expect(requests.join(" ")).not.toMatch(/steer|abort|cancel/);
+});
+
+test.each(["queued", "running", "completed"])(
+  "live %s survives completion races without cancellation, replay or exposing notes",
+  async (status) => {
+    const { state, consume, requests, prompts } = await live();
+    state.accepted.status = status;
+    state.lostRace = true;
+    expect(await consume()).toEqual(["new", { turnId: "new", done: true, text: "" }]);
+    expect(prompts).toHaveLength(1);
+    expect(requests.filter((request) => request.endsWith("/steer"))).toHaveLength(
+      status === "queued" ? 1 : 0,
+    );
+    expect(requests.join(" ")).not.toMatch(
+      /cancel|abort|intermediate|stream-snapshot|turns\/active/,
+    );
+  },
+);
+
+test("live merges reject missing, foreign or failed evidence and never expose interim output", async () => {
+  const { state, consume, events } = await live();
+  Object.assign(state.readback, merged);
+  const original = state.readback;
+  for (const patch of [
+    { summary: null },
+    { summary: { mergedIntoTurnId: "new" } },
+    { summary: { mergedIntoTurnId: "../other" } },
+    { userContent: [{ type: "text", text: "other" }], userText: "other" },
+    { userUuid: "other" },
+  ]) {
+    state.readback = { ...original, ...patch };
+    await expect(consume()).rejects.toThrow();
+  }
+  state.readback = original;
+  const active = state.active;
+  for (const patch of [
+    { status: "failed" },
+    { status: "merged" },
+    { sessionId: "other" },
+    { userUuid: "other" },
+    { executionKind: "note" },
+    { meta: { accessMode: "read_only" } },
+  ]) {
+    state.active = { ...active, ...patch };
+    await expect(consume()).rejects.toThrow();
+  }
+  state.active = { ...active, status: "running" };
+  await expect(consume(AbortSignal.timeout(100))).rejects.toThrow();
+  expect(events.every((event) => event === "new")).toBeTrue();
+});
+
+test("recovery may explicitly follow a verified merged user turn; assignments cannot", async () => {
+  const { state, space } = await live();
+  Object.assign(state.readback, merged);
+  const signal = AbortSignal.timeout(1000);
+  const roots: string[] = [];
+  const follow = () => space.waitNative!(sessionId, "new", signal, (id) => roots.push(id));
+  expect(await space.waitNative!(sessionId, "new", signal)).toBe("failed");
+  expect(await follow()).toBe("completed");
+  state.active.status = "failed";
+  expect(await follow()).toBe("failed");
+  expect(roots).toEqual(["active"]);
+});
+
 test("steering verifies the active task then steers the newly queued prompt, not the running turn", async () => {
   const { space, state, requests, prompts } = await fixture();
   const steer = () =>
@@ -426,6 +656,26 @@ test("webhook readiness waits for the authorized registry, not a successful file
   await expect(space.waitWebhooks!([name], AbortSignal.timeout(25))).rejects.toThrow();
   // No remaining response: a stalled registry read is also bounded.
   await expect(space.waitWebhooks!([name], AbortSignal.timeout(25))).rejects.toThrow();
+  expect(requests.every((request) => request.startsWith("GET "))).toBeTrue();
+});
+
+test("only followups in a verified busy workspace skip setup without mounting anything", async () => {
+  const { space, state, requests } = await fixture();
+  const prepare = (busy: boolean) => space.prepareAgent!(sessionId, "mod", busy, true);
+  await prepare(true);
+  state.session.activeTurn = { id: "active" };
+  await prepare(false);
+  await expect(space.prepareAgent!(sessionId, "mod", true)).rejects.toThrow("conflict");
+  state.active.userUuid = "foreign";
+  await expect(prepare(true)).rejects.toThrow("Unverified");
+  state.active.userUuid = userUuid;
+  await expect(space.prepareAgent!(sessionId, "other", true, true)).rejects.toThrow("conflict");
+  state.mounted = false;
+  await expect(prepare(false)).rejects.toThrow("conflict");
+  state.session.activeTurn = null;
+  await expect(prepare(true)).rejects.toThrow("conflict");
+  state.session.userUuid = "foreign";
+  await expect(prepare(true)).rejects.toThrow("forbidden");
   expect(requests.every((request) => request.startsWith("GET "))).toBeTrue();
 });
 

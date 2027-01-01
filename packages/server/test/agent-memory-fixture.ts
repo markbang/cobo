@@ -93,6 +93,7 @@ function memoryFiles(workspace: string) {
 
 export type MemoryStep = {
   task: string;
+  mergedTasks?: string[];
   tool?: { action: "learn" | "remember" | "forget"; text: string };
   pass?: { scope: "shared" | "personal"; text: string }[];
   core?: { shared: string[]; personal: string[] };
@@ -186,12 +187,15 @@ export function agentMemoryFixture({
         const userText = content[0].text;
         assert.match(userText, /^Memory pass:/);
         const payload = JSON.parse(userText.split("\n").at(-1));
-        const step = expectedPasses.get(payload.user);
+        const step = expectedPasses.get(
+          Array.isArray(payload.user) ? payload.user[0] : payload.user,
+        );
         assert.ok(step, "Unexpected memory pass");
         expectedPasses.delete(step.task);
         const personal = [...(step.core?.personal ?? [])];
         if (step.tool?.action === "learn") personal.unshift(step.tool.text);
-        assert.deepEqual(payload, { user: step.task, ...(personal.length && { personal }) });
+        const user = step.mergedTasks ? [step.task, ...step.mergedTasks] : step.task;
+        assert.deepEqual(payload, { user, ...(personal.length && { personal }) });
         const session = { id: sessionId, spaceId, userUuid };
         const turn = {
           id: crypto.randomUUID(),

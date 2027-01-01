@@ -1,5 +1,6 @@
 import { writeFile } from "node:fs/promises";
-import { expect, test, type CDPSession } from "@playwright/test";
+import { expect, test, type Browser, type CDPSession } from "@playwright/test";
+import { agentTest } from "./parity";
 
 // Playwright forces focus (and hence visibility) on managed pages. Use a native
 // Chromium window for this check so visibilitychange comes from the browser.
@@ -31,7 +32,10 @@ async function attach(root: CDPSession, targetId: string) {
   };
 }
 
-function watchWorkbench() {
+function watchWorkbench(active: boolean) {
+  const message = active
+    ? document.querySelector<HTMLElement>(".messages article.user .bubble")
+    : null;
   const nav = document.querySelector("nav")!;
   const input = document.querySelector<HTMLTextAreaElement>("main textarea")!;
   const draft = input.value;
@@ -62,7 +66,13 @@ function watchWorkbench() {
   function frame() {
     if (events.includes("visible") && !document.hidden) {
       frames++;
-      if (!visible(nav) || !visible(input) || input.value !== draft) blank++;
+      if (
+        !visible(nav) ||
+        !visible(input) ||
+        input.value !== draft ||
+        (active && (!message || !visible(message)))
+      )
+        blank++;
     }
     requestAnimationFrame(frame);
   }
@@ -77,12 +87,10 @@ function watchWorkbench() {
   });
 }
 
-test("minimize and restore refreshes the same workbench without blank frames or lost draft", async ({
-  browser,
-  baseURL,
-}, info) => {
+async function checkRestore(browser: Browser, baseURL: string, task?: string) {
   const root = await browser.newBrowserCDPSession();
-  const { targetId } = await root.send("Target.createTarget", { url: `${baseURL}/api/auth/login` });
+  const url = task ? baseURL : `${baseURL}/api/auth/login`;
+  const { targetId } = await root.send("Target.createTarget", { url });
   try {
     const { windowId } = await root.send("Browser.getWindowForTarget", { targetId });
     const send = await attach(root, targetId);
@@ -92,10 +100,14 @@ test("minimize and restore refreshes the same workbench without blank frames or 
       .poll(async () => (await root.send("Target.getTargetInfo", { targetId })).targetInfo.url)
       .toBe(`${baseURL}/`);
     await expect.poll(() => evaluate(`!!document.querySelector('main textarea')`)).toBe(true);
+    if (task)
+      await expect
+        .poll(() => evaluate(`document.querySelector('.messages article.user .bubble')?.innerText`))
+        .toBe(task);
     await evaluate(`document.querySelector('main textarea').focus()`);
     const draft = "晨报也加上天气";
     await send("Input.insertText", { text: draft });
-    await evaluate(`const report = (${watchWorkbench.toString()})();`);
+    await evaluate(`const report = (${watchWorkbench.toString()})(${!!task});`);
     const sample = () =>
       evaluate("report()") as Promise<ReturnType<ReturnType<typeof watchWorkbench>>>;
     await expect.poll(async () => (await sample()).draft).toBe(draft);
@@ -105,7 +117,7 @@ test("minimize and restore refreshes the same workbench without blank frames or 
     await expect.poll(async () => (await sample()).frames).toBeGreaterThan(2);
     await expect.poll(async () => (await sample()).refreshed).toBe(true);
     const result = await sample();
-    await writeFile(info.outputPath("visibility.json"), JSON.stringify(result));
+    await writeFile(test.info().outputPath("visibility.json"), JSON.stringify(result));
     expect(result).toMatchObject({
       draft,
       events: ["hidden", "visible"],
@@ -116,4 +128,23 @@ test("minimize and restore refreshes the same workbench without blank frames or 
     await root.send("Target.closeTarget", { targetId });
     await root.detach();
   }
-});
+}
+
+test("minimize and restore refreshes the same workbench without blank frames or lost draft", async ({
+  browser,
+  baseURL,
+}) => checkRestore(browser, baseURL!));
+
+const live = { task: "核对明早的日程。", commands: [["say", "正在核对。"]], hold: true };
+agentTest(
+  "restoring a working Agent keeps the pending message and follow-up draft visible",
+  [live],
+  async ({ page, send, advance, settled, snapshot }) => {
+    const id = await send(live.task);
+    await expect(page.locator(".messages article.assistant .prose")).toHaveText("正在核对。");
+    await checkRestore(page.context().browser()!, new URL(page.url()).origin, live.task);
+    expect((await snapshot()).thread[0]).toMatchObject({ id, status: "streaming" });
+    advance("continue");
+    await settled(id);
+  },
+);

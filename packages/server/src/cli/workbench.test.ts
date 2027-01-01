@@ -6,7 +6,7 @@ import { parseState } from "../../../cobo-cli/platform-mod/tools/memory-state";
 import { initializeAgentMemory } from "../agent-memory";
 import { openArtifact } from "../artifacts";
 import { FakeCohubAdapter } from "../cohub";
-import { artifacts, assistants, bots, openDatabase, userPreferences, users } from "../db";
+import { artifacts, assistants, bots, messages, openDatabase, userPreferences, users } from "../db";
 import { Feed } from "../feed";
 import type { Workspace } from "../service";
 import { agentTask, forBot } from "../team";
@@ -411,6 +411,29 @@ test("learn verifies the entire original user task before storing a personal cla
   expect(ctx.feed.snapshot().memory).toBeEmpty();
   const file = await ctx.space.files.read("bots/cos/memory/cobo.json");
   expect(parseState(file!.content).forgotten).toHaveLength(1);
+});
+
+test("learn cannot borrow an unbound user or bypass a pending or merged correction", async () => {
+  const { ctx, turn } = await fixture();
+  const text = "I prefer short replies";
+  const learn = { action: "learn", text };
+  const root = turn(text);
+  const internal = turn(text, ctx, false);
+  const followup = addMessage(ctx, "user", [{ type: "markdown", text }]);
+  await expect(internal.run("memory", learn)).rejects.toThrow("forbidden");
+  await expect(root.run("memory", learn)).rejects.toThrow("forbidden");
+  for (const cohubTurnId of [crypto.randomUUID(), root.turnId]) {
+    ctx.db
+      .update(messages)
+      .set({
+        cohubTurnId,
+        itemJson: { ...followup, parts: [{ type: "markdown", text: "Don't save that." }] },
+      })
+      .where(eq(messages.id, followup.id))
+      .run();
+    await expect(root.run("memory", learn)).rejects.toThrow("forbidden");
+  }
+  expect(ctx.feed.snapshot().memory).toBeEmpty();
 });
 
 test("a foreground learn commits while the user turn is still running without an assistant receipt", async () => {

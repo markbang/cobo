@@ -4,8 +4,10 @@ import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import type { SessionFileRecord } from "@neta-art/cohub";
+import { eq } from "drizzle-orm";
 import { createApiRuntime } from "../src";
 import { findUser, registerUser } from "../src/auth/users";
+import { messages } from "../src/db";
 import { serverOptions } from "../src/server";
 import { agentMemoryFixture, type MemoryStep } from "./agent-memory-fixture";
 import { sandbox } from "./parity-cli";
@@ -16,6 +18,10 @@ export type Step = MemoryStep & {
   failed?: boolean;
   file?: { name: string; content: string };
   commands?: string[][];
+  hold?: boolean;
+  queuedStart?: boolean;
+  live?: "steer" | "race";
+  pauseAcceptance?: boolean;
   delegate?: { to: string; goal: string; report: string };
   worker?: { task: string; report: string };
 };
@@ -54,14 +60,19 @@ type Turn = {
   userContent: { type: string; text: string }[];
   executionKind: string;
   status: string;
+  intent: "followup" | "steer";
+  summary?:
+    | { finishReason: "merged"; reason: "merge"; mergedIntoTurnId: string }
+    | { finishReason: "interrupted"; reason: "steer"; continuedByTurnId: string };
   assistantText: string;
   completedAt?: string;
 };
 const turns: Turn[] = [];
+const performing = new Map<Turn, Promise<void>>();
 const sessionTurns = (id: string) => turns.filter((turn) => turn.sessionId === id);
+const running = (id: string) => sessionTurns(id).find((turn) => turn.status === "running");
 function session(id: string) {
-  const activeTurn = sessionTurns(id).find((turn) => turn.status === "running");
-  return { id, spaceId, userUuid, activeTurn };
+  return { id, spaceId, userUuid, activeTurn: script[0].queuedStart ? undefined : running(id) };
 }
 function commands(turn: Turn) {
   const { token, requests } = cli.issue(userUuid, spaceId, turn.sessionId, turn.id);
@@ -128,6 +139,8 @@ async function perform(turn: Turn) {
     await gate("continue").promise;
   }
   for (const args of step.commands ?? []) await run(args);
+  if (step.mergedTasks) return;
+  if (step.hold) await gate("continue").promise;
   if (step.file) {
     const { name, content } = step.file;
     assert.match(outputDir, /^bots\/cos\/deliverables\/[a-f0-9-]{36}$/);
@@ -179,6 +192,55 @@ async function perform(turn: Turn) {
   finish(turn, step.failed);
 }
 
+async function continueTask(active: Turn, updates: Turn[]) {
+  const current = updates.at(-1)!;
+  const step = script[active.sequence - 1];
+  const ended = new Date().toISOString();
+  active.status = "interrupted";
+  active.completedAt = ended;
+  active.summary = {
+    finishReason: "interrupted",
+    reason: "steer",
+    continuedByTurnId: updates[0].id,
+  };
+  for (const merged of updates.slice(0, -1)) {
+    merged.status = "merged";
+    merged.completedAt = ended;
+    merged.summary = { finishReason: "merged", reason: "merge", mergedIntoTurnId: current.id };
+  }
+  current.status = "running";
+  const run = commands(current);
+  for (const update of updates) await run(["say", script[update.sequence - 1].answer!]);
+  await gate("continue").promise;
+  await run(["say", step.answer!]);
+  finish(current);
+}
+
+async function steer(sessionId: string, turnId: string) {
+  const active = running(sessionId);
+  const history = sessionTurns(sessionId);
+  const queued = history.find((turn) => turn.id === turnId);
+  assert.ok(active && queued);
+  assert.notEqual(active.id, queued.id);
+  assert.equal(queued.status, "queued");
+  assert.equal(queued.intent, "followup");
+  const step = script[queued.sequence - 1];
+  if (step.live === "race") {
+    gate("continue").resolve();
+    await performing.get(active);
+    assert.equal(active.status, "completed");
+    queued.status = "running";
+    return json({ code: "conflict", message: "Already running" }, { status: 409 });
+  }
+  assert.equal(step.live, "steer");
+  queued.intent = "steer";
+  const response = json({ ok: true, turn: queued, affectedTurns: [queued] });
+  const updates = history.filter((turn) => turn.intent === "steer" && turn.status === "queued");
+  if (updates.length === script[active.sequence - 1].mergedTasks?.length)
+    void continueTask(active, updates).catch(fatal);
+  return response;
+}
+
 function fatal(error: unknown): never {
   console.error(error);
   process.exit(1);
@@ -205,7 +267,8 @@ const upstream = Bun.serve({
       sessions.add(id);
       return json({ session: session(id) });
     }
-    if (path === `${root}/mods`)
+    if (path === `${root}/mods`) {
+      if (script[turns.length]?.pauseAcceptance) await gate("accept").promise;
       return json({
         items: [
           {
@@ -217,7 +280,9 @@ const upstream = Bun.serve({
           },
         ],
       });
+    }
     if (path === `${root}/commands`) {
+      assert.ok(!turns.some((turn) => turn.status === "running"), "setup during activity");
       cli.probe((await req.json()).command);
       return json({ taskRunId: "probe" });
     }
@@ -232,6 +297,13 @@ const upstream = Bun.serve({
         return json({ path: target, type: "file", size: statSync(disk).size });
       return new Response(readFileSync(disk));
     }
+    const steerPath =
+      /^\/api\/spaces\/personal-alice\/sessions\/([^/]+)\/turns\/([^/]+)\/steer$/.exec(path);
+    if (steerPath) {
+      assert.equal(req.method, "POST");
+      assert.ok(!execution);
+      return steer(steerPath[1], steerPath[2]);
+    }
     const id = path.split("/")[3];
     const base = `/api/sessions/${id}`;
     if (sessions.has(id)) {
@@ -242,7 +314,16 @@ const upstream = Bun.serve({
       const turn = history.find((t) => path === `${base}/turns/${t.id}`);
       if (turn) {
         // Long-poll the foreground read. CLI verification reads the same turn while it is running.
-        if (!execution && turn.status === "running") await perform(turn);
+        if (
+          !execution &&
+          turn.status === "running" &&
+          turn.intent === "followup" &&
+          !performing.has(turn)
+        ) {
+          const task = perform(turn);
+          performing.set(turn, task);
+          await task;
+        }
         return json({ session: session(id), turn });
       }
     }
@@ -271,11 +352,26 @@ const upstream = Bun.serve({
       }
     }
     const handled = await memory.handle(req);
+    if (handled && path === `${root}/prompt` && script[0].mergedTasks) {
+      const final = turns.at(-1)!;
+      assert.equal(final.status, "completed");
+      assert.equal(final.intent, "steer");
+      const items = db.select().from(messages).all();
+      const users = items.filter(({ itemJson }) => itemJson.role === "user");
+      assert.equal(users.length, 1 + script[0].mergedTasks.length);
+      for (const row of users) {
+        assert.equal(row.itemJson.status, "complete");
+        assert.equal(row.cohubSessionId, final.sessionId);
+        assert.equal(row.cohubTurnId, final.id);
+      }
+    }
     if (handled) return handled;
     if (path === `${root}/prompt`) {
       const {
         sessionId,
         content,
+        clientMessageId,
+        intent = "followup",
         mode,
         harness,
         accessMode,
@@ -297,21 +393,40 @@ const upstream = Bun.serve({
         assert.equal(JSON.parse(userText).delivery, "cli");
         assert.deepEqual([model, thinkingLevel, contextWindow], ["gpt-6.3-astra", "high", 400000]);
       }
-      if (!execution && turns.length) assert.equal(sessionId, turns[0].sessionId);
+      const history = sessionTurns(sessionId);
+      const active = running(sessionId);
+      if (!execution) {
+        if (turns.length) assert.equal(sessionId, turns[0].sessionId);
+        const step = script[history.length];
+        assert.equal(Boolean(active), Boolean(step.live));
+        assert.equal(intent, "followup");
+        const { task, bot, outputDir } = JSON.parse(userText);
+        assert.equal(task, step.task);
+        assert.equal(bot.slug, "cos");
+        assert.match(outputDir, /^bots\/cos\/deliverables\/[a-f0-9-]{36}$/);
+        const user = db.select().from(messages).where(eq(messages.id, clientMessageId)).get();
+        assert.equal(user?.itemJson.role, "user");
+        assert.deepEqual(user?.itemJson.parts, [{ type: "markdown", text: task }]);
+      }
+      const id = crypto.randomUUID();
       const turn = {
-        id: crypto.randomUUID(),
+        id,
+        sourceTurnId: id,
+        sourceSessionId: sessionId,
         sessionId,
         userUuid,
         userText,
         userContent: content,
         meta: { harness, accessMode, model, provider, thinkingLevel, contextWindow },
-        sequence: sessionTurns(sessionId).length + 1,
-        status: "running",
+        sequence: history.length + 1,
+        intent,
+        status: active ? "queued" : "running",
         executionKind: "agent",
         assistantText: "PRIVATE_DRAFT",
       };
       turns.push(turn);
-      return json({ mode: "immediate", session: session(sessionId), turn });
+      const receipt = script[history.length]?.queuedStart ? { ...turn, status: "queued" } : turn;
+      return json({ mode: "immediate", session: session(sessionId), turn: receipt });
     }
     throw new Error(`Unexpected upstream request: ${req.method} ${path}`);
   },

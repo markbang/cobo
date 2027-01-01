@@ -10,7 +10,7 @@ import {
   UpdateLoop,
   UpdatePreferences,
 } from "@cobo/protocol";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import { changeAgentMemory, refreshAgentMemory } from "./agent-memory";
@@ -21,12 +21,12 @@ import { agentWebhook, setupAutomation } from "./cli/automation";
 import { cliCallback } from "./cli/router";
 import { MemoryFiles } from "./cohub/fake";
 import { outputFilter } from "./cohub/output";
-import { artifacts, loops, messages, notifications } from "./db";
+import { artifacts, loops, messages, notifications, workers } from "./db";
 import { demoArtifacts } from "./demo-artifacts";
 import { filesChanged } from "./demo-loops";
 import { body, errorResponse, fail, parse, unwrap } from "./errors";
-import { runLoop } from "./loop-runs";
-import { createLoop, updateLoop, webhookConfig } from "./loops";
+import { expireLoopRuns, runLoop } from "./loop-runs";
+import { createLoop, stopFailedSchedules, updateLoop, webhookConfig } from "./loops";
 import { recheckFile } from "./recheck";
 import { Service, type Environment, type RunOptions, type Workspace } from "./service";
 import { memoryPath, updateMemory } from "./space-fs";
@@ -127,24 +127,44 @@ export function createApiRuntime(env: Environment = process.env) {
       return value instanceof Response ? value : c.json(value);
     };
   }
-  async function prepareAgent(ctx: Workspace) {
+  async function prepareAgent(ctx: Workspace, allowFollowup = false) {
     if (auth.integration !== "agent") return;
     if (!ctx.space.prepareAgent) fail("forbidden");
-    const active = ctx.feed.snapshot().thread.filter((item) => item.status === "streaming");
-    if (active.some((item) => item.botId === ctx.botId)) fail("conflict");
+    const state = ctx.feed.snapshot();
+    const active = state.thread.filter((item) => item.status === "streaming");
+    if (!allowFollowup && active.some((item) => item.botId === ctx.botId)) fail("conflict");
+    const busy =
+      !!active.length ||
+      (allowFollowup &&
+        (state.bots?.some((bot) => bot.status === "working") ||
+          !!ctx.db
+            .select({ id: workers.id })
+            .from(workers)
+            .where(
+              and(
+                eq(workers.userId, ctx.userId),
+                eq(workers.cohubSpaceId, ctx.space.id),
+                inArray(workers.status, ["running", "reported"]),
+              ),
+            )
+            .get()));
     await ctx.space.prepareAgent(
       ctx.mainSessionId,
       env.COBO_PLATFORM_MOD_SPACE_ID!.trim(),
-      !!active.length,
+      busy,
+      allowFollowup || undefined,
     );
-    await setupAutomation(ctx);
+    if (allowFollowup && busy) {
+      expireLoopRuns(ctx);
+      await stopFailedSchedules(ctx);
+    } else await setupAutomation(ctx);
     await refreshAgentMemory(ctx);
   }
   const agentOptions = { agentConsent: auth.integration === "agent" };
   async function submit(ctx: Workspace, c: Context, input: string | InteractionAction) {
     if (auth.integration === "agent") {
       if (typeof input !== "string") cardFor(ctx, input.messageId, input.blockId);
-      await prepareAgent(ctx);
+      await prepareAgent(ctx, true);
     } else {
       if (c.req.header("x-cobo-allow-agent") !== undefined) fail("conflict");
       if (auth.direct) await ctx.space.checkSession(ctx.mainSessionId);

@@ -241,21 +241,27 @@ export function Conversation({ bot }: { bot: Member }) {
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const { text: draft, busy, error } = drafts[botId] ?? { text: "" };
   const input = useRef<HTMLTextAreaElement>(null);
+  const accepting = useRef(new Set<string>());
   const empty = !thread.length;
-  const available = !busy && bot.status !== "thinking" && bot.status !== "working";
+  const available =
+    !busy && (snapshot!.agent || (bot.status !== "thinking" && bot.status !== "working"));
   const canSend = available && !!draft.trim();
   function update(edit: (current: Draft) => Draft) {
     setDrafts((previous) => ({ ...previous, [botId]: edit(previous[botId] ?? { text: "" }) }));
   }
   async function send(starter?: string) {
-    if (!available || !(starter ?? draft).trim()) return;
-    input.current?.focus();
-    update(({ text }) => ({ text, busy: true }));
+    if (!available || accepting.current.has(botId) || !(starter ?? draft).trim()) return;
+    accepting.current.add(botId);
+    const submitted = { text: draft, busy: true };
+    update(() => submitted);
     try {
+      input.current?.focus();
       await apply(sendMessage({ text: starter ?? draft, botId }));
-      update(({ text }) => ({ text: !starter && text === draft ? "" : text }));
+      update((current) => ({ text: !starter && current === submitted ? "" : current.text }));
     } catch (cause) {
       update(({ text }) => ({ text, error: actionError(cause, t, snapshot?.agent) }));
+    } finally {
+      accepting.current.delete(botId);
     }
   }
   useLayoutEffect(() => {

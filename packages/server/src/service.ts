@@ -1,6 +1,7 @@
 import { ProductId } from "@cobo/protocol";
 import { and, eq } from "drizzle-orm";
 import { initializeAgentMemory } from "./agent-memory";
+import { trackSubmission } from "./agent-submissions";
 import { createAuth, type Auth, type Principal } from "./auth";
 import { resumeCollaboration } from "./cli/collaboration";
 import { FakeCohubAdapter, SdkCohubAdapter, type AssistantSpace } from "./cohub";
@@ -156,9 +157,9 @@ export class Service {
     function bound() {
       try {
         const bot = botForSession(ctx, sessionId);
-        return bot.botId === row.botId && bot.mainSessionId === sessionId;
+        return bot.botId === row.botId && bot.mainSessionId === sessionId ? bot : undefined;
       } catch {
-        return false;
+        return undefined;
       }
     }
     const scope = and(
@@ -168,15 +169,18 @@ export class Service {
       eq(messages.cohubTurnId, turnId),
     );
     const verified = bound();
+    const submission = verified && trackSubmission(verified, row.id);
     let completed = false;
-    if (verified && space.waitNative) {
+    let root = turnId;
+    if (submission && space.waitNative) {
       try {
         const timeout = AbortSignal.timeout(10 * 60_000);
         completed =
-          (await space.waitNative(sessionId, turnId, AbortSignal.any([signal, timeout]))) ===
-          "completed";
+          (await space.waitNative(sessionId, turnId, AbortSignal.any([signal, timeout]), (id) => {
+            root = id;
+          })) === "completed";
       } catch {
-        if (signal.aborted) return;
+        if (signal.aborted) return submission.finish();
         // An unavailable status cannot invalidate an already committed delivery.
         completed = db
           .select({ item: messages.itemJson })
@@ -189,15 +193,27 @@ export class Service {
           );
       }
     }
-    if (signal.aborted) return;
+    if (signal.aborted) return submission?.finish();
+    if (submission && completed && root !== turnId) {
+      try {
+        submission.verify(root, true);
+      } catch {
+        completed = false;
+      }
+    }
     const status = completed && bound() ? "complete" : "failed";
     const changed = db
       .update(messages)
-      .set({ itemJson: { ...row.itemJson, status }, updatedAt: Date.now() })
+      .set({
+        itemJson: { ...row.itemJson, status },
+        cohubTurnId: status === "complete" ? root : turnId,
+        updatedAt: Date.now(),
+      })
       .where(and(scope, eq(messages.id, row.id), eq(messages.itemJson, row.itemJson)))
       .returning({ id: messages.id })
       .get();
     if (changed && verified) feed.publish();
+    await submission?.finish(changed && status === "complete" ? root : undefined);
   }
 
   private settleInterrupted(ctx: Workspace) {
@@ -272,15 +288,14 @@ export class Service {
             background.push(job.catch(() => {}));
           },
         };
+        const loadMemory = !existingOnly && !execution && (!feed.memoryLoaded || refreshMemory);
+        if (loadMemory && feed.integration === "agent") await initializeAgentMemory(ctx);
         if (!existingOnly && !this.initialized.has(feed)) {
           this.settleInterrupted(ctx);
           if (!execution && feed.integration === "agent") resumeCollaboration(ctx);
           this.initialized.add(feed);
         }
-        if (!existingOnly && !execution && (!feed.memoryLoaded || refreshMemory)) {
-          if (feed.integration === "agent") await initializeAgentMemory(ctx);
-          else if (feed.integration === "full") await refreshTeamMemory(ctx);
-        }
+        if (loadMemory && feed.integration === "full") await refreshTeamMemory(ctx);
         return await work(ctx);
       } finally {
         if (!background.length) await adapter.close();

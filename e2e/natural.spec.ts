@@ -104,7 +104,7 @@ agentTest(
     expect(second.thread).toMatchObject([busy, first.thread[1], markdownReply(question.answer)]);
     expect(second.artifacts).toEqual([]);
     await page.getByRole("textbox", { name: "消息" }).fill(csv.task);
-    await expect(page.getByRole("button", { name: "发送", exact: true })).toBeDisabled();
+    await expect(page.getByRole("button", { name: "发送", exact: true })).toBeEnabled();
     await page.screenshot({ path: test.info().outputPath("second-delivery.png") });
     advance("finish");
     const completed = await settled(id);
