@@ -693,6 +693,37 @@ test("legacy pending routes reattach to the original assignee and then to the ac
   expect(latest.feed.snapshot().handoffs).toMatchObject([{ status: "completed", report: "Done" }]);
 });
 
+test("legacy report reservations survive a rejected synthesis and consume recovery only on acceptance", async () => {
+  const { ctx, pm, db, space, submissions, settle } = await fixture();
+  await call(ctx, "tell", assignment);
+  const { id: handoffId, targetTurnId } = db.select().from(handoffs).get()!;
+  db.delete(handoffBindings).run();
+  const data = { handoffId, report: "Approved" };
+  const send = (report = data.report) =>
+    call(pm, "report", { ...data, report }, { turnId: targetTurnId! });
+  const submit = space.submit;
+  space.submit = async () => {
+    throw new Error("not accepted");
+  };
+  await expect(send()).rejects.toThrow("not accepted");
+  const owner = await rotate(ctx);
+  await rotate(pm);
+  await expect(send("Changed")).rejects.toThrow("conflict");
+  await expect(send()).rejects.toThrow("not accepted");
+  expect(needsBootstrap(owner)).toBeTrue();
+  space.submit = submit;
+  await send();
+  await send();
+  expect(submissions).toHaveLength(2);
+  expect(submissions[1].sessionId).toBe(owner.mainSessionId);
+  expect(needsBootstrap(owner)).toBeFalse();
+  await settle(1, "completed");
+  await settle(0, "failed");
+  expect(ctx.feed.snapshot().handoffs).toMatchObject([
+    { status: "completed", report: data.report },
+  ]);
+});
+
 test("a running worker follows its owner across resets; accepted wakes stay pinned on restart", async () => {
   const { ctx, pm, db, space, watched, submissions, settle } = await fixture();
   const ref = await call(pm, "spawn", task);
