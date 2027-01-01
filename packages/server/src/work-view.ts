@@ -202,6 +202,10 @@ export async function renderWork(view: WorkView, request: Request): Promise<Resp
       : { policy: "", markup: unavailable(view.status, page, t) };
   if (!result) return renderWork({ status: 404 }, request);
   const imageSources = "imageSources" in result ? result.imageSources : "'self'";
+  const scripted = view.status === 200 && view.body.kind === "web";
+  const sandbox = scripted
+    ? "sandbox allow-scripts allow-same-origin"
+    : "sandbox allow-same-origin";
 
   const document = await html`<!doctype html>
     <html lang="${lang}">
@@ -225,7 +229,7 @@ export async function renderWork(view: WorkView, request: Request): Promise<Resp
     headers: {
       "Content-Type": "text/html; charset=utf-8",
       "Content-Language": lang,
-      "Content-Security-Policy": `default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; style-src 'sha256-${styleHash}'; img-src ${imageSources}${result.policy}${cover ? "; sandbox allow-scripts allow-same-origin" : ""}`,
+      "Content-Security-Policy": `default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; style-src 'sha256-${styleHash}'; img-src ${imageSources}${result.policy}${cover ? `; ${sandbox}` : ""}`,
       ...(cover && {
         "Permissions-Policy":
           "autoplay=(), microphone=(), camera=(), geolocation=(), clipboard-read=(), clipboard-write=(), fullscreen=(), encrypted-media=(), web-share=()",

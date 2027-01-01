@@ -66,7 +66,8 @@ function canonicalPath({ owner, space, app }: AppDetailResponse) {
 }
 
 function canonicalRedirect(url: URL, path?: string) {
-  if (!path || !isWorkPath(path) || path === url.pathname) return;
+  if (url.searchParams.get("cover") === "1" || !path || !isWorkPath(path) || path === url.pathname)
+    return;
   return workResponse(302, path + url.search);
 }
 

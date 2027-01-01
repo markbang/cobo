@@ -140,6 +140,25 @@ test("anonymous id and old slugs resolve live to the local canonical URL without
   expect((await get(content)).status).toBe(404);
 });
 
+test("only covers skip the canonical redirect and keep the authenticated content hop", async () => {
+  const { get, requests, detail } = fixture();
+  const source = `/w/${id}`;
+  const cover = await get(`${source}${query}&cover=1`);
+  expect(cover.status).toBe(200);
+  expect(cover.headers.has("location")).toBe(false);
+  expect(await cover.text()).toContain(`src="${content}?cover=1&amp;lang=en"`);
+  expect(requests).toHaveLength(1);
+  expect(new URL(requests[0].url).pathname).toBe(`/api/apps/${id}/public`);
+  const redirected = await get(`${content}?cover=1&lang=en`);
+  expect(redirected.headers.get("location")).toBe(`${detail.content.url}?lang=en`);
+  expect(requests).toHaveLength(2);
+  for (const suffix of ["", query, `${query}&cover=0`]) {
+    const page = await get(source + suffix);
+    expect(page.status).toBe(302);
+    expect(page.headers.get("location")).toBe(path + suffix);
+  }
+});
+
 test("port works cannot frame or redirect back to the active Cobo origin", async () => {
   const origin = `https://s-${spaceId}-3000.cohub.live`;
   const { get, detail } = fixture(origin);
@@ -331,6 +350,9 @@ test("offline app serves the same standalone shell, canonical paths and login wi
   for (const from of [`/w/${workId}`, `/w/alex/sketchbook/${input.slug}`]) {
     expect((await app.request(from + query)).headers.get("location")).toBe(current);
   }
+  const cover = await app.request(`/w/${workId}${query}&cover=1`);
+  expect(cover.status).toBe(200);
+  expect(await cover.text()).toContain("白鹭");
   expect((await app.request(current)).status).toBe(200);
   fakePublish({ ...input, visibility: "space" });
   expect((await app.request(`/w/${workId}`)).status).toBe(401);
