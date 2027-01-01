@@ -23,6 +23,16 @@
   color: var(--muted);
   cursor: pointer;
 }
+.panel-context .row {
+  margin-block-end: 4px;
+}
+.panel-context button {
+  flex: none;
+}
+.panel-context [role="alert"] {
+  color: var(--danger);
+}
+.panel-context bdi,
 .panel-scope bdi {
   white-space: nowrap;
   overflow: hidden;

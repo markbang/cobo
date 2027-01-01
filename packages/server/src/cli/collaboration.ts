@@ -1,8 +1,9 @@
 import { ProductId } from "@cobo/protocol";
 import { and, desc, eq, inArray, or } from "drizzle-orm";
 import { z } from "zod";
-import { bots, workers } from "../db";
+import { bots, contextEpochs, workers } from "../db";
 import { bindReceipt, deliveryId } from "../delivery";
+import { ownsMain } from "../epoch-store";
 import { fail, parse } from "../errors";
 import {
   internalTurn,
@@ -14,7 +15,7 @@ import {
   tellBot,
 } from "../handoffs";
 import type { Workspace } from "../service";
-import { botForSession } from "../team";
+import { botForSession, forBot } from "../team";
 import { observeNative, ownerReportTask, submitMain } from "./native";
 import type { CliCall } from "./types";
 
@@ -34,17 +35,25 @@ const wake = z.strictObject({ report: text });
 const empty = z.strictObject({});
 
 type Worker = typeof workers.$inferSelect;
-const owned = (ctx: Workspace) =>
+const workerScope = (ctx: Workspace) =>
   and(
     eq(workers.userId, ctx.userId),
     eq(workers.cohubSpaceId, ctx.space.id),
     eq(workers.botId, ctx.botId),
-    eq(workers.ownerSessionId, ctx.mainSessionId),
   );
+const owned = (ctx: Workspace) =>
+  and(workerScope(ctx), eq(workers.ownerSessionId, ctx.mainSessionId));
 
 function assertSeparate(ctx: Workspace, sessionId: string) {
   if (
     !sessionId.trim() ||
+    ctx.db
+      .select({ id: contextEpochs.retiredSessionId })
+      .from(contextEpochs)
+      .where(
+        and(eq(contextEpochs.userId, ctx.userId), eq(contextEpochs.retiredSessionId, sessionId)),
+      )
+      .get() ||
     ctx.db
       .select({ slug: bots.slug })
       .from(bots)
@@ -61,8 +70,14 @@ function assertSeparate(ctx: Workspace, sessionId: string) {
 
 function boundOwner(ctx: Workspace, row: Worker) {
   assertSeparate(ctx, row.sessionId);
-  const owner = botForSession(ctx, row.ownerSessionId);
-  if (owner.mainSessionId !== row.ownerSessionId || owner.botId !== row.botId) fail("forbidden");
+  const owner = forBot(ctx, row.botId);
+  if (
+    botForSession(ctx, owner.mainSessionId).botId !== row.botId ||
+    (row.status === "reported"
+      ? !ownsMain(owner, row.ownerSessionId)
+      : owner.mainSessionId !== row.ownerSessionId)
+  )
+    fail("forbidden");
   return owner;
 }
 
@@ -95,13 +110,18 @@ function project({ id: workerId, status, createdAt, updatedAt }: Worker) {
 }
 
 function lookup(ctx: Workspace, workerId: string) {
-  return (
-    ctx.db
-      .select()
-      .from(workers)
-      .where(and(owned(ctx), eq(workers.id, workerId)))
-      .get() ?? fail("not_found")
-  );
+  const row = ctx.db
+    .select()
+    .from(workers)
+    .where(and(workerScope(ctx), eq(workers.id, workerId)))
+    .get();
+  if (
+    !row ||
+    !ownsMain(ctx, row.ownerSessionId) ||
+    (row.status === "running" && row.ownerSessionId !== ctx.mainSessionId)
+  )
+    fail("not_found");
+  return row;
 }
 
 function track(ctx: Workspace, row: Worker, turnId: string, stage: "running" | "reported") {
@@ -120,11 +140,21 @@ function watchWorker(ctx: Workspace, row: Worker, turnId: string, stage: "runnin
   observeNative(ctx, sessionId, turnId, (completed) => {
     // A successful worker exit without an explicit wake is still a failed assignment.
     const status = stage === "reported" && completed ? "completed" : "failed";
-    ctx.db
+    const changed = ctx.db
       .update(workers)
       .set({ status, updatedAt: Date.now() })
-      .where(and(owned(ctx), eq(workers.id, row.id), eq(workers.status, stage), eq(field, turnId)))
-      .run();
+      .where(
+        and(
+          workerScope(ctx),
+          eq(workers.id, row.id),
+          eq(workers.status, stage),
+          eq(stage === "running" ? workers.sessionId : workers.ownerSessionId, sessionId),
+          eq(field, turnId),
+        ),
+      )
+      .returning({ id: workers.id })
+      .get();
+    if (changed) ctx.feed.publish();
   });
 }
 
@@ -141,6 +171,7 @@ export function resumeCollaboration(ctx: Workspace): void {
     .from(workers)
     .where(and(scope, inArray(workers.status, ["running", "reported"])))
     .all();
+  let changed = false;
   for (const row of pending) {
     const stage = row.status === "reported" ? "reported" : "running";
     const turnId = stage === "reported" ? row.wakeTurnId : row.turnId;
@@ -155,10 +186,12 @@ export function resumeCollaboration(ctx: Workspace): void {
         .set({ status: "failed", updatedAt: Date.now() })
         .where(and(scope, eq(workers.id, row.id), eq(workers.status, stage)))
         .run();
+      changed = true;
       continue;
     }
     watchWorker(owner, row, turnId, stage);
   }
+  if (changed) ctx.feed.publish();
 }
 
 async function spawnWorker(ctx: Workspace, call: CliCall) {
@@ -218,7 +251,13 @@ async function wakeOwner(ctx: Workspace, call: CliCall) {
   const data = parse(wake, call.payload);
   bindReceipt(ctx, "worker-report", row.id, data);
   const task = ownerReportTask("worker-report", { workerId: row.id, ...data });
-  const turnId = await submitMain(ctx, task, deliveryId("worker-wake", row.id), row.id);
+  const turnId = await submitMain(ctx, task, deliveryId("worker-wake", row.id), row.id).catch(
+    (error) => {
+      // The router publishes successful callbacks, but this claim also survives a lost receipt.
+      ctx.feed.publish();
+      throw error;
+    },
+  );
   track(ctx, row, turnId, "reported");
   return { ok: true };
 }
@@ -242,13 +281,13 @@ export async function collaborationCommand(ctx: Workspace, call: CliCall): Promi
   if (ctx.feed.integration !== "agent" || call.source !== "turn" || !turnId.trim())
     fail("forbidden");
   if (action === "wake") return wakeOwner(ctx, call);
+  if (sessionId !== ctx.mainSessionId) fail("forbidden");
+  if (action === "report") {
+    await reportBot(ctx, turnId, deliveryKey, parse(report, payload));
+    return { ok: true };
+  }
   const owner = botForSession(ctx, sessionId);
-  if (
-    sessionId !== ctx.mainSessionId ||
-    owner.mainSessionId !== sessionId ||
-    owner.botId !== ctx.botId
-  )
-    fail("forbidden");
+  if (owner.mainSessionId !== sessionId || owner.botId !== ctx.botId) fail("forbidden");
   const steeringId = () => deliveryId(action, [ctx.userId, sessionId, turnId, deliveryKey]);
   switch (action) {
     case "tell": {
@@ -256,9 +295,6 @@ export async function collaborationCommand(ctx: Workspace, call: CliCall): Promi
       const { handoffId } = await tellBot(ctx, turnId, deliveryKey, parse(tell, payload));
       return { handoffId };
     }
-    case "report":
-      await reportBot(ctx, turnId, deliveryKey, parse(report, payload));
-      return { ok: true };
     case "steer": {
       assertOriginal(ctx, call);
       const { handoffId, text } = parse(steer, payload);

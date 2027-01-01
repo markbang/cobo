@@ -7,11 +7,12 @@ import { initializeAgentMemory } from "../agent-memory";
 import { openArtifact } from "../artifacts";
 import { FakeCohubAdapter, type WorkInput } from "../cohub";
 import { artifacts, assistants, bots, messages, openDatabase, userPreferences, users } from "../db";
+import { acceptedBootstrap, commitEpoch } from "../epoch-store";
 import { fail } from "../errors";
 import { Feed } from "../feed";
 import { reportBot, tellBot } from "../handoffs";
 import type { Workspace } from "../service";
-import { agentTask, forBot } from "../team";
+import { agentTask, digest, forBot, syncRole } from "../team";
 import { addAgentCard, addMessage, cardFor, send } from "../thread";
 import type { CliCall } from "./types";
 import { workbenchCommand } from "./workbench";
@@ -70,6 +71,7 @@ async function fixture() {
     },
   };
   await initializeAgentMemory(ctx);
+  await syncRole(ctx);
   function turn(task: string, owner = ctx, user = true) {
     const { text: prompt, outputDir } = agentTask(owner, task);
     const turnId = crypto.randomUUID();
@@ -578,10 +580,22 @@ test("specialist profiles require visible duties and boundaries after merging pa
   expect(saved()?.avatar).toBe(bot.avatar);
   await patch({ antiJobs: bot.antiJobs });
   const prompt = agentTask(forBot(ctx, bot.slug), "请介绍职责");
-  expect(JSON.parse(prompt.text).bot).toMatchObject({
+  const body = (await ctx.space.files.read("bots/researcher/ROLE.md"))!.content;
+  expect(JSON.parse(body.split("\n")[1])).toEqual({
+    slug: bot.slug,
+    name: "用户研究员",
     role: bot.role,
     instructions: bot.instructions,
     antiJobs: bot.antiJobs,
+  });
+  expect(JSON.parse(prompt.text)).toEqual({
+    delivery: "cli",
+    bot: { slug: bot.slug, name: "用户研究员" },
+    rolePath: "bots/researcher/ROLE.md",
+    roleVersion: digest(body),
+    statePath: "bots/researcher/STATE.md",
+    task: "请介绍职责",
+    outputDir: prompt.outputDir,
   });
   const pm = ctx.feed.snapshot().bots!.find(({ slug }) => slug === "pm")!;
   await run("bot-update", { slug: "pm", patch: { avatar: "coral" } });
@@ -589,6 +603,114 @@ test("specialist profiles require visible duties and boundaries after merging pa
     ...pm,
     avatar: "coral",
   });
+});
+
+test("preference hints count serialized bytes and omit, never truncate, long entries", async () => {
+  const { ctx } = await fixture();
+  const huge = "安卓".repeat(70);
+  const short = '"'.repeat(191);
+  const multibyte = "中".repeat(127);
+  const entries = [huge, short, multibyte, "older"];
+  const task = "    cohub spaces ls\n";
+  const { text } = agentTask(ctx, task, { shared: entries, personal: entries });
+  const prompt = JSON.parse(text);
+  expect(prompt.task).toBe(task);
+  expect(prompt.preferences).toEqual({ shared: [short, multibyte], personal: [short, multibyte] });
+  expect(Buffer.byteLength(JSON.stringify(prompt.preferences))).toBeLessThan(2048);
+  const empty = agentTask(ctx, task, { shared: [huge], personal: [] });
+  expect(JSON.parse(empty.text)).not.toHaveProperty("preferences");
+});
+
+test("recovery includes only recent visible quotes and remains pending until acceptance", async () => {
+  const { ctx, run, turn, prompt } = await fixture();
+  expect(JSON.parse(prompt)).not.toHaveProperty("bootstrap");
+  const repeated = '安卓🚀"\n'.repeat(200);
+  turn(repeated);
+  await run("say", { text: "    cohub spaces ls\n" });
+  turn("继续登录");
+  await run("card", {
+    spec: {
+      version: 1,
+      fallback: "确认登录？",
+      component: { kind: "options", title: "Form", options: [{ id: "ok", label: "OK" }] },
+    },
+  });
+  turn("Other member", forBot(ctx, "pm"));
+  const failed = addMessage(ctx, "user", [{ type: "markdown", text: "Failed" }]);
+  ctx.db
+    .update(messages)
+    .set({ itemJson: { ...failed, status: "failed" } })
+    .where(eq(messages.id, failed.id))
+    .run();
+  const next = await ctx.space.createSession("main");
+  ctx.db.transaction(() => commitEpoch(ctx, next));
+  const fresh = forBot(ctx, "cos");
+  await syncRole(fresh);
+  addMessage(fresh, "user", [{ type: "markdown", text: "Streaming" }]);
+  const first = turn("继续", fresh, false);
+  const { bootstrap } = JSON.parse(first.prompt);
+  const clipped = bootstrap.recent[0].text;
+  expect(clipped.isWellFormed()).toBeTrue();
+  expect(repeated).toStartWith(clipped);
+  expect(Buffer.byteLength(JSON.stringify(clipped))).toBeLessThanOrEqual(384);
+  expect(bootstrap.recent).toEqual([
+    { role: "user", text: clipped },
+    { role: "assistant", text: "    cohub spaces ls\n" },
+    { role: "user", text: "继续登录" },
+    { role: "assistant", text: "确认登录？" },
+  ]);
+  expect(bootstrap.guidance).toContain("bots/cos/STATE.md");
+  expect(JSON.parse(agentTask(fresh, "Retry").text).bootstrap).toEqual(bootstrap);
+  acceptedBootstrap(fresh);
+  expect(JSON.parse(agentTask(fresh, "Next").text)).not.toHaveProperty("bootstrap");
+  const path = `${first.outputDir}/report.md`;
+  await fresh.space.files.write({ path, content: "Report", encoding: "utf-8" });
+  expect(await first.run("artifact", { path })).toHaveProperty("artifactId");
+});
+
+test("recovery never promotes an unrecognized historical record to a visible quote", async () => {
+  const { ctx } = await fixture();
+  const row = addMessage(ctx, "assistant", [{ type: "markdown", text: "Not a reply" }], "turn");
+  const next = await ctx.space.createSession("main");
+  ctx.db.transaction(() => commitEpoch(ctx, next));
+  const fresh = forBot(ctx, "cos");
+  await syncRole(fresh);
+  for (const invalid of [
+    { ...row, role: "tool" },
+    { ...row, parts: [{ type: "trace", spec: { fallback: "Private notes" } }] },
+  ]) {
+    ctx.db.$client.run("UPDATE messages SET item_json = ? WHERE id = ?", [
+      JSON.stringify(invalid),
+      row.id,
+    ]);
+    expect(JSON.parse(agentTask(fresh, "继续").text).bootstrap.recent).toEqual([
+      { role: "user", text: "Check the launch" },
+    ]);
+  }
+});
+
+test("thin and in-flight v3 deliveries keep distinct, strict source shapes", async () => {
+  const { ctx, run, prompt, outputDir } = await fixture();
+  const { slug, name, role, instructions, antiJobs } = ctx.feed.snapshot().bots![0];
+  const bot = { slug, name, role, instructions, antiJobs };
+  const memory = { shared: ["UTC"], personal: [] };
+  const path = `${outputDir}/before.md`;
+  await ctx.space.files.write({ path, content: "Report", encoding: "utf-8" });
+  const thin = JSON.parse(prompt);
+  for (const patch of [
+    { rolePath: "bots/pm/ROLE.md" },
+    { statePath: "../STATE.md" },
+    { roleVersion: "not a digest" },
+    { bot },
+    { memory },
+    { preferences: { ...memory, personal: ["中".repeat(300)] } },
+  ]) {
+    await expect(
+      run("artifact", { path }, { prompt: JSON.stringify({ ...thin, ...patch }) }),
+    ).rejects.toThrow("forbidden");
+  }
+  const legacy = JSON.stringify({ delivery: "cli", bot, task: thin.task, outputDir, memory });
+  expect(await run("artifact", { path }, { prompt: legacy })).toHaveProperty("artifactId");
 });
 
 test("artifact cards register only actual safe bytes at the active output root, pinned to their SHA-256", async () => {

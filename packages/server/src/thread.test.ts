@@ -2,12 +2,27 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { eq } from "drizzle-orm";
 import { initializeAgentMemory } from "./agent-memory";
 import * as memory from "./agent-pass";
+import { noteAgentAction, waitForUserAcceptance } from "./agent-submissions";
+import { openArtifact } from "./artifacts";
 import { FakeCohubAdapter, type Prompt } from "./cohub";
-import { assistants, bots, messages, openDatabase, userPreferences, users } from "./db";
+import { MainSessionFault } from "./cohub/session-fault";
+import {
+  assistants,
+  bots,
+  decisions,
+  hookDeliveries,
+  messages,
+  openDatabase,
+  userPreferences,
+  users,
+} from "./db";
+import { deliveryId } from "./delivery";
+import { commitEpoch, needsBootstrap } from "./epoch-store";
 import { Feed } from "./feed";
+import { recheckFile } from "./recheck";
 import type { Workspace } from "./service";
 import { forBot } from "./team";
-import { addAgentCard, addMessage, send } from "./thread";
+import { addAgentCard, addMessage, isAcceptingPrompt, send } from "./thread";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
@@ -81,6 +96,322 @@ async function fixture() {
       .filter(({ itemJson }) => itemJson.role === "user");
   return { ctx, feed, space, jobs, pass, rows, memoryRequests };
 }
+
+async function rotate(ctx: Workspace) {
+  const next = await ctx.space.createSession("main");
+  ctx.db.transaction(() => commitEpoch(ctx, next));
+  return forBot(ctx, ctx.botId);
+}
+
+test("retired cards keep their exact origin, but only the current Bot receives the choices", async () => {
+  const { ctx, feed, space, jobs, rows } = await fixture();
+  const options = [
+    { id: "yes", label: "Yes" },
+    { id: "no", label: "No" },
+  ];
+  const decision = {
+    version: 1,
+    fallback: "Ship?",
+    component: { kind: "decision", title: "Ship?", options },
+  } as const;
+  addAgentCard(ctx, "turn", "choose", decision);
+  addAgentCard(ctx, "turn", "option", {
+    ...decision,
+    component: { kind: "options", title: "Continue?", options },
+  });
+  addAgentCard(ctx, "turn", "brief", {
+    ...decision,
+    component: {
+      kind: "brief",
+      title: "Daily",
+      time: "09:00",
+      parameters: [{ id: "news", label: "News", optionId: "yes", options }],
+    },
+  });
+  const [first, option, brief] = feed.snapshot().thread;
+  const current = await rotate(await rotate(ctx));
+  addAgentCard(current, "turn", "choose", decision);
+  const original = {
+    type: "decision.resolve",
+    messageId: first.id,
+    blockId: "choose",
+    optionId: "yes",
+  } as const;
+  expect(() => send(forBot(current, "pm"), original)).toThrow("not_found");
+  expect(() => send(ctx, original)).toThrow("forbidden");
+  const requests: Prompt[] = [];
+  space.stream = async function* (input) {
+    const turnId = `fresh-${requests.push(input)}`;
+    input.onAccepted!(turnId);
+    yield { turnId, done: true, text: "" };
+  };
+  send(current, original);
+  expect(() => send(current, original)).toThrow("conflict");
+  send(current, { type: "option.send", messageId: option.id, blockId: "option", optionId: "yes" });
+  send(current, {
+    type: "brief.confirm",
+    messageId: brief.id,
+    blockId: "brief",
+    time: "09:45",
+    parameters: [{ id: "news", optionId: "yes" }],
+  });
+  await Promise.all(jobs);
+  expect(requests.map((p) => p.task)).toEqual(["Yes", "Yes", "Daily: 09:45\nNews: Yes"]);
+  expect(requests.every((p) => p.sessionId === current.mainSessionId)).toBeTrue();
+  expect(rows().every((row) => row.cohubSessionId === current.mainSessionId)).toBeTrue();
+  expect(ctx.db.select().from(decisions).all()).toMatchObject([
+    { cohubSessionId: ctx.mainSessionId, status: "resolved" },
+    { cohubSessionId: ctx.mainSessionId, status: "resolved" },
+    { cohubSessionId: current.mainSessionId, status: "pending" },
+  ]);
+  ctx.db
+    .update(messages)
+    .set({ cohubSessionId: ctx.memorySessionId })
+    .where(eq(messages.id, option.id))
+    .run();
+  expect(() =>
+    send(current, {
+      type: "option.send",
+      messageId: option.id,
+      blockId: "option",
+      optionId: "yes",
+    }),
+  ).toThrow("not_found");
+});
+
+test("recheck reads the original turn once; its attachment opens after another reset", async () => {
+  const { ctx, space } = await fixture();
+  const turn = "legacy-turn";
+  addMessage(ctx, "user", [{ type: "markdown", text: "Create a note" }], turn);
+  const reply = addMessage(ctx, "assistant", [], turn);
+  ctx.db
+    .update(messages)
+    .set({ itemJson: { ...reply, status: "failed" } })
+    .where(eq(messages.id, reply.id))
+    .run();
+  const path = `bots/cos/deliverables/${crypto.randomUUID()}/plan.md`;
+  await space.files.write({ path, content: "Original plan", encoding: "utf-8" });
+  const origins: string[][] = [];
+  space.recheckFile = async (id, { sessionId }) => {
+    origins.push([sessionId, id]);
+    return path;
+  };
+  const current = await rotate(ctx);
+  const result = await recheckFile(current, reply.id);
+  const next = await rotate(current);
+  expect(await recheckFile(next, reply.id)).toEqual(result);
+  expect(origins).toEqual([[ctx.mainSessionId, turn]]);
+  const [{ id }] = result.artifacts;
+  const request = new Request(
+    `${ctx.origin}/api/artifacts/${id}?messageId=${reply.id}&blockId=file-${id}`,
+  );
+  expect(await (await openArtifact(next, id, request)).text()).toBe("Original plan");
+});
+
+test("a queued follow-up carries bootstrap only if its predecessor was not accepted", async () => {
+  const { ctx, space, jobs } = await fixture();
+  const current = await rotate(ctx);
+  const release = Promise.withResolvers<void>();
+  const requests: Prompt[] = [];
+  space.stream = async function* (input) {
+    const index = requests.push(input);
+    if (index === 1) {
+      await release.promise;
+      throw new Error("not accepted");
+    }
+    const turnId = `accepted-${index}`;
+    input.onAccepted!(turnId);
+    yield { turnId, done: true, text: "" };
+  };
+  for (const task of ["1", "2", "3"]) send(current, task);
+  expect(needsBootstrap(current)).toBeTrue();
+  const waiting = waitForUserAcceptance(current);
+  expect(waiting).toBeDefined();
+  release.resolve();
+  await waiting;
+  expect(needsBootstrap(current)).toBeFalse();
+  await Promise.all(jobs);
+  expect(requests.map(({ text }) => !!JSON.parse(text).bootstrap)).toEqual([true, true, false]);
+});
+
+async function recoveryFixture() {
+  const base = await fixture();
+  const { ctx, space } = base;
+  const created: string[] = [];
+  const unlocked = Promise.withResolvers<void>();
+  let locked = false;
+  ctx.modSpaceId = "mod";
+  ctx.exclusive = async (work) => {
+    if (locked) throw new Error("nested acquisition");
+    locked = true;
+    try {
+      return await work();
+    } finally {
+      locked = false;
+      unlocked.resolve();
+    }
+  };
+  space.createMain = async () => {
+    if (!locked) throw new Error("rotation outside lock");
+    const id = await space.createSession("main");
+    created.push(id);
+    return id;
+  };
+  space.prepareAgent = async (id) => space.checkSession(id);
+  return { ...base, created, unlocked: unlocked.promise };
+}
+
+test.each(["missing", "archived"] as const)(
+  "a safe %s recovers the same user item once and releases the lock before completion",
+  async (reason) => {
+    const { ctx, feed, jobs, space, rows, pass, created, unlocked } = await recoveryFixture();
+    const requests: Prompt[] = [];
+    space.stream = async function* (input) {
+      if (requests.push(input) === 1) throw new MainSessionFault(reason, true);
+      await unlocked;
+      input.onAccepted!("new-turn");
+      yield { turnId: "new-turn", text: "private trace", done: true };
+    };
+    const text = "安卓那个继续";
+    const [initial] = send(ctx, text).thread;
+    await Promise.all(jobs);
+    expect(created).toHaveLength(1);
+    expect(requests).toMatchObject([
+      { task: text, sessionId: ctx.mainSessionId, clientMessageId: initial.id },
+      { task: text, sessionId: created[0], clientMessageId: initial.id },
+    ]);
+    expect(JSON.parse(requests[1].text).bootstrap.recent).toEqual([]);
+    expect(isAcceptingPrompt(ctx, requests[0].text)).toBeFalse();
+    expect(rows()).toMatchObject([
+      { id: initial.id, cohubSessionId: created[0], cohubTurnId: "new-turn" },
+    ]);
+    expect(feed.snapshot().thread).toEqual([{ ...initial, status: "complete" }]);
+    expect(pass).toHaveBeenCalledTimes(1);
+    expect(pass.mock.calls[0].slice(1, 3)).toEqual(["new-turn", text]);
+    expect(needsBootstrap(forBot(ctx, ctx.botId))).toBeFalse();
+  },
+);
+
+test.each(["ambiguous", "cli", "receipt", "partial"])(
+  "terminal overflow with %s preserves the old turn and arms continuation without replay",
+  async (effect) => {
+    const { ctx, space, rows, jobs, created, pass } = await recoveryFixture();
+    const turnId = "old-turn";
+    const action = { source: "turn", sessionId: ctx.mainSessionId, turnId } as const;
+    const requests: Prompt[] = [];
+    space.stream = async function* (input) {
+      requests.push(input);
+      if (input.task === "继续") {
+        input.onAccepted!("new-turn");
+        yield { turnId: "new-turn", done: true, text: "" };
+        return;
+      }
+      input.onAccepted!(turnId);
+      if (effect === "cli") noteAgentAction(ctx, action);
+      if (effect === "receipt") {
+        const deliveryKey = `turn-settled:${deliveryId("turn-settled", [ctx.botId, turnId])}`;
+        ctx.db
+          .insert(hookDeliveries)
+          .values({ userId: ctx.userId, cohubSpaceId: space.id, deliveryKey })
+          .run();
+      }
+      if (effect === "partial") yield { turnId, done: false, text: "private partial" };
+      throw new MainSessionFault("overflow", effect !== "ambiguous");
+    };
+    send(ctx, "Ship");
+    await Promise.all(jobs);
+    expect(requests).toHaveLength(1);
+    expect(created).toHaveLength(1);
+    expect(needsBootstrap(forBot(ctx, ctx.botId))).toBeTrue();
+    expect(rows()).toMatchObject([
+      { cohubSessionId: ctx.mainSessionId, cohubTurnId: turnId, itemJson: { status: "failed" } },
+    ]);
+    expect(pass).not.toHaveBeenCalled();
+    const [original] = rows();
+    send(forBot(ctx, ctx.botId), "继续");
+    await Promise.all(jobs);
+    expect(requests[1]).toMatchObject({ sessionId: created[0], task: "继续" });
+    expect(JSON.parse(requests[1].text).bootstrap.recent).toEqual([]);
+    expect(rows()[0]).toEqual(original);
+    expect(rows()[1].itemJson.status).toBe("complete");
+  },
+);
+
+test.each(["cli", "delivery"])("an early %s prevents pre-accept replay", async (effect) => {
+  const { ctx, jobs, space, created, rows } = await recoveryFixture();
+  const requests: Prompt[] = [];
+  space.stream = (input) => {
+    requests.push(input);
+    if (effect === "cli")
+      noteAgentAction(ctx, { source: "turn", sessionId: ctx.mainSessionId, turnId: "early" });
+    else addMessage(ctx, "assistant", [{ type: "markdown", text: "Delivered" }], "early");
+    throw new MainSessionFault("missing", true);
+  };
+  send(ctx, "Ship");
+  await Promise.all(jobs);
+  expect(created).toHaveLength(1);
+  expect(requests).toHaveLength(1);
+  expect(rows()[0].itemJson.status).toBe("failed");
+});
+
+test("a second fault stops; a later request can still use the replacement", async () => {
+  const { ctx, space, rows, jobs, created } = await recoveryFixture();
+  const requests: Prompt[] = [];
+  space.stream = async function* (input) {
+    requests.push(input);
+    if (input.task === "first") throw new MainSessionFault("missing", true);
+    input.onAccepted!("ok");
+    yield { turnId: "ok", done: true, text: "" };
+  };
+  send(ctx, "first");
+  await Promise.all(jobs);
+  expect(created).toHaveLength(1);
+  expect(requests).toHaveLength(2);
+  const current = forBot(ctx, ctx.botId);
+  expect(needsBootstrap(current)).toBeTrue();
+  send(current, "second");
+  await Promise.all(jobs);
+  expect(requests).toHaveLength(3);
+  expect(rows().map(({ itemJson }) => itemJson.status)).toEqual(["failed", "complete"]);
+});
+
+test.each(["abort", "transient", "race", "overlap"])("no recovery after %s", async (scenario) => {
+  const { ctx, space, rows, jobs, created } = await recoveryFixture();
+  const controller = new AbortController();
+  ctx.signal = controller.signal;
+  const release = Promise.withResolvers<void>();
+  if (scenario === "race") {
+    const lock = ctx.exclusive!;
+    ctx.exclusive = (work) => {
+      const [{ id, itemJson }] = rows();
+      ctx.db
+        .update(messages)
+        .set({ itemJson: { ...itemJson, status: "complete" } })
+        .where(eq(messages.id, id))
+        .run();
+      return lock(work);
+    };
+  }
+  space.stream = async function* (input) {
+    if (input.task === "later") {
+      input.onAccepted!("later");
+      await release.promise;
+      yield { turnId: "later", text: "", done: true };
+      return;
+    }
+    if (scenario === "abort") controller.abort();
+    if (scenario === "transient") throw new Error("session not found");
+    throw new MainSessionFault("missing", true);
+  };
+  send(ctx, "first");
+  if (scenario === "overlap") send(ctx, "later");
+  await jobs[0];
+  release.resolve();
+  await Promise.all(jobs);
+  expect(created).toBeEmpty();
+  expect(rows()[0].itemJson.status).toBe(scenario === "race" ? "complete" : "failed");
+  if (scenario === "overlap") expect(rows()[1].itemJson.status).toBe("complete");
+});
 
 test.each([0, 2])(
   "ordered submissions, immediate snapshots and one memory pass when observer %i settles first",

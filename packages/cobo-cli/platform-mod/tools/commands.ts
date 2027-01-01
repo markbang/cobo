@@ -38,6 +38,12 @@ const usage = {
     Even in space, anyone with a direct static asset URL can read it. Never publish private or restricted raw data, identifiable personal content or credentials.
     De-identify first or use cobo artifact for an authorized private original without credentials.`,
   "memory list": `${scope}  List memories (default scope: personal).`,
+  "memory search": `<query> [--scope personal|shared|all] [--limit <1..50>]
+    Search current memories for one literal phrase (defaults: all, 10 entries).
+    cobo memory search 'release notes' --scope shared`,
+  "history search": `<query> [--bot <slug>|all] [--limit <1..20>] [--context <0..3>]
+    Search visible messages for one literal phrase (defaults: current Bot, 10 matches, no context).
+    cobo history search '安卓' --bot all --context 1`,
   "memory learn":
     "[TEXT]  One verbatim durable preference, personal only. Never restores forgotten facts.",
   "memory remember": `[TEXT] ${scope}  Explicit save.`,
@@ -75,6 +81,8 @@ const flags: Partial<Record<Name, string[]>> = {
   notify: ["delivery", "collapse-key"],
   spawn: ["model", "provider", "thinking-level", "context-window"],
   "memory list": ["scope"],
+  "memory search": ["scope", "limit"],
+  "history search": ["bot", "limit", "context"],
   "memory remember": ["scope"],
   "memory edit": ["scope"],
   "memory forget": ["scope"],
@@ -208,6 +216,14 @@ export async function command(args: string[]): Promise<Call> {
     if (value && !allowed.includes(value)) throw new CliError(`invalid_${key}`);
     return value;
   };
+  const integer = (key: string, min: number, max: number) => {
+    const value = option(key);
+    if (value === undefined) return;
+    const number = Number(value);
+    if (!/^(0|[1-9]\d*)$/.test(value) || number < min || number > max)
+      throw new CliError(`invalid_${key}`);
+    return number;
+  };
   const id = () => {
     const value = positionals.shift();
     if (!value?.trim()) throw new CliError("missing_argument");
@@ -275,6 +291,22 @@ export async function command(args: string[]): Promise<Call> {
         subtitle: option("subtitle"),
         visibility: choice("visibility", ["public", "space"]),
         hideHeader: values["hide-header"]?.[0],
+      });
+    }
+    case "memory search":
+      return send({
+        query: id(),
+        scope: choice("scope", ["personal", "shared", "all"]),
+        limit: integer("limit", 1, 50),
+      });
+    case "history search": {
+      const bot = option("bot");
+      if (bot && !/^[a-z][a-z0-9-]{0,30}[a-z0-9]$/.test(bot)) throw new CliError("invalid_bot");
+      return send({
+        query: id(),
+        bot,
+        limit: integer("limit", 1, 20),
+        context: integer("context", 0, 3),
       });
     }
     case "memory list":

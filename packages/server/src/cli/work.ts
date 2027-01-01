@@ -4,7 +4,7 @@ import { z } from "zod";
 import { messages, workers } from "../db";
 import { readWork } from "../db/message";
 import { fail, parse } from "../errors";
-import { internalTurn } from "../handoffs";
+import { handoffSession, internalTurn } from "../handoffs";
 import type { Workspace } from "../service";
 import { botForSession } from "../team";
 import { addMessage, isAcceptingPrompt } from "../thread";
@@ -34,6 +34,7 @@ function checkOrigin(ctx: Workspace, { turnId, prompt }: CliCall, { task, output
     const target = assignment.targetTurnId === turnId;
     if (
       assignment.status !== "running" ||
+      handoffSession(ctx, assignment, turnId) !== mainSessionId ||
       !outputDir.endsWith(`/${assignment.id}`) ||
       (target
         ? assignment.toBotId !== botId || assignment.report || !task.startsWith("[cobo-handoff]")

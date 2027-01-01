@@ -1,13 +1,14 @@
 import { BotHandoff, BotId, ProductId } from "@cobo/protocol";
-import { and, count, eq, or } from "drizzle-orm";
+import { and, count, eq, isNull, or } from "drizzle-orm";
 import { z } from "zod";
 import { isTurnArtifact } from "./artifacts";
 import { readViewer } from "./auth";
 import { publicContent } from "./cli/content";
 import { observeNative, ownerReportTask, submitMain } from "./cli/native";
 import type { SettledTurn } from "./cohub";
-import { handoffs } from "./db";
+import { handoffBindings, handoffs } from "./db";
 import { bindReceipt, deliveryId, deliverOnce, turnDelivered } from "./delivery";
+import { ownsMain } from "./epoch-store";
 import { fail, parse } from "./errors";
 import { notify } from "./feed";
 import type { Workspace } from "./service";
@@ -41,9 +42,77 @@ function checkSource(ctx: Workspace, turnId: string) {
     fail("forbidden");
 }
 
-function bindRoute(from: Workspace, to: Workspace, id: string, existing: boolean) {
-  if (botForSession(to, to.mainSessionId).botId !== to.botId) fail("forbidden");
-  bindReceipt(from, "handoff-route", id, [from.mainSessionId, to.mainSessionId], existing);
+function pin(from: Workspace, to: Workspace, row: Handoff) {
+  from.db
+    .insert(handoffBindings)
+    .values({
+      handoffId: row.id,
+      userId: from.userId,
+      fromSessionId: from.mainSessionId,
+      toSessionId: to.mainSessionId,
+      reportSessionId: row.reportTurnId ? from.mainSessionId : null,
+    })
+    .run();
+}
+
+// Pre-upgrade routes only have a one-way receipt. Save its inputs before either end moves.
+export function rememberHandoffs(ctx: Workspace): void {
+  const legacy = ctx.db
+    .select({ row: handoffs })
+    .from(handoffs)
+    .leftJoin(handoffBindings, eq(handoffBindings.handoffId, handoffs.id))
+    .where(
+      and(
+        eq(handoffs.userId, ctx.userId),
+        or(eq(handoffs.fromBotId, ctx.botId), eq(handoffs.toBotId, ctx.botId)),
+        isNull(handoffBindings.handoffId),
+      ),
+    )
+    .all();
+  for (const { row } of legacy) pin(forBot(ctx, row.fromBotId), forBot(ctx, row.toBotId), row);
+}
+
+function routeFor(ctx: Workspace, row: Handoff) {
+  const sender = forBot(ctx, row.fromBotId);
+  const target = forBot(ctx, row.toBotId);
+  const binding =
+    ctx.feed.integration === "agent"
+      ? ctx.db
+          .select()
+          .from(handoffBindings)
+          .where(and(eq(handoffBindings.userId, ctx.userId), eq(handoffBindings.handoffId, row.id)))
+          .get()
+      : undefined;
+  const fromSessionId = binding?.fromSessionId ?? sender.mainSessionId;
+  const toSessionId = binding?.toSessionId ?? target.mainSessionId;
+  const reportSessionId = binding?.reportSessionId ?? fromSessionId;
+  bindReceipt(ctx, "handoff-route", row.id, [fromSessionId, toSessionId], true);
+  if (
+    botForSession(ctx, sender.mainSessionId).botId !== sender.botId ||
+    botForSession(ctx, target.mainSessionId).botId !== target.botId ||
+    (binding &&
+      (!ownsMain(sender, fromSessionId) ||
+        !ownsMain(target, toSessionId) ||
+        !ownsMain(sender, reportSessionId)))
+  )
+    fail("forbidden");
+  return { sender, target, fromSessionId, toSessionId, reportSessionId };
+}
+
+export function handoffSession(ctx: Workspace, row: Handoff, turnId: string) {
+  const route = routeFor(ctx, row);
+  if (turnId === row.targetTurnId) return route.toSessionId;
+  if (turnId === row.reportTurnId) return route.reportSessionId;
+  fail("forbidden");
+}
+
+export function reportRoute(ctx: Workspace, sessionId: string, turnId: string, handoffId: unknown) {
+  if (typeof handoffId !== "string" || !turnId.trim()) fail("forbidden");
+  const row = ctx.db.select().from(handoffs).where(owned(ctx, handoffId)).get();
+  if (!row || row.targetTurnId !== turnId) fail("forbidden");
+  const { sender, target, toSessionId } = routeFor(ctx, row);
+  if (sessionId !== toSessionId) fail("forbidden");
+  return { row, sender, assignee: { ...target, mainSessionId: toSessionId } };
 }
 
 function outcome(ctx: Workspace, id: string, patch: Partial<Handoff>) {
@@ -77,11 +146,7 @@ export function resumeHandoffs(ctx: Workspace) {
     try {
       if (!row.targetTurnId?.trim() || !turnId?.trim() || !!row.report !== !!row.reportTurnId)
         fail("forbidden");
-      const sender = forBot(ctx, row.fromBotId);
-      const target = forBot(ctx, row.toBotId);
-      if (botForSession(ctx, sender.mainSessionId).botId !== sender.botId) fail("forbidden");
-      bindRoute(sender, target, row.id, true);
-      sessionId = (row.reportTurnId ? sender : target).mainSessionId;
+      sessionId = handoffSession(ctx, row, turnId);
     } catch {
       outcome(ctx, row.id, { status: "failed" });
       changed = true;
@@ -110,7 +175,16 @@ async function dispatch(
       if (ctx.feed.integration === "agent") {
         const turnId = await submitMain(ctx, text, clientMessageId, id);
         if (internalTurn(ctx, turnId)) fail("unavailable");
-        outcome(ctx, id, { [stage]: turnId, status: "running" });
+        ctx.db.transaction(() => {
+          if (stage === "reportTurnId") {
+            ctx.db
+              .update(handoffBindings)
+              .set({ reportSessionId: ctx.mainSessionId })
+              .where(and(eq(handoffBindings.userId, ctx.userId), eq(handoffBindings.handoffId, id)))
+              .run();
+          }
+          outcome(ctx, id, { [stage]: turnId, status: "running" });
+        });
         observeNative(ctx, ctx.mainSessionId, turnId, (completed) =>
           finishNativeHandoff(ctx, turnId, completed),
         );
@@ -180,34 +254,42 @@ export async function tellBot(
       .from(handoffs)
       .where(and(source, eq(handoffs.toBotId, toBotId), eq(handoffs.goal, goal)))
       .get();
-    if (!previous) {
-      if (turnDelivered(ctx, turnId)) fail("forbidden");
-      // Count all reservations, not just active tasks. Retries reuse the original slot.
-      const { total } = db.select({ total: count() }).from(handoffs).where(source).get()!;
-      if (total >= handoffLimits.maxPerTurn) fail("rate_limited");
+    if (previous) {
+      const route = routeFor(ctx, previous);
+      if (
+        route.fromSessionId !== ctx.mainSessionId ||
+        (!previous.targetTurnId && route.toSessionId !== target.mainSessionId)
+      )
+        fail("forbidden");
+      bindReceipt(ctx, "handoff-task", previous.id, data);
+      return previous;
     }
-    const id = previous?.id ?? crypto.randomUUID();
-    bindRoute(ctx, target, id, !!previous);
+    if (turnDelivered(ctx, turnId)) fail("forbidden");
+    // Count all reservations, not just active tasks. Retries reuse the original slot.
+    const { total } = db.select({ total: count() }).from(handoffs).where(source).get()!;
+    if (total >= handoffLimits.maxPerTurn) fail("rate_limited");
+    const id = crypto.randomUUID();
+    if (botForSession(target, target.mainSessionId).botId !== toBotId) fail("forbidden");
+    bindReceipt(ctx, "handoff-route", id, [ctx.mainSessionId, target.mainSessionId]);
     bindReceipt(ctx, "handoff-task", id, data);
     // Keep a crash between reservation and acceptance retryable, never permanently running.
-    return (
-      previous ??
-      db
-        .insert(handoffs)
-        .values({
-          id,
-          userId,
-          fromBotId,
-          toBotId,
-          goal,
-          deliveryKey,
-          sourceTurnId: turnId,
-          depth,
-          status: "failed",
-        })
-        .returning()
-        .get()
-    );
+    const reserved = db
+      .insert(handoffs)
+      .values({
+        id,
+        userId,
+        fromBotId,
+        toBotId,
+        goal,
+        deliveryKey,
+        sourceTurnId: turnId,
+        depth,
+        status: "failed",
+      })
+      .returning()
+      .get();
+    if (ctx.feed.integration === "agent") pin(ctx, target, reserved);
+    return reserved;
   });
   const handoffId = row.id;
   if (row.targetTurnId) return { handoffId, targetTurnId: row.targetTurnId, submitted: false };
@@ -238,11 +320,8 @@ export async function reportBot(
   const data = parse(report, input);
   const { handoffId, artifactIds, report: summary } = data;
   const { db, botId } = ctx;
-  const row = db.select().from(handoffs).where(owned(ctx, handoffId)).get();
-  if (!row || row.toBotId !== botId || row.targetTurnId !== turnId) fail("forbidden");
-  checkSource(ctx, turnId);
-  const sender = forBot(ctx, row.fromBotId);
-  bindRoute(sender, ctx, handoffId, true);
+  const { row, sender } = reportRoute(ctx, ctx.mainSessionId, turnId, handoffId);
+  if (row.toBotId !== botId) fail("forbidden");
   if (artifactIds.some((id) => !isTurnArtifact(ctx, turnId, id))) fail("forbidden");
   if (!row.report && row.status !== "running") fail("conflict");
   db.transaction(() => {
@@ -272,11 +351,11 @@ export async function steerBot(
   const row = ctx.db.select().from(handoffs).where(owned(ctx, handoffId)).get();
   if (!row || row.fromBotId !== ctx.botId) fail("forbidden");
   if (row.status !== "running" || !row.targetTurnId || row.report) fail("conflict");
-  const target = forBot(ctx, row.toBotId);
-  bindRoute(ctx, target, handoffId, true);
+  checkSource(ctx, row.sourceTurnId);
+  const { toSessionId } = routeFor(ctx, row);
   if (!ctx.space.steer) fail("unavailable");
   await ctx.space.steer({
-    sessionId: target.mainSessionId,
+    sessionId: toSessionId,
     turnId: row.targetTurnId,
     text,
     clientMessageId,
@@ -321,7 +400,7 @@ export function settleHandoff(ctx: Workspace, turnId: string, turn: SettledTurn 
   if (!row) return;
   const synthesis = row.reportTurnId === turnId;
   if (ctx.botId !== (synthesis ? row.fromBotId : row.toBotId)) fail("forbidden");
-  bindRoute(forBot(ctx, row.fromBotId), forBot(ctx, row.toBotId), row.id, true);
+  if (ctx.mainSessionId !== handoffSession(ctx, row, turnId)) fail("forbidden");
   if (ctx.feed.integration === "agent")
     return () => finishNativeHandoff(ctx, turnId, !!turn && !turn.failed);
   return () => {

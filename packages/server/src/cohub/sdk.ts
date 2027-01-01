@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
+import { ProductId } from "@cobo/protocol";
 import {
   createCohubClient,
   HttpError,
@@ -8,7 +9,7 @@ import {
   type CohubClient,
   type SessionTurnResponse,
 } from "@neta-art/cohub";
-import { prepareAgent } from "./agent";
+import { checkScheduledTurns, prepareAgent } from "./agent";
 import {
   completedNativeTurn,
   nativeDefaults,
@@ -213,11 +214,37 @@ function bind(client: CohubClient, space: Space, user: string): AssistantSpace {
       if (!session.id || session.spaceId !== space.id) throw new Error("Unexpected session owner");
       return session.id;
     },
+    async createMain() {
+      const { session } = await space.sessions.create({ title: "Cobo" });
+      const fresh = (item: SessionTurnResponse["session"]) =>
+        item.id === session.id &&
+        item.spaceId === space.id &&
+        item.userUuid === user &&
+        item.archivedAt == null &&
+        !item.activeTurn &&
+        !item.lastMessageId &&
+        !item.lastTurnIssue &&
+        !item.totalMessages &&
+        !item.totalToolCalls;
+      if (!ProductId.safeParse(session.id).success || !fresh(session))
+        throw new Error("Unexpected main session");
+      const index = await space.session(session.id).turns.index({ limit: 1 });
+      if (
+        !fresh(index.session) ||
+        index.hasMore !== false ||
+        !Array.isArray(index.turns) ||
+        index.turns.length !== 0
+      )
+        throw new Error("Unexpected main session");
+      return session.id;
+    },
     async checkSession(id) {
       const { session } = await space.session(id).get();
       if (session.id !== id || session.spaceId !== space.id)
         throw new Error("Unexpected session owner");
     },
+    checkScheduledTurns: (sessionId, prompts) =>
+      checkScheduledTurns(space, user, sessionId, prompts),
     prepareAgent: (sessionId, modSpaceId, busy, allowFollowup) =>
       prepareAgent(client, space, user, sessionId, modSpaceId, busy, allowFollowup),
     publishWork: (input, ownsWork) => publishWork(client.apps, space, user, input, ownsWork),

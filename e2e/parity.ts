@@ -1,13 +1,13 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { expect, test, type Page } from "@playwright/test";
 import type { WorkbenchSnapshot } from "../packages/protocol/src";
 import { createCoboClient } from "../packages/sdk/src";
-import type { Step } from "../packages/server/test/natural-fixture";
+import type { PromptTrace, Step } from "../packages/server/test/natural-fixture";
 
 const privateData =
   /PRIVATE_|\[file\]|\[answer\]|\[cobo-|Memory pass:|personal-alice|fixture-alice|(?:space|session|turn|worker)Id|COHUB_EXECUTION_TOKEN|\.cohub|\.agents\/skills|bots\/cos\/deliverables\/|\/mods\//i;
@@ -18,6 +18,7 @@ type Agent = {
   advance: (name: "continue" | "finish" | "report" | "pass") => void;
   reload: () => Promise<void>;
   send: (task: string, nextDraft?: string) => Promise<string>;
+  trace: () => Promise<PromptTrace[]>;
   snapshot: () => Promise<WorkbenchSnapshot>;
   settled: (id: string, status?: "complete" | "failed") => Promise<WorkbenchSnapshot>;
 };
@@ -125,6 +126,7 @@ export function agentTest(title: string, script: Step[], check: (agent: Agent) =
         advance: (name) => server.stdin.write(name + "\n"),
         send,
         reload,
+        trace: async () => JSON.parse(await readFile(join(dir, "prompts.json"), "utf8")),
         snapshot,
         settled,
       });

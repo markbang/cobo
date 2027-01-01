@@ -78,7 +78,9 @@ export interface AssistantSpace {
   readonly id: string;
   readonly files: SpaceFiles;
   createSession(role: "main" | "memory"): Promise<string>;
+  createMain?(): Promise<string>;
   checkSession(sessionId: string): Promise<void>;
+  checkScheduledTurns?(sessionId: string, prompts: ReadonlySet<string>): Promise<void>;
   prepareAgent?(
     sessionId: string,
     modSpaceId: string,

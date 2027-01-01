@@ -1,6 +1,6 @@
 ---
 name: cobo-team
-description: "Identify, create or update teammates; delegate, steer, report or synthesize a handoff. 查询分工、建专职 Bot、调画像、委派、纠偏与回报。"
+description: "Identify, create or update teammates, import/export SOUL.md style, delegate, steer or report. 查询分工、建专职 Bot、导入导出风格、调画像、委派、纠偏与回报。"
 ---
 
 # Give the work one owner
@@ -25,9 +25,15 @@ Keep the slug fixed. Verify the resulting profile with `cobo bot list` before as
 cobo bot update research '{"role":"Product research","instructions":"Verify features against dated public sources. Flag conflicting evidence.","antiJobs":"Do not rank projects. Refer priority calls to cos."}'
 ```
 
+## One member's style
+
+For a requested `SOUL.md` import, map the user's judgment rules and tone to that member's `instructions` via `cobo bot update`. Preserve unrelated duties and exclusions. Verify the roster and, with outer `rolePath`, read back the target's `bots/<slug>/ROLE.md`. Leave its managed block and supplements intact; never install a team-wide `SOUL.md`.
+
+For export, read the requested member's `ROLE.md` (roster on older assignments) and return just the requested style as Markdown. For a file, use `cobo-delivery` with a new `SOUL.md`, not the control file or private instructions.
+
 ## One-hop handoff
 
-Use `cobo tell` once per assignment, never to yourself. Give one public goal and a private `--context` with relevant inputs, constraints, actual approvals and the expected result. The recipient cannot see your conversation. Keep goal and report safe to show.
+Use `cobo tell` once per assignment, never to yourself. Give one public goal and a private `--context` with relevant inputs, constraints, actual approvals and the expected result. The recipient does not inherit your conversation. Keep goal and report safe to show.
 
 ```sh
 cobo tell pm 'Define the feedback inbox MVP' --context 'Inputs: two engineers. Limit: one week. Approved: planning only. Return: milestones and retry acceptance checks.'

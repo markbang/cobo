@@ -19,7 +19,7 @@ import { assistants, bots, messages } from "./db";
 import { migrateLegacy } from "./db/migration-fixture";
 import { createApiRuntime } from "./index";
 import { recheckFile } from "./recheck";
-import { agentTask, digest, forBot } from "./team";
+import { agentTask, digest, forBot, syncRole } from "./team";
 import { addMessage, send } from "./thread";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -86,9 +86,14 @@ function fixture() {
               faults.race = false;
               set(
                 body.path,
-                JSON.stringify(
-                  changeMemory(parseState(file.content), { action: "remember", text: "并发写入" }),
-                ),
+                body.path.endsWith("/ROLE.md")
+                  ? `${file.content}Concurrent edit.\n`
+                  : JSON.stringify(
+                      changeMemory(parseState(file.content), {
+                        action: "remember",
+                        text: "并发写入",
+                      }),
+                    ),
               );
               return Response.json({ code: "version_conflict" }, { status: 409 });
             }
@@ -227,6 +232,52 @@ test("agent upgrades both existing chats once, resumes partial setup and support
   });
   expect(sessions.slice(2)).toEqual(["Cobo", "Cobo Memory"]);
   expect(files.has("bots/writer/memory/cobo.json")).toBeTrue();
+  expect(files.get("bots/writer/ROLE.md")?.content).toContain("Use simple language");
+});
+
+test("role sync preserves supplements through MVCC retries and versions the full verified file", async () => {
+  const { api, service, principal, files, set, faults, writes } = fixture();
+  const path = "bots/pm/ROLE.md";
+  const personal = "# My notes\n领会用户意图。\n";
+  set(path, personal);
+  const instructions = "    Read <notes>\nKeep formatting.\n";
+  await api.updateBot("pm", { instructions });
+  const first = files.get(path)!.content;
+  expect(first).toStartWith(personal);
+  const body = first.split("\n")[3];
+  expect(JSON.parse(body).instructions).toBe(instructions);
+  expect(first).toContain(`<!-- cobo:profile ${digest(body)} -->`);
+  const extra = "\nPrefer Markdown.\n";
+  set(path, first + extra);
+  writes.length = 0;
+  await service.run(principal, async (workspace) => {
+    const ctx = forBot(workspace, "pm");
+    const version = () => JSON.parse(agentTask(ctx, "继续").text).roleVersion;
+    await syncRole(ctx);
+    expect(version()).toBe(digest(first + extra));
+    expect(writes).toBeEmpty();
+  });
+  faults.race = true;
+  await api.updateBot("pm", { instructions: "Ask before publishing." });
+  const saved = files.get(path)!.content;
+  expect(saved).toStartWith(personal);
+  expect(saved).toEndWith(`${extra}Concurrent edit.\n`);
+  expect(saved).not.toContain("Keep formatting.");
+  expect(saved).toContain("Ask before publishing.");
+  expect(writes).toEqual([path, path]);
+  await service.run(principal, async (workspace) => {
+    const ctx = forBot(workspace, "pm");
+    await syncRole(ctx);
+    expect(JSON.parse(agentTask(ctx, "继续").text).roleVersion).toBe(digest(saved));
+    const altered = set(path, saved.replace("Ask before publishing.", "Modified"));
+    await expect(syncRole(ctx)).rejects.toThrow("conflict");
+    expect(files.get(path)).toEqual(altered);
+    expect(() => agentTask(ctx, "继续")).toThrow("conflict");
+    set(path, personal);
+    faults.drop = true;
+    await expect(syncRole(ctx)).rejects.toThrow("unavailable");
+    expect(() => agentTask(ctx, "继续")).toThrow("conflict");
+  });
 });
 
 test("agent panel enforces origin, scope and protocol; MVCC retries preserve writes, verify forget and reject stale changes", async () => {
@@ -398,7 +449,8 @@ test("a broken personal file drops stale notes without blocking native replies o
     };
     send(ctx, "I like lists. Share with the team: We use UTC.");
     await Promise.all(jobs);
-    expect(JSON.parse(prompt).memory).toEqual({ shared: ["Start early"], personal: [] });
+    expect(JSON.parse(prompt).preferences).toEqual({ shared: ["Start early"], personal: [] });
+    expect(JSON.parse(prompt)).not.toHaveProperty("memory");
   });
   const state = await api.workbench();
   expect(state.thread[0]).toEqual(item);
@@ -428,9 +480,12 @@ test("restart discards agent drafts and rechecks a bound reply in place, but pre
   const { service, principal, start, db } = fixture();
   const draft = [{ type: "markdown" as const, text: "Unverified draft" }];
   const { id, source } = await service.run(principal, (ctx) => {
+    const { slug, name, role, instructions, antiJobs } = ctx.feed.snapshot().bots![0];
     const source = JSON.stringify({
-      ...JSON.parse(agentTask(ctx, "Export").text),
-      delivery: undefined,
+      bot: { slug, name, role, instructions, antiJobs },
+      task: "Export",
+      outputDir: `bots/${slug}/deliverables/${crypto.randomUUID()}`,
+      memory: { shared: ["Prior preference"], personal: [] },
     });
     addMessage(ctx, "user", [{ type: "markdown", text: "Export" }], "turn-1");
     const { id } = addMessage(ctx, "assistant", draft);
@@ -502,6 +557,12 @@ test("background file refresh publishes SSE and injects bounded role-specific fa
       personal: ["Use headings"],
     });
     expect(JSON.stringify(input)).not.toMatch(/Internal log|No headings/);
+    const prompt = agentTask(forBot(ctx, "pm"), "继续", input);
+    expect(JSON.parse(prompt.text).preferences).toEqual({
+      shared: ["Preference 9", "Preference 8"],
+      personal: ["Use headings"],
+    });
+    expect(prompt.text).not.toMatch(/Internal log|No headings|Preference 7/);
   });
   const update = (await next).value!;
   expect(update.memoryUnavailable).toBeUndefined();

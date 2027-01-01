@@ -54,15 +54,18 @@ function legacy(db: CoboDatabase, userId: string, cohubSpaceId: string, sessions
   }
 }
 
-function memoryFiles(workspace: string) {
+function workspaceFiles(workspace: string) {
   function target(path: string) {
-    assert.match(path, /^(?:bots\/[a-z0-9-]+\/)?memory\/cobo\.json$/);
+    assert.match(
+      path,
+      /^(?:memory\/cobo\.json|bots\/[a-z0-9-]+\/(?:memory\/cobo\.json|ROLE\.md))$/,
+    );
     return join(workspace, path);
   }
   function read(path: string) {
     const disk = target(path);
     const stat = statSync(disk, { throwIfNoEntry: false });
-    if (!stat) return { path, status: 404, code: "path_not_found", message: "Missing memory" };
+    if (!stat) return { path, status: 404, code: "path_not_found", message: "Missing file" };
     const { size, mtimeMs } = stat;
     return { path, size, mtimeMs, content: readFileSync(disk, "utf8"), encoding: "utf-8" };
   }
@@ -138,7 +141,7 @@ export function agentMemoryFixture({
 }) {
   const { id: spaceId, userUuid } = space;
   const root = `/api/spaces/${spaceId}`;
-  const fs = memoryFiles(workspace);
+  const fs = workspaceFiles(workspace);
   const upgraded = !!process.argv[4];
   const firstPass = Promise.withResolvers<void>();
   const expectedPasses = new Map<string, MemoryStep>();
@@ -151,17 +154,15 @@ export function agentMemoryFixture({
       db = database;
       if (upgraded) legacy(db, userId, space.id, sessions);
     },
-    async main(turn: MainTurn, run: RunCli) {
+    async main(turn: MainTurn, run: RunCli, step: MemoryStep) {
       if (upgraded) assert.equal(turn.sessionId, "old-cos");
-      const step = script[turn.sequence - 1];
       const { core, tool } = step;
       if (tool?.action !== "forget") expectedPasses.set(step.task, step);
-      const { delivery, memory } = JSON.parse(turn.userText);
-      assert.equal(delivery, "cli");
+      const { preferences } = JSON.parse(turn.userText);
       if (core) {
         for (const scope of ["shared", "personal"] as const) {
           const expected = [...core[scope]].sort();
-          assert.deepEqual(memory[scope].sort(), expected);
+          assert.deepEqual([...(preferences?.[scope] ?? [])].sort(), expected);
           const { entries } = await run(["memory", "list", "--scope", scope]);
           assert.deepEqual(entries?.map(({ text }) => text).sort(), expected);
         }
@@ -224,7 +225,8 @@ export function agentMemoryFixture({
       const session = { id: sessionId, spaceId, userUuid };
       if (turnId === "index")
         return Response.json({
-          session,
+          session: { ...session, lastMessageId: null, lastMessageAt: new Date().toISOString() },
+          hasMore: false,
           turns: [...turns.values()].filter((t) => t.sessionId === sessionId),
         });
       const turn = turns.get(turnId);

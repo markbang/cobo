@@ -3,9 +3,12 @@ import { createHmac, randomBytes } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { parse } from "yaml";
 import { FakeCohubAdapter } from "../cohub";
-import { assistants, bots, loops, userPreferences, users } from "../db";
+import { assistants, bots, hookDeliveries, loops, userPreferences, users } from "../db";
+import { deliveryId } from "../delivery";
+import { prepareEpochLoops } from "../epoch-loops";
 import { Feed } from "../feed";
-import { findLoop, webhookConfig } from "../loops";
+import { settleLoop } from "../loop-runs";
+import { findLoop, loopPrompt, webhookConfig } from "../loops";
 import { loopSettlementPath } from "../provision/hooks";
 import { Service, type Workspace } from "../service";
 import { forBot } from "../team";
@@ -124,6 +127,177 @@ async function fixture() {
     });
   return { ctx, pm, space, create, call, hook, finalize, service, relays, jobs };
 }
+
+async function rotatePm(pm: Workspace) {
+  const next = await pm.space.createSession("main");
+  const prepared = await prepareEpochLoops(pm, next);
+  pm.db.transaction(() => {
+    prepared.commit();
+    pm.db.update(bots).set({ mainSessionId: next }).where(eq(bots.slug, "pm")).run();
+  });
+  await prepared.finish();
+  return forBot(pm, "pm");
+}
+
+test("rotation moves only this member's verified schedules, preserves history and rejects late ticks", async () => {
+  const { ctx, pm, create, space, finalize, call } = await fixture();
+  const active = await create(schedule);
+  const paused = await create(schedule);
+  await call("loop-update", { id: paused, enabled: false });
+  await call("loop-create", { trigger: schedule, title: "Primary" }, ctx);
+  const [old, disabled, primary] = await space.listCronJobs();
+  await call("loop-run", { id: active });
+  await finalize(findLoop(pm, active).runJson!.turnId!);
+  const previous = findLoop(pm, active);
+  const text = loopPrompt(previous, true);
+  const stale = await space.submit({ sessionId: pm.mainSessionId, text });
+  const late = settleLoop(pm, stale, { prompt: text, text: "", failed: true })!;
+  const createJob = space.createCronJob;
+  const replacement = spyOn(space, "createCronJob").mockImplementation(async (spec) => {
+    const id = spec.text === text ? old.id : disabled.id;
+    expect((await space.listCronJobs()).find((job) => job.id === id)?.enabled).toBeFalse();
+    return createJob(spec);
+  });
+  const next = await rotatePm(pm);
+  const moved = findLoop(next, active);
+  expect(moved).toEqual({ ...previous, cohubCronJobId: expect.any(String) });
+  expect(moved.cohubCronJobId).not.toBe(old.id);
+  expect(replacement.mock.calls[0][0]).toMatchObject({
+    native: true,
+    sessionId: next.mainSessionId,
+    text,
+  });
+  expect(await space.listCronJobs()).toEqual([
+    primary,
+    { ...old, id: moved.cohubCronJobId!, sessionId: next.mainSessionId },
+    { ...disabled, id: findLoop(next, paused).cohubCronJobId!, sessionId: next.mainSessionId },
+  ]);
+  const settled = spyOn(space, "settled");
+  await finalize(stale);
+  expect(settled).not.toHaveBeenCalled();
+  await expect(call("loop-run", { id: active })).rejects.toThrow("forbidden");
+  const tick = await space.submit({ sessionId: next.mainSessionId, text });
+  await finalize(tick, next.mainSessionId);
+  late();
+  expect(findLoop(next, active).runJson).toMatchObject({ status: "completed", turnId: tick });
+  await expect(call("loop-run", { id: paused }, next)).rejects.toThrow("conflict");
+  await call("loop-update", { id: paused, enabled: true }, next);
+  const submit = spyOn(space, "submit");
+  await call("loop-run", { id: paused }, next);
+  expect(submit.mock.calls[0][0]).toMatchObject({ native: true, sessionId: next.mainSessionId });
+});
+
+test("change and webhook receipts survive rotation without any remote cron reads", async () => {
+  const { ctx, pm, space, hook, create, jobs } = await fixture();
+  space.waitWebhooks = async () => {};
+  const change = await create({ kind: "change", source: "memory" });
+  const relay = await create({ kind: "webhook" });
+  const config = await webhookConfig(pm, relay);
+  const file = await space.files.read(path(change));
+  const fire = (eventId: string) =>
+    hook("hook-fs", eventId, {
+      hookPath: path(change),
+      eventType: "space.fs.changed",
+      paths: ["memory/cobo.json"],
+      kinds: ["modify"],
+      changeCount: 1,
+    });
+  const observation = Promise.withResolvers<"completed">();
+  space.waitNative = () => observation.promise;
+  await fire("before");
+  const old = findLoop(pm, change).runJson!;
+  const key = deliveryId("webhook", [relay, "build"]);
+  ctx.db
+    .insert(hookDeliveries)
+    .values({ userId: ctx.userId, cohubSpaceId: space.id, deliveryKey: `relay:${key}` })
+    .run();
+  const list = spyOn(space, "listCronJobs");
+  const next = await rotatePm(pm);
+  observation.resolve("completed");
+  await Promise.all(jobs);
+  expect(findLoop(next, change).runJson).toEqual({ ...old, status: "failed" });
+  expect(await webhookConfig(next, relay)).toEqual(config);
+  expect(await space.files.read(path(change))).toEqual(file);
+  const submit = spyOn(space, "submit");
+  await fire("before");
+  await fire("after");
+  const data = {
+    hookPath: path(relay),
+    eventType: "webhook",
+    webhookName: `trigger-${relay}`,
+    body: { eventId: "build" },
+  };
+  await hook("hook-webhook", "relay", data);
+  await hook("hook-webhook", "retry", data);
+  await Promise.all(jobs);
+  expect(submit.mock.calls.map(([input]) => input.sessionId)).toEqual([
+    next.mainSessionId,
+    next.mainSessionId,
+  ]);
+  expect(findLoop(next, change).runJson?.status).toBe("completed");
+  expect(findLoop(next, relay).runJson?.status).toBe("completed");
+  expect(list).not.toHaveBeenCalled();
+});
+
+test("failed schedule staging (including lost create acknowledgments) and SQLite rollback restore prior jobs", async () => {
+  const { pm, space, create, call } = await fixture();
+  const active = await create(schedule);
+  const paused = await create(schedule);
+  await call("loop-update", { id: paused, enabled: false });
+  const next = await space.createSession("main");
+  const before = await space.listCronJobs();
+  const createJob = space.createCronJob;
+  spyOn(space, "createCronJob")
+    .mockImplementationOnce(createJob)
+    .mockImplementationOnce(async (spec) => {
+      await createJob(spec);
+      throw new Error("lost response");
+    });
+  await expect(prepareEpochLoops(pm, next)).rejects.toThrow("lost response");
+  expect(await space.listCronJobs()).toEqual(before);
+  const prepared = await prepareEpochLoops(pm, next);
+  expect(() =>
+    pm.db.transaction(() => {
+      prepared.commit();
+      throw new Error("aborted");
+    }),
+  ).toThrow("aborted");
+  await prepared.rollback();
+  expect(await space.listCronJobs()).toEqual(before);
+  expect(findLoop(pm, active).cohubCronJobId).toBe(before[0].id);
+  expect(findLoop(pm, paused).cohubCronJobId).toBe(before[1].id);
+});
+
+test("rollback never revives a concurrently suspended job or leaves two checks active", async () => {
+  const { pm, space, create } = await fixture();
+  const id = await create(schedule);
+  const [old] = await space.listCronJobs();
+  const staged = await prepareEpochLoops(pm, await space.createSession("main"));
+  spyOn(space, "deleteCronJob").mockRejectedValueOnce(new Error("cleanup failed"));
+  await expect(staged.rollback()).rejects.toThrow("unavailable");
+  expect((await space.listCronJobs()).filter((job) => job.enabled)).toEqual([old]);
+  const retry = await prepareEpochLoops(pm, await space.createSession("main"));
+  pm.db.update(loops).set({ enabled: false }).where(eq(loops.id, id)).run();
+  expect(() => pm.db.transaction(retry.commit)).toThrow("conflict");
+  await retry.rollback();
+  expect((await space.listCronJobs()).some((job) => job.enabled)).toBeFalse();
+});
+
+test("wrong schedule ownership fails closed; a deleted main's missing job is rebuilt", async () => {
+  const { ctx, pm, space, create } = await fixture();
+  const id = await create(schedule);
+  const [old] = await space.listCronJobs();
+  const toggle = spyOn(space, "toggleCronJob");
+  spyOn(space, "listCronJobs").mockResolvedValueOnce([{ ...old, sessionId: ctx.mainSessionId }]);
+  await expect(rotatePm(pm)).rejects.toThrow("conflict");
+  expect(toggle).not.toHaveBeenCalled();
+  expect(await space.listCronJobs()).toEqual([old]);
+  await space.deleteCronJob(old.id);
+  const next = await rotatePm(pm);
+  expect(await space.listCronJobs()).toEqual([
+    { ...old, id: findLoop(next, id).cohubCronJobId!, sessionId: next.mainSessionId },
+  ]);
+});
 
 test("automation titles round-trip as supplied without adding private fields", async () => {
   const { call, space, pm } = await fixture();

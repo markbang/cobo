@@ -50,6 +50,33 @@ test("only GET /api/workbench gets a bounded provisioning timeout", async () => 
   expect(server.timeout).toHaveBeenCalledWith(request, 180);
 });
 
+test("only agent POSTs to a bot's reset-context route get the longer deadline", async () => {
+  const agent = await serverOptions({ ...development, COBO_INTEGRATION: "agent" }, api);
+  const server = { timeout: mock() };
+  const url = "http://localhost/api/bots/design-2/reset-context";
+  const post = { method: "POST" };
+  await agent.fetch(new Request(url), server);
+  for (const path of [
+    "design-2/reset-context/extra",
+    "pm/cos/reset-context",
+    "pm/memory",
+    "p_m/reset-context",
+    "system/reset-context",
+  ]) {
+    await agent.fetch(new Request(`http://localhost/api/bots/${path}`, post), server);
+  }
+  for (const COBO_INTEGRATION of ["direct", "full", undefined]) {
+    const other = await serverOptions({ ...development, COBO_INTEGRATION }, api);
+    await other.fetch(new Request(url, post), server);
+  }
+  expect(server.timeout).not.toHaveBeenCalled();
+  const request = new Request(url, post);
+  expect(await (await agent.fetch(request, server)).text()).toBe(
+    "/api/bots/design-2/reset-context",
+  );
+  expect(server.timeout).toHaveBeenCalledWith(request, 180);
+});
+
 test("only registration and file reads get the artifact deadlines", async () => {
   const options = await serverOptions(development, api);
   const server = { timeout: mock() };

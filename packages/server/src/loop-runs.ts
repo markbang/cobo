@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { InteractionParser, type LoopRun } from "@cobo/protocol";
-import { and, eq, lte, or, sql } from "drizzle-orm";
+import { and, eq, gt, isNull, lte, or, sql } from "drizzle-orm";
 import { readViewer } from "./auth";
 import { publicContent } from "./cli/content";
 import type { SettledTurn } from "./cohub";
@@ -70,7 +70,10 @@ function digest(ctx: Workspace, loop: Loop, text: string) {
 
 function complete(ctx: Workspace, loop: Loop, run: Run) {
   const { db, userId } = ctx;
-  if (ctx.feed.integration === "agent") return recordAgentRun(db, ctx.space.id, loop.id, run);
+  if (ctx.feed.integration === "agent") {
+    if (forBot(ctx, ctx.botId).mainSessionId !== ctx.mainSessionId) return;
+    return recordAgentRun(db, ctx.space.id, loop.id, run);
+  }
   const { summary, turnId } = run;
   const hash = summary && createHash("sha256").update(summary).digest("hex");
   const now = Date.now();
@@ -146,12 +149,28 @@ async function observe(ctx: Workspace, id: string, turnId: string) {
   const status = await ctx.space
     .waitNative(ctx.mainSessionId, turnId, signal)
     .catch(() => "failed" as const);
-  if (ctx.signal.aborted) return;
+  if (ctx.signal.aborted || forBot(ctx, ctx.botId).mainSessionId !== ctx.mainSessionId) return;
   const loop = findLoop(ctx, id);
   if (loop.runJson?.status !== "submitted" || loop.runJson.turnId !== turnId) return;
   complete(ctx, loop, { ...loop.runJson, status });
   ctx.feed.publish();
   if (status === "failed") await stopFailedSchedules(ctx);
+}
+
+export function pendingLoopRuns(userId: string, age: "live" | "expired") {
+  const now = Date.now();
+  const status = sql`json_extract(${loops.runJson}, '$.status')`;
+  const matches = (timeout: number) =>
+    age === "expired"
+      ? lte(loops.lastTriggeredAt, now - timeout)
+      : or(isNull(loops.lastTriggeredAt), gt(loops.lastTriggeredAt, now - timeout));
+  return and(
+    eq(loops.userId, userId),
+    or(
+      and(eq(status, "submitted"), matches(maxRunMs)),
+      and(eq(status, "received"), matches(relayTimeoutMs)),
+    ),
+  );
 }
 
 export function expireLoopRuns({
@@ -165,20 +184,10 @@ export function expireLoopRuns({
   space: { id: string };
   feed?: Feed;
 }) {
-  const now = Date.now();
-  const status = sql`json_extract(${loops.runJson}, '$.status')`;
   const expired = db
     .select({ id: loops.id, run: loops.runJson })
     .from(loops)
-    .where(
-      and(
-        eq(loops.userId, userId),
-        or(
-          and(eq(status, "submitted"), lte(loops.lastTriggeredAt, now - maxRunMs)),
-          and(eq(status, "received"), lte(loops.lastTriggeredAt, now - relayTimeoutMs)),
-        ),
-      ),
-    )
+    .where(pendingLoopRuns(userId, "expired"))
     .all();
   for (const { id, run } of expired) {
     if (run) recordAgentRun(db, space.id, id, { ...run, status: "failed" });

@@ -73,6 +73,13 @@ export function statusLabel(bot: Member, locale: Locale) {
   }[bot.status];
 }
 
+export function isResetBlocked({ thread, resetBlocked }: WorkbenchSnapshot, slug: string) {
+  if (resetBlocked?.includes(slug)) return true;
+  return thread.some(
+    (item) => (item.botId ?? "cos") === slug && item.role === "user" && item.status === "streaming",
+  );
+}
+
 export function timeline({ thread, handoffs }: WorkbenchSnapshot, slug: string) {
   const messages = thread.filter((item) => (item.botId ?? "cos") === slug);
   const jobs = handoffs?.filter((item) => item.fromBotId === slug || item.toBotId === slug);

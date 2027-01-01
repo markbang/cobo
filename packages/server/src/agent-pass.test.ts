@@ -7,7 +7,17 @@ import { afterAgentTurn } from "./agent-pass";
 import { workbenchCommand } from "./cli/workbench";
 import { SdkCohubAdapter, type Prompt } from "./cohub";
 import { MemoryFiles } from "./cohub/fake";
-import { artifacts, assistants, bots, messages, openDatabase, userPreferences, users } from "./db";
+import {
+  artifacts,
+  assistants,
+  bots,
+  contextEpochs,
+  messages,
+  openDatabase,
+  userPreferences,
+  users,
+} from "./db";
+import { commitEpoch } from "./epoch-store";
 import { Feed } from "./feed";
 import type { Workspace } from "./service";
 import { agentTask, forBot } from "./team";
@@ -961,6 +971,89 @@ function attachVerifiedFile(ctx: Workspace, turnId: string, fileId = "verified-f
   );
   return fileId;
 }
+
+function reset(ctx: Workspace) {
+  ctx.db.transaction(() => commitEpoch(ctx, crypto.randomUUID()));
+  return forBot(ctx, ctx.botId);
+}
+
+test("only claimed passes survive resets and serialize with the new main on the same memory session", async () => {
+  const { ctx, space, state, turn } = await fixture();
+  const stale = turn(rule);
+  const started = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<string>();
+  const seen: string[] = [];
+  space.memoryPass = async ({ sessionId }) => {
+    seen.push(sessionId);
+    if (seen.length === 1) {
+      started.resolve();
+      return finish.promise;
+    }
+    return seen.length === 2 ? result(shared, "shared") : result(rule);
+  };
+  const first = turn(personal).run();
+  await started.promise;
+  const queued = turn(`Share with the team: ${shared}.`);
+  const file = attachVerifiedFile(ctx, queued.id);
+  const second = queued.run();
+  const next = reset(reset(ctx));
+  const third = turn(rule, next).run();
+  await expect(stale.run()).rejects.toThrow("forbidden");
+  await expect(
+    changeAgentMemory(ctx, "cos", { action: "remember", text: rule }, true),
+  ).rejects.toThrow("forbidden");
+  expect(seen).toEqual(["cos-memory"]);
+  finish.resolve(result(personal));
+  await Promise.all([first, second, third]);
+  expect(seen).toEqual(["cos-memory", "cos-memory", "cos-memory"]);
+  expect((await state()).entries).toMatchObject([{ text: personal }, { text: rule }]);
+  expect((await state()).log).toMatchObject([{ text: `Delivered file: ${file}` }]);
+  expect((await state("")).entries).toMatchObject([{ text: shared }]);
+});
+
+test.each(["none", "edit", "forget"] as const)(
+  "claimed correction after reset respects foreground change: %s",
+  async (action) => {
+    const { ctx, space, state, turn } = await fixture();
+    const pm = forBot(ctx, "pm");
+    await changeAgentMemory(pm, "pm", { action: "remember", text: rule }, true);
+    const [{ id }] = (await state("pm")).entries;
+    space.memoryPass = async () => {
+      const next = reset(pm);
+      if (action === "edit")
+        await changeAgentMemory(next, "pm", { action, id, text: personal }, true);
+      if (action === "forget") await changeAgentMemory(next, "pm", { action, id }, true);
+      return replace(rule);
+    };
+    await turn(correction, pm).run();
+    const { entries } = await state("pm");
+    if (action === "forget") expect(entries).toBeEmpty();
+    else expect(entries).toMatchObject([{ id, text: action === "edit" ? personal : correction }]);
+    expect((await state()).entries).toBeEmpty();
+  },
+);
+
+test.each(["memory", "space", "bot"])(
+  "a claimed pass cannot follow a different %s binding",
+  async (changed) => {
+    const { ctx, space, state, turn } = await fixture();
+    const pm = forBot(ctx, "pm");
+    space.memoryPass = async () => {
+      reset(pm);
+      if (changed === "memory")
+        ctx.db.update(bots).set({ memorySessionId: "new-memory" }).where(eq(bots.slug, "pm")).run();
+      else
+        ctx.db
+          .update(contextEpochs)
+          .set(changed === "space" ? { cohubSpaceId: "other" } : { botId: "cos" })
+          .run();
+      return result(personal);
+    };
+    await expect(turn(personal, pm).run()).rejects.toThrow("forbidden");
+    expect((await state("pm")).entries).toBeEmpty();
+    expect(ctx.feed.memoryEntries).toBeEmpty();
+  },
+);
 
 test("opt-out skips the model and cache, not foreground refresh or verified logging", async () => {
   const { ctx, space, state, turn, submitted } = await fixture();

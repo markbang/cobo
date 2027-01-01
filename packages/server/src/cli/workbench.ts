@@ -9,6 +9,7 @@ import {
 } from "@cobo/protocol";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
+import { thinEnvelope } from "../agent-context";
 import { registerAgentArtifact, registeredArtifactId } from "../artifacts";
 import { readViewer, updatePreferences } from "../auth/users";
 import { deliveryMime } from "../cohub/delivery";
@@ -38,13 +39,14 @@ const notice = NotificationItem.pick({ title: true }).extend({
   collapseKey: z.string().trim().min(1).max(128).optional(),
 });
 const file = z.strictObject({ path: z.string().min(1).max(256) });
-const envelope = z.strictObject({
+const legacyEnvelope = z.strictObject({
   delivery: z.literal("cli"),
   bot: CreateBot.omit({ avatar: true }),
   task: z.string().min(1),
   outputDir: z.string(),
   memory: z.strictObject({ shared: z.array(z.string()), personal: z.array(z.string()) }).optional(),
 });
+const envelope = z.union([thinEnvelope, legacyEnvelope]);
 
 function source(ctx: Workspace, prompt: string) {
   let data: unknown;

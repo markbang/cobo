@@ -1,7 +1,9 @@
 import { ProductId } from "@cobo/protocol";
-import type { CohubClient } from "@neta-art/cohub";
+import { SETTLED_TURN_STATUSES, type CohubClient, type SessionTurnResponse } from "@neta-art/cohub";
 import { fail } from "../errors";
 import { verifyNative } from "./native";
+import { getMainSession, MainSessionFault, requireUnarchived } from "./session-fault";
+import { sourceText } from "./stream";
 
 type Space = ReturnType<CohubClient["space"]>;
 
@@ -40,6 +42,60 @@ async function idle(client: CohubClient, space: Space) {
   } while (cursor);
 }
 
+function verifyMain(
+  session: SessionTurnResponse["session"],
+  space: Space,
+  user: string,
+  sessionId: string,
+) {
+  if (session.id !== sessionId || session.spaceId !== space.id || session.userUuid !== user)
+    fail("forbidden");
+  requireUnarchived(session);
+}
+
+export async function checkScheduledTurns(
+  space: Space,
+  user: string,
+  sessionId: string,
+  prompts: ReadonlySet<string>,
+) {
+  const pending = new Map<string, SessionTurnResponse | undefined>();
+  const target = space.session(sessionId);
+  try {
+    const { session } = await getMainSession(space, user, sessionId);
+    verifyMain(session, space, user, sessionId);
+    if (session.activeTurn) pending.set(session.activeTurn.id, undefined);
+    // The index starts at the oldest turn. Read the tail for checks queued behind other work.
+    const page = await target.turns.listPaginated({ limit: 50, direction: "older" });
+    verifyMain(page.session, space, user, sessionId);
+    if (page.session.activeTurn) pending.set(page.session.activeTurn.id, undefined);
+    for (const turn of page.turns) {
+      if (turn.sessionId !== sessionId) fail("forbidden");
+      if (pending.has(turn.id) || !SETTLED_TURN_STATUSES.some((status) => status === turn.status))
+        pending.set(turn.id, { session: page.session, turn });
+    }
+  } catch (error) {
+    if (
+      error instanceof MainSessionFault &&
+      (error.reason === "missing" || error.reason === "archived")
+    )
+      return;
+    throw error;
+  }
+  for (const [id, listed] of pending) {
+    if (!ProductId.safeParse(id).success) fail("forbidden");
+    const result = listed ?? (await target.turns.get(id));
+    verifyNative(result, space, user, sessionId, id);
+    const { turn } = result;
+    if (SETTLED_TURN_STATUSES.some((status) => status === turn.status)) continue;
+    if (!["queued", "running", "abort_requested", "suspended"].includes(turn.status))
+      fail("unavailable");
+    const text = turn.userContent && sourceText(turn);
+    if (!text) fail("unavailable");
+    if (prompts.has(text)) fail("conflict");
+  }
+}
+
 export async function prepareAgent(
   client: CohubClient,
   space: Space,
@@ -50,11 +106,10 @@ export async function prepareAgent(
   allowFollowup = false,
 ) {
   const target = space.session(sessionId);
-  const { session } = await target.get();
-  if (session.id !== sessionId || session.spaceId !== space.id || session.userUuid !== user)
-    fail("forbidden");
-  if (session.archivedAt || (session.activeTurn && !allowFollowup)) fail("conflict");
-  if (allowFollowup && (session.activeTurn || busy)) {
+  const { session } = await getMainSession(space, user, sessionId);
+  verifyMain(session, space, user, sessionId);
+  if (session.activeTurn && !allowFollowup) fail("conflict");
+  if (session.activeTurn || busy) {
     if (!(await mounted(space, modSpaceId))) fail("conflict");
     if (session.activeTurn) {
       const { id } = session.activeTurn;
@@ -64,7 +119,6 @@ export async function prepareAgent(
     return;
   }
   if (!(await mounted(space, modSpaceId))) {
-    if (busy) fail("conflict");
     const files = client.space(modSpaceId).checkpoints.latest().files;
     const guide = await files.get("AGENTS.md");
     const instructions = await guide?.text();

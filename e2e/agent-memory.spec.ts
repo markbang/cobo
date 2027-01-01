@@ -9,6 +9,7 @@ import { expect, test, type Locator, type Page } from "@playwright/test";
 import type { WorkbenchSnapshot } from "../packages/protocol/src";
 import { createCoboClient } from "../packages/sdk/src";
 import type { MemoryStep } from "../packages/server/test/agent-memory-fixture";
+import type { PromptTrace } from "../packages/server/test/natural-fixture";
 
 const button = (root: Page | Locator, name: string) =>
   root.getByRole("button", { name, exact: true });
@@ -329,6 +330,18 @@ test("legacy Agent chats upgrade in place; CLI and read-only passes update open 
     await forget(second);
     await close();
     await send(page, edits[3]);
+    const prompts: PromptTrace[] = JSON.parse(await readFile(join(dir, "prompts.json"), "utf8"));
+    expect(prompts).toHaveLength(edits.length);
+    for (const { sessionId, envelope } of prompts) {
+      expect(sessionId).toBe("old-cos");
+      expect(envelope).not.toHaveProperty("memory");
+      expect(envelope).not.toHaveProperty("bootstrap");
+    }
+    expect(prompts[1].envelope.preferences).toEqual({
+      shared: [second, first],
+      personal: [personal],
+    });
+    expect(prompts[3].envelope.preferences).toEqual({ shared: [], personal: [personal] });
     await open();
     await expect(note(fresh)).toBeVisible();
     await expect(drawer.getByRole("article")).toHaveCount(1);

@@ -3,6 +3,7 @@ import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { isTurnArtifact, registerAgentArtifact } from "./artifacts";
 import { messages } from "./db";
+import { ownsMain } from "./epoch-store";
 import { fail, parse } from "./errors";
 import type { Workspace } from "./service";
 import { digest, forBot } from "./team";
@@ -47,9 +48,9 @@ export async function recheckFile(workspace: Workspace, id: string) {
   const row = db.select().from(messages).where(owned).get();
   if (!row?.cohubTurnId || row.itemJson.role !== "assistant") fail("not_found");
   const ctx = forBot(workspace, row.botId);
-  const { botId, mainSessionId, space, signal } = ctx;
-  const { cohubTurnId: turnId, itemJson: item } = row;
-  if (row.cohubSessionId !== mainSessionId || !space.recheckFile) fail("conflict");
+  const { botId, space, signal } = ctx;
+  const { cohubTurnId: turnId, cohubSessionId: origin, itemJson: item } = row;
+  if (!origin || !ownsMain(ctx, origin) || !space.recheckFile) fail("conflict");
   const pair = db
     .select()
     .from(messages)
@@ -62,7 +63,7 @@ export async function recheckFile(workspace: Workspace, id: string) {
     pair.some(
       (m) =>
         m.botId !== botId ||
-        m.cohubSessionId !== mainSessionId ||
+        m.cohubSessionId !== origin ||
         m.itemJson.id !== m.id ||
         m.itemJson.botId !== botId,
     ) ||
@@ -76,7 +77,7 @@ export async function recheckFile(workspace: Workspace, id: string) {
     item.status === "complete" &&
     card?.type === "interaction" &&
     card.spec.component.kind === "artifact" &&
-    isTurnArtifact(ctx, turnId, card.spec.component.artifactId)
+    isTurnArtifact({ ...ctx, mainSessionId: origin }, turnId, card.spec.component.artifactId)
   )
     return feed.snapshot();
   if (
@@ -87,7 +88,7 @@ export async function recheckFile(workspace: Workspace, id: string) {
     fail("conflict");
 
   const path = await space.recheckFile(turnId, {
-    sessionId: mainSessionId,
+    sessionId: origin,
     signal,
     targetFor: (source) => originalTarget(source, row, part.text),
   });
@@ -103,7 +104,14 @@ export async function recheckFile(workspace: Workspace, id: string) {
         }),
         updatedAt: Date.now(),
       })
-      .where(and(owned, eq(messages.cohubTurnId, turnId), eq(messages.itemJson, item)))
+      .where(
+        and(
+          owned,
+          eq(messages.cohubSessionId, origin),
+          eq(messages.cohubTurnId, turnId),
+          eq(messages.itemJson, item),
+        ),
+      )
       .returning({ id: messages.id })
       .get();
     if (!updated) fail("conflict");

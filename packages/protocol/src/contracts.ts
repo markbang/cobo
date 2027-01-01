@@ -354,6 +354,7 @@ export const WorkbenchSnapshot = z.strictObject({
   cursor: Cursor,
   viewer: AuthViewer,
   bots: z.array(BotProfile).optional(),
+  resetBlocked: z.array(BotId).optional(),
   handoffs: z.array(BotHandoff).optional(),
   thread: z.array(ThreadItem),
   decisions: z.array(DecisionCard),

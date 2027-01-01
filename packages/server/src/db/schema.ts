@@ -112,6 +112,25 @@ const botId = () => text("bot_id").notNull().default("cos");
 const botReference = (owner: AnySQLiteColumn, slug: AnySQLiteColumn) =>
   foreignKey({ columns: [owner, slug], foreignColumns: [bots.userId, bots.slug] });
 
+export const contextEpochs = sqliteTable(
+  "context_epochs",
+  {
+    userId: userId(),
+    botId: text("bot_id").notNull(),
+    cohubSpaceId: text("cohub_space_id").notNull(),
+    retiredSessionId: text("retired_session_id").notNull(),
+    nextSessionId: text("next_session_id").notNull(),
+    bootstrapAccepted: integer("bootstrap_accepted", { mode: "boolean" }).notNull().default(false),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    botReference(t.userId, t.botId),
+    primaryKey({ columns: [t.userId, t.retiredSessionId] }),
+    uniqueIndex("context_epochs_next").on(t.userId, t.nextSessionId),
+    check("context_epochs_distinct", sql`${t.retiredSessionId} <> ${t.nextSessionId}`),
+  ],
+);
+
 export const handoffs = sqliteTable(
   "handoffs",
   {
@@ -138,11 +157,30 @@ export const handoffs = sqliteTable(
     botReference(t.userId, t.toBotId),
     check("handoffs_distinct", sql`${t.fromBotId} <> ${t.toBotId}`),
     check("handoffs_status", sql`${t.status} in ('running', 'completed', 'failed')`),
+    uniqueIndex("handoffs_owner").on(t.userId, t.id),
     uniqueIndex("handoffs_delivery").on(t.userId, t.fromBotId, t.sourceTurnId, t.deliveryKey),
     uniqueIndex("handoffs_task").on(t.userId, t.fromBotId, t.sourceTurnId, t.toBotId, t.goal),
     uniqueIndex("handoffs_target").on(t.userId, t.toBotId, t.targetTurnId),
     uniqueIndex("handoffs_report").on(t.userId, t.fromBotId, t.reportTurnId),
     index("handoffs_thread").on(t.userId, t.createdAt),
+  ],
+);
+
+export const handoffBindings = sqliteTable(
+  "handoff_bindings",
+  {
+    handoffId: text("handoff_id").primaryKey(),
+    userId: userId(),
+    fromSessionId: text("from_session_id").notNull(),
+    toSessionId: text("to_session_id").notNull(),
+    reportSessionId: text("report_session_id"),
+  },
+  (t) => [
+    foreignKey({
+      columns: [t.userId, t.handoffId],
+      foreignColumns: [handoffs.userId, handoffs.id],
+    }).onDelete("cascade"),
+    check("handoff_bindings_distinct", sql`${t.fromSessionId} <> ${t.toSessionId}`),
   ],
 );
 

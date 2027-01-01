@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   mkdirSync,
   readFileSync,
@@ -14,7 +14,7 @@ import type { SessionFileRecord } from "@neta-art/cohub";
 import { eq } from "drizzle-orm";
 import { createApiRuntime } from "../src";
 import { findUser, registerUser } from "../src/auth/users";
-import { messages } from "../src/db";
+import { assistants, bots, messages } from "../src/db";
 import { serverOptions } from "../src/server";
 import { agentMemoryFixture, type MemoryStep } from "./agent-memory-fixture";
 import { sandbox, type Denial } from "./parity-cli";
@@ -35,6 +35,20 @@ export type Step = MemoryStep & {
   pauseAcceptance?: boolean;
   delegate?: { to: string; goal: string; report: string };
   worker?: { task: string; report: string };
+  fault?: "missing" | "archived" | "overflow";
+  idleMinutes?: number;
+  rotated?: boolean;
+  writeState?: string;
+  readState?: boolean;
+  lateReport?: boolean;
+};
+
+export type PromptTrace = {
+  sessionId: string;
+  compactFirst: boolean;
+  envelope: ReturnType<typeof JSON.parse>;
+  results: ReturnType<typeof JSON.parse>[];
+  state?: string;
 };
 
 const workspace = process.argv[2];
@@ -79,16 +93,30 @@ type Turn = {
   intent: "followup" | "steer";
   summary?:
     | { finishReason: "merged"; reason: "merge"; mergedIntoTurnId: string }
-    | { finishReason: "interrupted"; reason: "steer"; continuedByTurnId: string };
-  assistantText: string;
+    | { finishReason: "interrupted"; reason: "steer"; continuedByTurnId: string }
+    | { finishReason: "failed"; text: string };
+  errorMessage?: string;
+  assistantText: string | null;
   completedAt?: string;
 };
 const turns: Turn[] = [];
+// Native turn sequences restart on rotation and include non-user work. The script does neither.
+const trace: PromptTrace[] = [];
+const saveTrace = () => writeFileSync(join(workspace, "../prompts.json"), JSON.stringify(trace));
+const slots = new Map<Turn, number>();
+const stepFor = (turn: Turn) => script[slots.get(turn)!];
 const performing = new Map<Turn, Promise<void>>();
 const sessionTurns = (id: string) => turns.filter((turn) => turn.sessionId === id);
 const running = (id: string) => sessionTurns(id).find((turn) => turn.status === "running");
 function session(id: string) {
-  return { id, spaceId, userUuid, activeTurn: script[0].queuedStart ? undefined : running(id) };
+  return {
+    id,
+    spaceId,
+    userUuid,
+    lastMessageId: null,
+    lastMessageAt: new Date().toISOString(),
+    activeTurn: script[0].queuedStart ? undefined : running(id),
+  };
 }
 const rejections: unknown[] = [];
 function commands(turn: Turn) {
@@ -110,33 +138,71 @@ function finish(turn: Turn, failed = false) {
   turn.completedAt = new Date().toISOString();
 }
 
+let callback: Request | undefined;
 async function followUp(owner: Turn, step: Step, id: string) {
   const child = turns.at(-1)!;
   assert.notEqual(child.sessionId, owner.sessionId);
   assert.ok(child.userText.includes(id));
   const run = commands(child);
   await gate("report").promise;
+  const current = db.select().from(assistants).get()!.mainSessionId;
+  if (step.lateReport) {
+    assert.notEqual(current, owner.sessionId);
+    // A valid running turn on the retired main must still be refused by Cobo.
+    const staleId = crypto.randomUUID();
+    const stale = {
+      ...owner,
+      id: staleId,
+      sourceTurnId: staleId,
+      sequence: sessionTurns(owner.sessionId).length + 1,
+      status: "running",
+      completedAt: undefined,
+    };
+    turns.push(stale);
+    await commands(stale)(["say", "PRIVATE_STALE_DELIVERY"], 403);
+    finish(stale);
+  } else {
+    assert.equal(current, owner.sessionId);
+  }
+  const before = turns.length;
   if (step.delegate) {
     const { bot, task } = JSON.parse(child.userText);
     assert.equal(bot.slug, step.delegate.to);
     assert.ok(task.includes(step.delegate.goal));
     assert.ok(task.includes("PRIVATE_CONTEXT"));
-    const team = await run(["bot", "list"]);
-    assert.equal(team.botId, step.delegate.to);
-    assert.ok(
-      team.bots.some(
-        (member: { slug: string; isPrimary: boolean }) => member.slug === "cos" && member.isPrimary,
-      ),
-    );
+    const target = db.select().from(bots).where(eq(bots.slug, bot.slug)).get()!;
+    if (step.lateReport) {
+      assert.notEqual(target.mainSessionId, child.sessionId);
+      await run(["bot", "list"], 403);
+      await run(["say", "PRIVATE_STALE_DELEGATE"], 403);
+    } else {
+      assert.equal(target.mainSessionId, child.sessionId);
+      const team = await run(["bot", "list"]);
+      assert.equal(team.botId, step.delegate.to);
+      assert.ok(
+        team.bots.some(
+          (member: { slug: string; isPrimary: boolean }) =>
+            member.slug === "cos" && member.isPrimary,
+        ),
+      );
+    }
     await run(["report", id, step.delegate.report]);
   } else {
     assert.ok(child.userText.includes(step.worker!.task));
     await run(["say", "PRIVATE_WORKER_OUTPUT"], 403);
     await run(["wake", step.worker!.report]);
   }
+  if (step.lateReport) {
+    assert.ok(callback);
+    const replay = await fetch(callback);
+    assert.equal(replay.status, 200);
+    assert.deepEqual(await replay.json(), { ok: true });
+    callback = undefined;
+  }
+  assert.equal(turns.length, before + 1);
   finish(child);
   const resumed = turns.at(-1)!;
-  assert.equal(resumed.sessionId, owner.sessionId);
+  assert.equal(resumed.sessionId, current);
   assert.notEqual(resumed.id, owner.id);
   const { bot, task } = JSON.parse(resumed.userText);
   assert.equal(bot.slug, "cos");
@@ -145,13 +211,48 @@ async function followUp(owner: Turn, step: Step, id: string) {
   finish(resumed);
 }
 
+function envelope(text: string) {
+  const value = JSON.parse(text);
+  const { bot, rolePath, statePath, preferences, bootstrap, outputDir, task } = value;
+  assert.match(bot.slug, /^[a-z0-9-]+$/);
+  assert.equal(typeof bot.name, "string");
+  assert.equal(rolePath, `bots/${bot.slug}/ROLE.md`);
+  assert.equal(statePath, `bots/${bot.slug}/STATE.md`);
+  const role = readFileSync(join(workspace, rolePath));
+  assert.deepEqual(value, {
+    delivery: "cli",
+    bot: { slug: bot.slug, name: bot.name },
+    rolePath,
+    roleVersion: createHash("sha256").update(role).digest("hex"),
+    statePath,
+    task,
+    outputDir,
+    ...(preferences && { preferences }),
+    ...(bootstrap && { bootstrap }),
+  });
+  assert.match(outputDir, new RegExp(`^bots/${bot.slug}/deliverables/[a-f0-9-]{36}$`));
+  if (preferences) assert.ok(Buffer.byteLength(JSON.stringify(preferences)) < 2048);
+  if (bootstrap) assert.doesNotMatch(JSON.stringify(bootstrap), /PRIVATE_|Memory pass:/);
+  return value;
+}
+
 async function perform(turn: Turn) {
-  const step = script[turn.sequence - 1];
-  const { bot, task, outputDir } = JSON.parse(turn.userText);
-  assert.equal(bot.slug, "cos");
-  assert.equal(task, step.task);
+  const step = stepFor(turn);
+  const record = trace[slots.get(turn)!];
+  if (step.fault === "overflow") {
+    const text = "Context overflow recovery failed: compaction_still_over_budget";
+    turn.status = "failed";
+    turn.completedAt = new Date().toISOString();
+    turn.errorMessage = text;
+    turn.summary = { finishReason: "failed", text };
+    return;
+  }
+  const { outputDir, statePath } = record.envelope;
   const run = commands(turn);
-  await memory.main(turn, run);
+  await memory.main(turn, run, step);
+  const state = join(workspace, statePath);
+  if (step.readState) record.state = readFileSync(state, "utf8");
+  if (step.writeState !== undefined) writeFileSync(state, step.writeState);
   if (step.opening) {
     await run(["say", step.opening]);
     await gate("continue").promise;
@@ -181,7 +282,8 @@ async function perform(turn: Turn) {
       },
     );
   }
-  for (const args of step.commands ?? []) await run(args);
+  for (const args of step.commands ?? []) record.results.push(await run(args));
+  if (step.commands || step.readState) saveTrace();
   if (step.mergedTasks) return;
   if (step.hold) await gate("continue").promise;
   if (step.work) await works!.deliver(step.work, turn, run);
@@ -253,7 +355,7 @@ async function perform(turn: Turn) {
 
 async function continueTask(active: Turn, updates: Turn[]) {
   const current = updates.at(-1)!;
-  const step = script[active.sequence - 1];
+  const step = stepFor(active);
   const ended = new Date().toISOString();
   active.status = "interrupted";
   active.completedAt = ended;
@@ -269,7 +371,7 @@ async function continueTask(active: Turn, updates: Turn[]) {
   }
   current.status = "running";
   const run = commands(current);
-  for (const update of updates) await run(["say", script[update.sequence - 1].answer!]);
+  for (const update of updates) await run(["say", stepFor(update).answer!]);
   await gate("continue").promise;
   await run(["say", step.answer!]);
   finish(current);
@@ -283,7 +385,7 @@ async function steer(sessionId: string, turnId: string) {
   assert.notEqual(active.id, queued.id);
   assert.equal(queued.status, "queued");
   assert.equal(queued.intent, "followup");
-  const step = script[queued.sequence - 1];
+  const step = stepFor(queued);
   if (step.live === "race") {
     gate("continue").resolve();
     await performing.get(active);
@@ -295,7 +397,7 @@ async function steer(sessionId: string, turnId: string) {
   queued.intent = "steer";
   const response = json({ ok: true, turn: queued, affectedTurns: [queued] });
   const updates = history.filter((turn) => turn.intent === "steer" && turn.status === "queued");
-  if (updates.length === script[active.sequence - 1].mergedTasks?.length)
+  if (updates.length === stepFor(active).mergedTasks?.length)
     void continueTask(active, updates).catch(fatal);
   return response;
 }
@@ -328,7 +430,7 @@ const upstream = Bun.serve({
       return json({ session: session(id) });
     }
     if (path === `${root}/mods`) {
-      if (script[turns.length]?.pauseAcceptance) await gate("accept").promise;
+      if (script[trace.length]?.pauseAcceptance) await gate("accept").promise;
       return json({
         items: [
           {
@@ -375,10 +477,26 @@ const upstream = Bun.serve({
     const id = path.split("/")[3];
     const base = `/api/sessions/${id}`;
     if (sessions.has(id)) {
-      if (path === base) return json({ session: session(id) });
+      const next = trace.at(-1)?.sessionId === id ? script[trace.length] : undefined;
+      if (path === base) {
+        if (!execution && !running(id)) {
+          if (next?.fault === "missing")
+            return json({ message: "session not found" }, { status: 404 });
+          if (next?.fault === "archived")
+            return json({ session: { ...session(id), archivedAt: new Date().toISOString() } });
+        }
+        return json({ session: session(id) });
+      }
       const history = sessionTurns(id);
-      if (history.length && path === `${base}/turns/index`)
-        return json({ session: session(id), turns: history });
+      if (history.length && path === `${base}/turns/index`) {
+        const last = history.at(-1)!;
+        if (next?.idleMinutes && last.completedAt)
+          history[history.length - 1] = {
+            ...last,
+            completedAt: new Date(Date.now() - next.idleMinutes * 60_000).toISOString(),
+          };
+        return json({ session: session(id), turns: history, hasMore: false });
+      }
       const turn = history.find((t) => path === `${base}/turns/${t.id}`);
       if (turn) {
         // Long-poll the foreground read. CLI verification reads the same turn while it is running.
@@ -386,6 +504,7 @@ const upstream = Bun.serve({
           !execution &&
           turn.status === "running" &&
           turn.intent === "followup" &&
+          slots.has(turn) &&
           !performing.has(turn)
         ) {
           const task = perform(turn);
@@ -439,6 +558,7 @@ const upstream = Bun.serve({
         sessionId,
         content,
         clientMessageId,
+        compactFirst,
         intent = "followup",
         mode,
         harness,
@@ -449,8 +569,9 @@ const upstream = Bun.serve({
         contextWindow,
       } = await req.json();
       assert.deepEqual([mode, harness, accessMode], ["agent", "cohub", "full_access"]);
-      assert.ok(sessions.has(sessionId));
+      assert.ok(typeof sessionId === "string" && sessions.has(sessionId));
       const userText = content[0].text;
+      let value;
       if (userText.startsWith("[cobo-worker]")) {
         assert.ok(execution);
         assert.deepEqual(
@@ -458,20 +579,30 @@ const upstream = Bun.serve({
           ["deepseek-flash", "cohub", "medium", 120000],
         );
       } else {
-        assert.equal(JSON.parse(userText).delivery, "cli");
+        value = envelope(userText);
         assert.deepEqual([model, thinkingLevel, contextWindow], ["gpt-6.3-astra", "high", 400000]);
       }
       const history = sessionTurns(sessionId);
       const active = running(sessionId);
+      const slot = trace.length;
+      const overflow = !execution && script[slot].fault === "overflow";
       if (!execution) {
-        if (turns.length) assert.equal(sessionId, turns[0].sessionId);
-        const step = script[history.length];
+        const step = script[slot];
+        const previous = trace.at(-1);
+        if (previous)
+          assert.equal(
+            sessionId !== previous.sessionId,
+            !!(step.rotated || step.fault === "archived" || step.fault === "missing"),
+          );
+        assert.equal(sessionId, db.select().from(assistants).get()!.mainSessionId);
         assert.equal(Boolean(active), Boolean(step.live));
         assert.equal(intent, "followup");
-        const { task, bot, outputDir } = JSON.parse(userText);
+        const { task, bot } = value;
         assert.equal(task, step.task);
         assert.equal(bot.slug, "cos");
-        assert.match(outputDir, /^bots\/cos\/deliverables\/[a-f0-9-]{36}$/);
+        assert.equal(typeof compactFirst, "boolean");
+        trace.push({ sessionId, compactFirst, envelope: value, results: [] });
+        saveTrace();
         const user = db.select().from(messages).where(eq(messages.id, clientMessageId)).get();
         assert.equal(user?.itemJson.role, "user");
         assert.deepEqual(user?.itemJson.parts, [{ type: "markdown", text: task }]);
@@ -490,10 +621,11 @@ const upstream = Bun.serve({
         intent,
         status: active ? "queued" : "running",
         executionKind: "agent",
-        assistantText: "PRIVATE_DRAFT",
+        assistantText: overflow ? null : "PRIVATE_DRAFT",
       };
       turns.push(turn);
-      const receipt = script[history.length]?.queuedStart ? { ...turn, status: "queued" } : turn;
+      if (!execution) slots.set(turn, slot);
+      const receipt = !execution && script[slot].queuedStart ? { ...turn, status: "queued" } : turn;
       return json({ mode: "immediate", session: session(sessionId), turn: receipt });
     }
     throw new Error(`Unexpected upstream request: ${req.method} ${path}`);
@@ -533,6 +665,11 @@ auth.readPrincipal = async (req) =>
 const options = await serverOptions(env, () => app);
 api.reload({
   async fetch(req, server) {
+    if (
+      script.some((step) => step.lateReport) &&
+      /^\/api\/internal\/cli\/(wake|report)$/.test(new URL(req.url).pathname)
+    )
+      callback ??= req.clone();
     const response = await options.fetch(req, server);
     if (
       works &&

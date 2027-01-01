@@ -91,6 +91,10 @@ NODE_ENV=test COBO_AUTH_MODE=dev COBO_DB_PATH=:memory: \
 
 **Agent v3** 使用原生 `agent` / `full_access`，不降级为直聊。主会话（包括交接和 worker 唤醒）默认使用 `gpt-6.3-astra`、`high`、`400000` 上下文。空闲会话符合条件时，提示缓存过期后请求先压缩上下文，取不到 TTL 时按 45 分钟判断。
 
+授予执行权限后，选中一位成员。点头像打开「设置」，点一次「重置上下文」，看到「上下文已重置。」再关闭。这只重置该成员的上下文，不发消息，也无需重新授权。对话、附件、作品、记忆和待拍板事项都保留。要接着做之前的项目，可以说「安卓那个继续」，成员能查项目进度和当时的原话。
+
+该成员正在回复、执行盯办，或正在处理后台任务或同事发回的结果时，暂时不能重置。只是在等后台任务返回时可以重置；委派尚未回报时，双方都可以重置。若原上下文因故障不可用，进行中的任务可能失败。故障恢复时中断的已提交盯办会显示本次运行失败，但不计入自动暂停的失败次数。后续检查使用新上下文，不重放这次运行。详见[上下文工作原理](./docs/session-context.md)。
+
 成员忙时也能继续发消息、回答卡片，不用等交接、后台任务或盯办结束。比如 PM 正在整理验收清单，你可以追发「只列阻塞上线的问题」。如果追发并入当前任务，PM 会先简短确认，再按新要求交付一次。若上一轮刚好结束，这条消息会进入下一轮，无需重发。
 
 模型直接输出的文字是**私密工作笔记**。v3 任务（`"delivery":"cli"`）只有主会话能显式发送消息（`cobo say`）、选项卡（`cobo card`）、作品（`cobo work`）、文件（`cobo artifact`）和提醒（`cobo notify`）。全队动态通过 SSE 更新。长任务一轮可发多条消息；检查成功但无事可报时，静默结束，不留空白气泡。请求中断只显示错误，不展示私密输出。重试前先核对已有交付。
@@ -127,6 +131,8 @@ cobo bot list
 cobo bot create '{"slug":"editor","name":"编辑","role":"文字编辑","instructions":"精简文稿。","antiJobs":"不对外发布，审批交给 CoS。","avatar":"mint"}'
 cobo bot update editor '{"avatar":"indigo"}'
 cobo memory list --scope shared
+cobo memory search '时区' --scope shared
+cobo history search '安卓' --bot pm --context 2
 cobo artifact list
 cobo notify '请审阅草稿' --delivery silent
 cobo notification list
@@ -148,16 +154,17 @@ cobo notification list
 仅 Agent 开放 `POST /api/internal/cli/:action`，使用平台短期 `COHUB_EXECUTION_TOKEN`，不使用浏览器或宿主凭据，也不依赖本地签名密钥。服务端向 Cohub 核实真实用户、比对已就绪的工作区绑定；轮次回调核验所属会话和活跃轮次，钩子另验来源与事件绑定。回调不能新建或初始化工作区，记忆会话不能使用 CLI。
 
 1. **每次切换前**，暂停盯办和外部发送端，停止接收新任务，等在途对话、交接、worker、记忆整理和回调全部结束。停掉单进程，对 SQLite 做包含 WAL 状态的一致性备份。保留原域名、Logto 应用、密钥和本地 `COBO_DB_PATH`（默认 `cobo-direct.sqlite`，不用 NFS 或 `full` 库）。
-2. **从 `direct` 或旧 Agent 原址升级**：先发布兼容 v2/v3 的 Save，核对已挂载的文件与其一致，再启动新版本。启动时自动迁移，包括 `0003`（旧版请求摘要）、[`0004_workers`](./packages/server/src/db/migrations/0004_workers.sql) 和 [`0005_artifact_size`](./packages/server/src/db/migrations/0005_artifact_size.sql)（可空列 `artifacts.size`，单位为字节）。旧文件可以没有大小信息。重新打开工作台可继续初始化，复用已有绑定，只补缺失项。
-3. **从 v3 退回 v2**：完成第 1 步后，在**同一份最新数据库**上恢复 `558b592` Agent 服务和兼容 v2 的 Mod。保留 `workers` 表、`artifacts.size` 列及全部主会话、记忆会话绑定，不拆绑定、不回退迁移、不混跑版本、不用旧快照覆盖新数据。v2 期间保持 v3 盯办暂停。**仅 v2 文件交付**：限一个非空 UTF-8 文件（≤2 MiB），文件名由 1–80 个汉字、英文字母、数字、短横或下划线组成，再加 `.md`、`.csv`、`.html`、`.json` 或 `.txt`。使用离线检查，不走 v3 登记。
-4. **恢复接流前核验**：检查原址访问、登录、用户与消息数量、历史对话与绑定、记忆、文件下载和一次新回复。v3 还要在隔离测试工作区验证 `PATH`、显式投递、静默结束和一次交接，再恢复盯办。
+2. **从 `direct` 或旧 Agent 原址升级**：先发布兼容 v2/v3 的 Save，核对挂载文件和托管的 `SYSTEM.md` 与发布版本一致，再启动新服务。启动时自动迁移，包括 `0003`（旧版请求摘要）、[`0004_workers`](./packages/server/src/db/migrations/0004_workers.sql)、[`0005_artifact_size`](./packages/server/src/db/migrations/0005_artifact_size.sql)（文件字节数，可空）、`0006_message_work`、`0007_context_epochs` 和 `0008_history_index`。为历史消息建索引预留时间和磁盘空间。重新打开工作台可继续初始化，复用已有绑定，只补缺失项。
+3. **在途工作未排空，不得回滚。** `83f6609` 初始化时会把跨轮换的在途交接和已回报但仍等原主会话处理的 worker 标为 `failed`。务必停收新请求，等交接、worker、回报和回复全部结束，再在**同一份最新数据库**上先恢复上一版 Agent 服务（`83f6609`），后恢复配套旧 Mod。保留新增表、索引、触发器、绑定和工作区文件。换新前的卡片和附件仍可见，[重新升级](./docs/session-context.md#upgrade-and-rollback)后才能答复旧卡、打开旧附件。
+4. **仅适用于早期 v3 → v2 切换**：完成第 1 步后，在**同一份最新数据库**上恢复 `558b592` Agent 服务和兼容 v2 的 Mod。保留 `workers` 表、`artifacts.size` 列及全部主会话、记忆会话绑定，不拆绑定、不回退迁移、不混跑版本、不用旧快照覆盖新数据。v2 期间保持 v3 盯办暂停。**仅 v2 文件交付**：限一个非空 UTF-8 文件（≤2 MiB），文件名由 1–80 个汉字、英文字母、数字、短横或下划线组成，再加 `.md`、`.csv`、`.html`、`.json` 或 `.txt`。使用离线检查，不走 v3 登记。
+5. **恢复接流前核验**：检查原址访问、登录、用户与消息数量、历史对话与绑定、记忆、文件下载和一次新回复。v3 还要在隔离测试工作区验证 `PATH`、显式投递、静默结束和一次交接，再恢复盯办。若切换上下文时进程崩溃，恢复盯办前先[核对定时任务归属和启停状态](./docs/session-context.md#interrupted-schedule-changes)。
 
 `direct` 仍是手动只读选项，不是自动降级。[离线解绑与恢复指南](./packages/server/scripts/memory-rollback.md)仅适用于更早的 **v2 ↔ `d141164`** 切换，本次发布不使用。
 
 ### Agent 记忆
 
 - 使用「记忆」面板或[记忆命令](./packages/cobo-cli/platform-mod/.agents/skills/cobo-memory/SKILL.md)：`cobo memory list`、`remember`、`edit <id>`、`forget <id>` 默认操作本成员的专属记忆，加 `--scope shared` 操作共享记忆。`learn` 静默记录核实过的个人陈述，`log` 追加个人工作日志。独立的只读记忆整理会话使用 `low` 和 `100000` 上下文。
-- 面板和工具使用同一份文件：团队共享 `memory/cobo.json`，成员专属 `bots/<slug>/memory/cobo.json`。专属按角色划分，不是操作系统级隔离。服务端按版本写入、回读并推送更新。每次主会话只带入共享和本成员最近的记忆作为参考，每个范围最多 8 条、2,048 字符，不带日志和遗忘摘要。记忆文件不算交付物。
+- 面板和工具使用同一份文件：团队共享 `memory/cobo.json`，成员专属 `bots/<slug>/memory/cobo.json`。专属按角色划分，不是操作系统级隔离。服务端按版本写入、回读并推送更新。主任务按需附带少量偏好提示（合计不足 2 KiB），不再附上完整记忆。`cobo memory search` 只查现有记忆；`cobo history search` 查可见对话，仍可找到过去提及已忘记条目的原话。记忆文件不算交付物。
 - 不用先说「记住」。普通对话里明确说出的长期事实、好恶、做事规则和长期决定，成员可静默记在自己的专属记忆里。比如「我每周五都在杭州办公，下周会议怎么安排？」可留下前半句。问题、临时要求和猜测不算偏好，只有明确要求团队共享才写入共享记忆。
 - 用户轮次成功结束后，独立的只读原生 Agent（`read_only`）核对当轮用户原话与本成员最近的专属记忆，不从回答里提取事实，也不依赖前台先调用工具。服务端逐字核验，最多采纳 3 条；已写入的不重复添加。只有用户明确更改长期规则、同一主题唯一的旧条目已展示且原文和版本仍一致时，才可替换该专属条目。后台不能删除或修改共享条目，调用工具的结果不予采纳。筛选后没有证据时跳过模型调用，仍刷新记忆并记录已核验的文件交付；后台失败不影响已完成的回答。
 - 记忆文件损坏或超出大小限制时，只有对应范围暂不可用。工作台、对话和其他记忆仍可使用。Cobo 不再带入该范围的旧记忆，保留原文件并拒绝对该范围的写入（HTTP 503）。修复文件或恢复有效副本后，重新打开工作台即可。
@@ -254,7 +261,7 @@ COBO_ORIGIN=https://cobo.example.org bun packages/cobo-cli/build-mod.ts "$stage"
 
 - **浏览器**通过 `@cobo/sdk` 只访问 Cobo 同源的 `/api/*`。全队共用一份工作台快照和一条 SSE 事件流，不下发平台绑定和交接私有背景。服务端根据所有者、原消息和卡片路由答复，不看当前打开的对话。
 - **SQLite**（Drizzle + `bun:sqlite`）：持久化整个目录，包含 WAL 相关文件。库中保存经 AES-GCM 加密的 Logto 会话、用户、成员资料与绑定、消息、决策、通知、盯办、交付物引用、交接记录和回调去重记录。浏览器只通过 HttpOnly Cookie 持有会话 ID。
-- **SpaceFS**：每位用户一个私有工作区。Agent 记忆使用上文的 `cobo.json`。`full` 模式下，根目录 `AGENTS.md` 和 `memory/entries.json` 共享，各成员在 `bots/<slug>/` 下按需使用自己的 `AGENTS.md`、`memory/entries.json`、`goals/` 和 `deliverables/`。旧版根目录 `goals/` 和 `deliverables/` 归 CoS。记忆盯办覆盖共享和本成员专属记忆，交付物盯办只看本成员。服务端检查文件版本并在冲突时重试；`full` 的沙箱 CLI 使用 `flock` 加锁并原子替换文件。
+- **SpaceFS**：每位用户一个私有工作区。Agent 记忆使用上文的 `cobo.json`。成员资料同步到各自的 `bots/<slug>/ROLE.md`，需要跨轮跟进的项目记录在同目录的 `STATE.md`。`full` 模式下，根目录 `AGENTS.md` 和 `memory/entries.json` 共享，各成员在 `bots/<slug>/` 下按需使用自己的 `AGENTS.md`、`memory/entries.json`、`goals/` 和 `deliverables/`。旧版根目录 `goals/` 和 `deliverables/` 归 CoS。记忆盯办覆盖共享和本成员专属记忆，交付物盯办只看本成员。服务端检查文件版本并在冲突时重试；`full` 的沙箱 CLI 使用 `flock` 加锁并原子替换文件。
 
 | 路径                                 | 职责                                                         |
 | ------------------------------------ | ------------------------------------------------------------ |

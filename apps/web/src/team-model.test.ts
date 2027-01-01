@@ -6,7 +6,14 @@ import {
   type WorkbenchSnapshot,
 } from "@cobo/protocol";
 import { expect, test } from "bun:test";
-import { profileChanges, reportedFiles, statusLabel, teamMembers, timeline } from "./team-model";
+import {
+  isResetBlocked,
+  profileChanges,
+  reportedFiles,
+  statusLabel,
+  teamMembers,
+  timeline,
+} from "./team-model";
 
 const cos: BotProfile = {
   slug: "cos",
@@ -119,6 +126,33 @@ test("agent requests stay busy across complete deliveries, isolated by teammate"
     request,
     delivery,
   ]);
+});
+
+test("pending handoffs and working status do not block reset, but own streaming requests do", () => {
+  const snapshot: WorkbenchSnapshot = {
+    ...initial,
+    agent: true,
+    bots: [cos, pm].map((bot) => ({ ...bot, status: "working" })),
+    handoffs: [{ ...job, status: "running", report: null, artifactIds: [] }],
+  };
+  expect(isResetBlocked(snapshot, "cos")).toBe(false);
+  expect(isResetBlocked(snapshot, "pm")).toBe(false);
+  const request = { ...initial.thread[0], status: "streaming" as const };
+  const active = { ...snapshot, thread: [request, initial.thread[2]] };
+  expect(isResetBlocked(active, "cos")).toBe(true);
+  expect(isResetBlocked(active, "pm")).toBe(false);
+  expect(isResetBlocked({ ...snapshot, thread: [{ ...request, botId: "pm" }] }, "pm")).toBe(true);
+});
+
+test("a report being delivered or an active loop blocks reset only for its owner", () => {
+  const snapshot: WorkbenchSnapshot = { ...initial, agent: true, handoffs: [job] };
+  const delivery = { ...snapshot, resetBlocked: ["cos"] };
+  expect(isResetBlocked(delivery, "cos")).toBe(true);
+  expect(isResetBlocked(delivery, "pm")).toBe(false);
+  const loop = { ...snapshot, resetBlocked: ["pm"] };
+  expect(isResetBlocked(loop, "cos")).toBe(false);
+  expect(isResetBlocked(loop, "pm")).toBe(true);
+  expect(isResetBlocked(snapshot, "pm")).toBe(false);
 });
 
 test("without a roster, silent agent turns settle without an assistant placeholder", () => {

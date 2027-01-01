@@ -6,6 +6,8 @@ import { safeMemoryText } from "../../cobo-cli/platform-mod/tools/memory-state";
 import { changeAgentMemory, coreMemory, memorySnapshot, refreshAgentMemory } from "./agent-memory";
 import { isTurnArtifact } from "./artifacts";
 import { hookDeliveries, messages } from "./db";
+import { ownsMain } from "./epoch-store";
+import { fail } from "./errors";
 import type { Feed } from "./feed";
 import type { Workspace } from "./service";
 import { botForSession } from "./team";
@@ -182,20 +184,31 @@ function claim(ctx: Workspace, turnId: string, tasks: readonly string[]) {
       if (isTurnArtifact(ctx, turnId, artifactId)) artifactIds.add(artifactId);
     }
   }
-  return { clientMessageId, artifactIds };
+  // Resolve inside each ordered memory operation: a reset may commit while it is queued.
+  // Only this claimed pass can follow the main binding; the memory session stays pinned.
+  const memory: Workspace = {
+    ...binding,
+    get mainSessionId() {
+      if (!ownsMain(binding, mainSessionId)) fail("forbidden");
+      const current = botForSession(binding, memorySessionId);
+      if (current.botId !== botId || current.memorySessionId !== memorySessionId) fail("forbidden");
+      return current.mainSessionId;
+    },
+  };
+  return { clientMessageId, artifactIds, memory };
 }
 
 export async function afterAgentTurn(
-  ctx: Workspace,
+  origin: Workspace,
   turnId: string,
   task: string | readonly string[],
-  before = memorySnapshot(ctx),
+  before = memorySnapshot(origin),
 ): Promise<void> {
-  const { space, feed, memorySessionId: sessionId, signal } = ctx;
+  const { space, feed, memorySessionId: sessionId, signal } = origin;
   const tasks = typeof task === "string" ? [task] : task;
   if (
     feed.integration !== "agent" ||
-    ctx.offline ||
+    origin.offline ||
     !sessionId ||
     !turnId ||
     !space.memoryPass ||
@@ -203,8 +216,9 @@ export async function afterAgentTurn(
     tasks.every((text) => /^\s*(?:Memory pass:|\[cobo-)/i.test(text))
   )
     return;
-  const source = claim(ctx, turnId, tasks);
+  const source = claim(origin, turnId, tasks);
   if (!source) return;
+  const ctx = source.memory;
   const { user, candidates } = turnEvidence(tasks);
   await refreshAgentMemory(ctx);
   const foreground = memorySnapshot(ctx);

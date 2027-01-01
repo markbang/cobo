@@ -3,6 +3,7 @@ import { createCohubClient } from "@neta-art/cohub";
 import { ownerReportTask } from "../cli/native";
 import { loopPrompt } from "../loops";
 import { SdkCohubAdapter } from "./sdk";
+import { MainSessionFault } from "./session-fault";
 
 const userUuid = "owner";
 const spaceId = "mine";
@@ -39,8 +40,19 @@ async function fixture() {
     commands: [] as string[],
   };
   const state = {
-    session: { ...session, activeTurn: null as { id: string } | null },
+    session: {
+      ...session,
+      activeTurn: null as { id: string } | null,
+      archivedAt: null as string | null,
+    },
+    errors: new Map<string, Response[]>(),
     worker: { ...session, id: "worker" },
+    main: { ...session, id: "fresh", lastMessageAt: ago(0) },
+    freshIndex: {
+      session: { ...session, id: "fresh", lastMessageAt: ago(0) },
+      turns: [] as unknown[],
+      hasMore: false,
+    },
     accepted: { ...turn } as Record<string, unknown>,
     readback: {
       ...turn,
@@ -55,7 +67,7 @@ async function fixture() {
       intermediateSummary: { toolCallCount: 3 },
     } as Record<string, unknown>,
     history: [previous] as Record<string, unknown>[],
-    ttl: { short: 300, long: 3600 } as Record<string, number>,
+    ttl: { short: 300, long: 3600 } as Record<string, number> | null,
     active: { ...turn, id: "active", status: "running", userText: "original", intent: "steer" },
     middle: {
       ...turn,
@@ -80,6 +92,8 @@ async function fixture() {
       const { pathname } = new URL(url);
       const request = `${init.method ?? "GET"} ${pathname}`;
       observed.requests.push(request);
+      const error = state.errors.get(request)?.shift();
+      if (error) return error;
       const body = init.body && JSON.parse(String(init.body));
       switch (request) {
         case "GET /api/spaces/mine":
@@ -91,15 +105,29 @@ async function fixture() {
         }
         case "GET /api/sessions/main":
           return Response.json({ session: state.session });
-        case "GET /api/sessions/main/turns/index":
-          return Response.json({ session: state.session, turns: state.history });
+        case "GET /api/sessions/main/turns":
+        case "GET /api/sessions/main/turns/index": {
+          const params = new URL(url).searchParams;
+          const limit = Number(params.get("limit")) || state.history.length;
+          const turns =
+            pathname.endsWith("/turns") && params.get("direction") === "older"
+              ? state.history.slice(-limit)
+              : state.history.slice(0, limit);
+          return Response.json({
+            session: state.session,
+            turns,
+            hasMore: turns.length < state.history.length,
+          });
+        }
         case "GET /api/models":
           return Response.json({
             cohub: [{ id: "custom", provider: "cohub", model: { promptCache: { short: 7200 } } }],
             other: [{ id: "custom", provider: "other", model: { promptCache: state.ttl } }],
           });
         case "POST /api/spaces/mine/sessions":
-          return Response.json({ session: state.worker });
+          return Response.json({ session: body.title === "Cobo" ? state.main : state.worker });
+        case "GET /api/sessions/fresh/turns/index":
+          return Response.json(state.freshIndex);
         case "POST /api/spaces/mine/prompt":
           observed.prompts.push(body);
           if (body.schedule) return Response.json({ mode: "repeat", cronJobId: "job", sessionId });
@@ -190,6 +218,52 @@ test("native wake accepts a queued ID without waiting or steering; use the prior
   expect(requests.join(" ")).not.toMatch(/steer|turns\/new/);
 });
 
+test("null model TTL uses the 45-minute idle threshold, not a new session", async () => {
+  const { state, space, prompts, requests } = await fixture();
+  state.ttl = null;
+  for (const idle of [44, 46]) {
+    state.history = [{ ...previous, completedAt: ago(idle) }];
+    await space.submit(prompt);
+  }
+  expect(prompts.map((entry) => [entry.sessionId, entry.compactFirst])).toEqual([
+    [sessionId, false],
+    [sessionId, true],
+  ]);
+  expect(requests.filter((entry) => entry.startsWith("POST"))).toEqual([sendPrompt, sendPrompt]);
+});
+
+test("rotation requires an empty, idle main owned by the same user on creation and readback", async () => {
+  const { space, state, requests } = await fixture();
+  expect(await space.createMain!()).toBe("fresh");
+  expect(requests.slice(-2)).toEqual([
+    "POST /api/spaces/mine/sessions",
+    "GET /api/sessions/fresh/turns/index",
+  ]);
+  const original = state.main;
+  for (const patch of [
+    { id: "../other" },
+    { userUuid: "foreign" },
+    { spaceId: "other" },
+    { archivedAt: ago(1) },
+    { activeTurn: { id: "running" } },
+    { totalMessages: 1 },
+    { lastMessageId: "existing" },
+  ]) {
+    state.main = { ...original, ...patch };
+    await expect(space.createMain!()).rejects.toThrow("Unexpected main session");
+    expect(requests.at(-1)).toBe("POST /api/spaces/mine/sessions");
+    state.main = original;
+    state.freshIndex.session = { ...original, ...patch };
+    await expect(space.createMain!()).rejects.toThrow();
+  }
+  state.freshIndex.session = original;
+  state.freshIndex.hasMore = true;
+  await expect(space.createMain!()).rejects.toThrow("Unexpected main session");
+  state.freshIndex.hasMore = false;
+  state.freshIndex.turns = [{ ...previous, sessionId: "fresh" }];
+  await expect(space.createMain!()).rejects.toThrow("Unexpected main session");
+});
+
 test("worker creation checks the owner; native prompts carry explicit worker settings", async () => {
   const { space, state, prompts } = await fixture();
   expect(await space.createWorker!()).toBe("worker");
@@ -207,6 +281,249 @@ test("worker creation checks the owner; native prompts carry explicit worker set
   state.session.userUuid = "someone-else";
   await expect(space.submit(prompt)).rejects.toThrow("owner");
   expect(prompts).toHaveLength(1);
+});
+
+const readSession = "GET /api/sessions/main";
+const listTurns = `${readSession}/turns/index`;
+const sendPrompt = "POST /api/spaces/mine/prompt";
+const rejected = (status: number, code?: string) =>
+  Response.json({ code, message: "session_not_found" }, { status });
+
+test("a verified archived session is unavailable before setup or prompt acceptance", async () => {
+  const { space, state, commands, prompts } = await fixture();
+  const prepare = () => space.prepareAgent!(sessionId, "mod", false);
+  state.session.archivedAt = ago(2);
+  for (const read of [prepare, () => space.submit(prompt)]) {
+    await expect(read()).rejects.toMatchObject({ reason: "archived", retrySafe: true });
+    state.session.userUuid = "foreign";
+    await expect(read()).rejects.not.toBeInstanceOf(MainSessionFault);
+    state.session.userUuid = userUuid;
+    state.session.activeTurn = { id: "active" };
+    await expect(read()).rejects.not.toBeInstanceOf(MainSessionFault);
+    state.session.activeTurn = null;
+  }
+  state.session.archivedAt = "invalid";
+  await expect(prepare()).rejects.not.toBeInstanceOf(MainSessionFault);
+  state.session.spaceId = "foreign";
+  await expect(prepare()).rejects.not.toBeInstanceOf(MainSessionFault);
+  expect(commands).toBeEmpty();
+  expect(prompts).toBeEmpty();
+});
+
+const missing = () => Response.json({ message: "session not found" }, { status: 404 });
+
+test("only exact session GET 404 with a still-owned workspace proves absence", async () => {
+  const { state, space, requests } = await fixture();
+  const readSpace = "GET /api/spaces/mine";
+  const prepare = () => space.prepareAgent!(sessionId, "mod", false);
+  state.errors.set(readSession, [missing()]);
+  await expect(prepare()).rejects.toMatchObject({ reason: "missing", retrySafe: true });
+  expect(requests.slice(-2)).toEqual([readSession, readSpace]);
+  for (const response of [
+    missing(),
+    rejected(403),
+    Response.json({ id: spaceId, userUuid: "foreign" }),
+    Response.json({ id: "foreign", userUuid }),
+  ]) {
+    state.errors.set(readSession, [missing()]);
+    state.errors.set(readSpace, [response]);
+    await expect(prepare()).rejects.not.toBeInstanceOf(MainSessionFault);
+  }
+  for (const request of [listTurns, sendPrompt, `${readSession}/turns/new`]) {
+    state.errors.set(request, [missing()]);
+    await expect(space.stream(prompt)[Symbol.asyncIterator]().next()).rejects.not.toBeInstanceOf(
+      MainSessionFault,
+    );
+  }
+});
+
+test.each([readSession, listTurns, sendPrompt])(
+  "only session-specific hard rejection before acceptance can trigger rotation: %s",
+  async (request) => {
+    const { space, state } = await fixture();
+    const run = () =>
+      request === readSession
+        ? space.prepareAgent!(sessionId, "mod", false)
+        : space.stream(prompt)[Symbol.asyncIterator]().next();
+    state.errors.set(request, [rejected(404, "session_not_found")]);
+    await expect(run()).rejects.toMatchObject({ reason: "missing", retrySafe: true });
+    state.errors.set(request, [rejected(409, "session_archived")]);
+    await expect(run()).rejects.toMatchObject({ reason: "archived", retrySafe: true });
+    for (const error of [
+      rejected(404),
+      Response.json({ message: "session not found" }, { status: 403 }),
+      Response.json({ message: "session not found!" }, { status: 404 }),
+      Response.json({ message: "session not found", code: "space_not_found" }, { status: 404 }),
+      rejected(404, "session_context_mismatch"),
+      rejected(404, "space_not_found"),
+      rejected(404, "turn_not_found"),
+      rejected(401, "session_not_found"),
+      rejected(403, "session_not_found"),
+      rejected(409, "session_busy"),
+      rejected(409, "session_corrupt"),
+      rejected(413, "context_overflow"),
+      rejected(429, "session_archived"),
+      rejected(503, "session_corrupt"),
+    ]) {
+      state.errors.set(request, error.status === 401 ? [error, error.clone()] : [error]);
+      await expect(run()).rejects.not.toBeInstanceOf(MainSessionFault);
+    }
+  },
+);
+
+test("neither a missing active turn nor a read failure after acceptance is a session rejection", async () => {
+  const { space, state } = await fixture();
+  state.session.activeTurn = { id: "active" };
+  state.errors.set(`${readSession}/turns/active`, [rejected(404, "session_not_found")]);
+  await expect(space.prepareAgent!(sessionId, "mod", true, true)).rejects.not.toBeInstanceOf(
+    MainSessionFault,
+  );
+  state.session.activeTurn = null;
+  state.errors.set(`${readSession}/turns/new`, [rejected(404, "session_not_found")]);
+  const ids: string[] = [];
+  const stream = space.stream({ ...prompt, onAccepted: (id) => ids.push(id) });
+  await expect(stream[Symbol.asyncIterator]().next()).rejects.not.toBeInstanceOf(MainSessionFault);
+  expect(ids).toEqual(["new"]);
+});
+
+const overflowError = "Context overflow recovery failed: compaction_no_effect";
+const overflow = {
+  ...turn,
+  status: "failed",
+  intent: "followup",
+  userContent: [{ type: "text", text: prompt.text }],
+  userText: prompt.text,
+  errorMessage: overflowError,
+  summary: { finishReason: "failed", text: overflowError },
+  assistantText: null,
+  assistantContent: null,
+};
+
+test.each(["queued", "running", "failed"])(
+  "a %s native prompt rechecks a hard compaction failure but never replays an accepted turn",
+  async (status) => {
+    const { space, state, requests, prompts } = await fixture();
+    state.accepted = status === "failed" ? overflow : { ...turn, status };
+    state.readback = overflow;
+    const ids: string[] = [];
+    const stream = space.stream({
+      ...prompt,
+      liveFollowup: true,
+      onAccepted: (id) => ids.push(id),
+    });
+    await expect(stream[Symbol.asyncIterator]().next()).rejects.toMatchObject({
+      reason: "overflow",
+      retrySafe: false,
+    });
+    expect(ids).toEqual(["new"]);
+    expect(requests.at(-1)).toBe(`${readSession}/turns/new`);
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0].compactFirst).toBeTrue();
+    expect(await space.waitNative!(sessionId, "new", AbortSignal.timeout(1000))).toBe("failed");
+    if (status === "failed") await expect(space.submit(prompt)).rejects.toThrow("rejected");
+  },
+);
+
+test("an overflow with uncertain effects is not safe to replay, even if the last read looks clean", async () => {
+  const { space, state, prompts } = await fixture();
+  state.history = [{ ...previous, completedAt: ago(1) }];
+  const run = () => space.stream(prompt)[Symbol.asyncIterator]().next();
+  const unsafe = { reason: "overflow", retrySafe: false };
+  for (const patch of [
+    { intermediateSummary: { toolCallCount: 0 } },
+    { intermediateSummary: { toolCallCount: 1 } },
+    {
+      errorMessage: "Context overflow recovery failed: compaction_still_over_budget",
+      summary: {
+        finishReason: "failed",
+        text: "Context overflow recovery failed: compaction_still_over_budget",
+      },
+    },
+    { intermediateIndex: { toolCallsBaseObjectKey: "calls" } },
+    { assistantContent: [{ type: "tool_result", text: "receipt" }] },
+    { assistantText: "draft" },
+    { intent: "steer" },
+    { userContent: undefined },
+  ]) {
+    state.readback = { ...overflow, ...patch };
+    await expect(run()).rejects.toMatchObject(unsafe);
+  }
+  state.accepted = { ...turn, status: "running", intermediateSummary: { toolCallCount: 1 } };
+  state.readback = overflow;
+  await expect(run()).rejects.toMatchObject(unsafe);
+  expect(prompts.every((entry) => entry.compactFirst === false)).toBeTrue();
+});
+
+test("compactFirst alone, prose, mismatched or non-terminal evidence cannot trigger rotation", async () => {
+  const { space, state, prompts } = await fixture();
+  const run = () => space.stream(prompt)[Symbol.asyncIterator]().next();
+  for (const patch of [
+    { summary: null, errorMessage: "context_overflow" },
+    { summary: { finishReason: "failed", reason: "context_overflow after compaction" } },
+    { summary: { ...overflow.summary, finishReason: "completed" } },
+    { summary: { ...overflow.summary, mergedIntoTurnId: "other" } },
+    { errorMessage: null, assistantText: overflowError },
+    { errorMessage: `${overflowError} ` },
+    { summary: { finishReason: "failed", text: "something else" } },
+    {
+      errorMessage: null,
+      summary: { finishReason: "failed", reason: "context_overflow" },
+      intermediateSummary: { toolCallCount: 0, compaction: { count: 1 } },
+    },
+    { userContent: [{ type: "text", text: "other" }] },
+    { userUuid: "other" },
+    { sourceSessionId: "foreign" },
+    { sourceTurnId: "other" },
+    { status: "cancelled" },
+  ]) {
+    state.readback = { ...overflow, ...patch };
+    await expect(run()).rejects.not.toBeInstanceOf(MainSessionFault);
+  }
+  state.session.activeTurn = { id: "busy" };
+  state.readback = overflow;
+  await expect(run()).rejects.not.toBeInstanceOf(MainSessionFault);
+  expect(prompts[0].compactFirst).toBeTrue();
+});
+
+test("only consecutive verified failures to recover this session's compaction state are hard", async () => {
+  const { space, state, requests } = await fixture();
+  const run = () => space.stream(prompt)[Symbol.asyncIterator]().next();
+  const message = `Compaction state recovery failed for session ${sessionId}`;
+  const current = {
+    ...overflow,
+    sequence: 3,
+    errorMessage: message,
+    summary: { finishReason: "failed", text: message },
+  };
+  const prior = { ...current, id: "previous", sequence: 2 };
+  state.readback = current;
+  state.history = [current];
+  await expect(run()).rejects.not.toBeInstanceOf(MainSessionFault);
+  for (const patch of [
+    { sequence: 1 },
+    { id: current.id },
+    { status: "completed" },
+    { userUuid: "other" },
+    { sessionId: "other" },
+    { errorMessage: `${message}1` },
+    { summary: { finishReason: "failed", text: "other" } },
+    { intent: "compact" },
+    { meta: { mode: "chat" } },
+  ]) {
+    state.history = [current, { ...prior, ...patch }];
+    await expect(run()).rejects.not.toBeInstanceOf(MainSessionFault);
+  }
+  state.history = [prior, current];
+  await expect(run()).rejects.toMatchObject({ reason: "corrupt", retrySafe: false });
+  expect(requests.at(-1)).toBe(`${readSession}/turns`);
+  const forged = `${message}1`;
+  state.readback = {
+    ...current,
+    errorMessage: forged,
+    summary: { finishReason: "failed", text: forged },
+  };
+  await expect(run()).rejects.not.toBeInstanceOf(MainSessionFault);
+  expect(requests.at(-1)).toBe(`${readSession}/turns/new`);
 });
 
 test("private web turn never subscribes to drafts, reads tool logs, or infers a file", async () => {
@@ -283,6 +600,82 @@ test.each(["handoff", "report", "worker-report"] as const)(
     await expect(submit()).rejects.toThrow("Native prompt rejected");
   },
 );
+
+test("reset checks original scheduled prompts, including a tick queued behind a handoff", async () => {
+  const { space, state, requests } = await fixture();
+  const text = loopPrompt({ id: "weekly", botId: "cos", title: "Review  changes" }, true);
+  const check = () => space.checkScheduledTurns!(sessionId, new Set([text]));
+  state.session.activeTurn = { id: "new" };
+  state.readback = {
+    ...state.readback,
+    status: "running",
+    userContent: [{ type: "text", text }],
+    userText: text.replace(/\s+/g, " "),
+  };
+  state.history = [state.readback];
+  await expect(check()).rejects.toThrow("conflict");
+  const assignment = `[cobo-handoff] Review\n${text}`;
+  Object.assign(state.active, {
+    userText: assignment,
+    userContent: [{ type: "text", text: assignment }],
+  });
+  state.session.activeTurn = { id: "active" };
+  const history = Array.from({ length: 50 }, (_, i) => ({
+    ...previous,
+    id: `old-${i}`,
+    sequence: i + 2,
+  }));
+  state.history = [
+    { ...state.active, sequence: 1 },
+    ...history,
+    { ...state.readback, sequence: 52, status: "queued" },
+  ];
+  await expect(check()).rejects.toThrow("conflict");
+  expect(requests).not.toContain(`${readSession}/turns/new`);
+  state.history.at(-1)!.status = "completed";
+  await check();
+  expect(requests.slice(-3)).toEqual([
+    readSession,
+    `${readSession}/turns`,
+    `${readSession}/turns/active`,
+  ]);
+  Object.assign(state.active, { userText: text, userContent: [{ type: "text", text }] });
+  await expect(check()).rejects.toThrow("conflict");
+  expect(requests.every((request) => request.startsWith("GET "))).toBeTrue();
+});
+
+test("reset never treats a failed probe or unknown active turn as idle", async () => {
+  const { space, state } = await fixture();
+  const check = () => space.checkScheduledTurns!(sessionId, new Set([prompt.text]));
+  const lookup = "GET /api/sessions/main";
+  state.errors.set(lookup, [Response.json({ message: "session not found" }, { status: 404 })]);
+  await check();
+  state.session.archivedAt = ago(1);
+  await check();
+  state.session.userUuid = "other";
+  await expect(check()).rejects.toThrow();
+  state.session.userUuid = userUuid;
+  state.session.archivedAt = null;
+  for (const status of [403, 404, 503]) {
+    state.errors.set(lookup, [Response.json({}, { status })]);
+    await expect(check()).rejects.toThrow();
+  }
+  state.session.activeTurn = { id: "new" };
+  const original = { ...state.readback, status: "running" };
+  for (const patch of [
+    { userUuid: "other" },
+    { sessionId: "other" },
+    { userContent: null },
+    { userText: "wrong" },
+    { status: "unknown" },
+  ]) {
+    state.readback = { ...original, ...patch };
+    state.history = [];
+    await expect(check()).rejects.toThrow();
+    state.history = [state.readback];
+    await expect(check()).rejects.toThrow();
+  }
+});
 
 test("agent loop settlement preserves the original multiline prompt and excludes private output", async () => {
   const { space, state } = await fixture();
@@ -392,6 +785,17 @@ async function live() {
   }
   return { ...fixtureState, consume, text, events, users };
 }
+
+test.each([false, true])(
+  "an attempted steer precludes replay, even after conflict=%s",
+  async (lostRace) => {
+    const { state, consume, text, requests } = await live();
+    state.lostRace = lostRace;
+    state.readback = { ...overflow, userText: text, userContent: [{ type: "text", text }] };
+    await expect(consume()).rejects.toMatchObject({ reason: "overflow", retrySafe: false });
+    expect(requests.filter((request) => request.endsWith("/steer"))).toHaveLength(1);
+  },
+);
 
 const merged = {
   status: "merged",
@@ -659,7 +1063,21 @@ test("webhook readiness waits for the authorized registry, not a successful file
   expect(requests.every((request) => request.startsWith("GET "))).toBeTrue();
 });
 
-test("only followups in a verified busy workspace skip setup without mounting anything", async () => {
+test("rotation skips setup for a verified idle target when other work is pending", async () => {
+  const { space, state, requests } = await fixture();
+  const prepare = () => space.prepareAgent!(sessionId, "mod", true, false);
+  await prepare();
+  expect(requests.slice(-2)).toEqual([readSession, "GET /api/spaces/mine/mods"]);
+  state.session.activeTurn = { id: "active" };
+  await expect(prepare()).rejects.toThrow("conflict");
+  state.session.activeTurn = null;
+  await expect(space.prepareAgent!(sessionId, "foreign", true, false)).rejects.toThrow("conflict");
+  state.mounted = false;
+  await expect(prepare()).rejects.toThrow("conflict");
+  expect(requests.every((request) => request.startsWith("GET "))).toBeTrue();
+});
+
+test("followups in a verified busy workspace skip setup without mounting anything", async () => {
   const { space, state, requests } = await fixture();
   const prepare = (busy: boolean) => space.prepareAgent!(sessionId, "mod", busy, true);
   await prepare(true);

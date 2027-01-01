@@ -1,14 +1,17 @@
 import { Preferences, ProductId } from "@cobo/protocol";
 import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
+import { noteAgentAction } from "../agent-submissions";
 import { readAgentExecution } from "../auth/agent-execution";
 import { hookDeliveries } from "../db";
 import { bindReceipt, deliveryId } from "../delivery";
 import { body, fail } from "../errors";
+import { reportRoute } from "../handoffs";
 import type { Environment, Service, Workspace } from "../service";
 import { botForSession, forBot } from "../team";
 import { automationCommand, authorizeLoopTurn } from "./automation";
 import { collaborationCommand, workerOwner } from "./collaboration";
+import { searchCommand } from "./search";
 import type { CliCall } from "./types";
 import { workbenchCommand } from "./workbench";
 
@@ -25,6 +28,8 @@ const commands = {
   work: workbenchCommand,
   "artifact-list": workbenchCommand,
   memory: workbenchCommand,
+  "memory-search": searchCommand,
+  "history-search": searchCommand,
   notify: workbenchCommand,
   "notification-list": workbenchCommand,
   "notification-read": workbenchCommand,
@@ -68,7 +73,10 @@ function authorized(ctx: Workspace, call: CliCall) {
   }
   if (!sessionId || !turnId || action.startsWith("hook-")) fail("forbidden");
   if (action === "wake") return forBot(ctx, workerOwner(ctx, sessionId, turnId));
-  const bot = botForSession(ctx, sessionId);
+  const bot =
+    action === "report"
+      ? reportRoute(ctx, sessionId, turnId, payload.handoffId).assignee
+      : botForSession(ctx, sessionId);
   if (bot.mainSessionId !== sessionId || !bot.memorySessionId) fail("forbidden");
   authorizeLoopTurn(bot, call);
   return bot;
@@ -91,9 +99,12 @@ const receipt = z.object({
 });
 
 async function deliver(workspace: Workspace, call: CliCall) {
+  noteAgentAction(workspace, call);
   const { db, userId, space } = workspace;
   const { source, action, sessionId, turnId, deliveryKey, payload } = call;
   const command = commands[action as keyof typeof commands];
+  // A search retry must use current permissions and data, even after an edit or forget.
+  if (command === searchCommand) return command(authorized(workspace, call), call);
   // One file event can match several independently configured automation hooks.
   const identity =
     source === "hook"
@@ -155,7 +166,11 @@ export async function cliCallback(
   if (!req.headers.has("authorization")) fail("unauthorized");
   const input = await body(req, envelope);
   const execution = await readAgentExecution(service.db, req, env, { action, ...input });
-  if (!execution) fail("unauthorized");
+  if (!execution) {
+    // Read-only Memory passes are denied by the verifier, before command authorization.
+    const command = commands[action as keyof typeof commands];
+    fail(command === searchCommand ? "forbidden" : "unauthorized");
+  }
   const { grant, prompt } = execution;
   return service.run(
     execution,
