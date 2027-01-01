@@ -63,7 +63,7 @@ async function fixture() {
       intermediateSummary: { toolCallCount: 3 },
     } as Record<string, unknown>,
     history: [previous] as Record<string, unknown>[],
-    ttl: { short: 300, long: 3600 } as Record<string, number>,
+    ttl: { short: 300, long: 3600 } as Record<string, number> | null,
     active: { ...turn, id: "active", status: "running", userText: "original", intent: "steer" },
     middle: {
       ...turn,
@@ -202,6 +202,20 @@ test("native wake accepts a queued ID without waiting or steering; use the prior
   expect(requests.join(" ")).not.toMatch(/steer|turns\/new/);
 });
 
+test("null model TTL uses the 45-minute idle threshold, not a new session", async () => {
+  const { state, space, prompts, requests } = await fixture();
+  state.ttl = null;
+  for (const idle of [44, 46]) {
+    state.history = [{ ...previous, completedAt: ago(idle) }];
+    await space.submit(prompt);
+  }
+  expect(prompts.map((entry) => [entry.sessionId, entry.compactFirst])).toEqual([
+    [sessionId, false],
+    [sessionId, true],
+  ]);
+  expect(requests.filter((entry) => entry.startsWith("POST"))).toEqual([sendPrompt, sendPrompt]);
+});
+
 test("rotation requires an empty, idle main owned by the same user on creation and readback", async () => {
   const { space, state, requests } = await fixture();
   expect(await space.createMain!()).toBe("fresh");
@@ -332,6 +346,92 @@ test("neither a missing active turn nor a read failure after acceptance is a ses
   const stream = space.stream({ ...prompt, onAccepted: (id) => ids.push(id) });
   await expect(stream[Symbol.asyncIterator]().next()).rejects.not.toBeInstanceOf(MainSessionFault);
   expect(ids).toEqual(["new"]);
+});
+
+const compaction = { count: 1 };
+const overflow = {
+  ...turn,
+  status: "failed",
+  intent: "followup",
+  userContent: [{ type: "text", text: prompt.text }],
+  userText: prompt.text,
+  summary: { finishReason: "failed", reason: "context_overflow" },
+  intermediateSummary: { toolCallCount: 0, compaction },
+  assistantText: null,
+  assistantContent: null,
+};
+
+test.each(["queued", "running", "failed"])(
+  "a %s native prompt needs a verified post-compaction failure before replay",
+  async (status) => {
+    const { space, state, requests, prompts } = await fixture();
+    state.accepted = status === "failed" ? overflow : { ...turn, status };
+    state.readback = overflow;
+    const ids: string[] = [];
+    const stream = space.stream({
+      ...prompt,
+      liveFollowup: true,
+      onAccepted: (id) => ids.push(id),
+    });
+    await expect(stream[Symbol.asyncIterator]().next()).rejects.toMatchObject({
+      reason: "overflow",
+      retrySafe: true,
+    });
+    expect(ids).toEqual(["new"]);
+    expect(requests.at(-1)).toBe(`${readSession}/turns/new`);
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0].compactFirst).toBeTrue();
+    expect(await space.waitNative!(sessionId, "new", AbortSignal.timeout(1000))).toBe("failed");
+    if (status === "failed") await expect(space.submit(prompt)).rejects.toThrow("rejected");
+  },
+);
+
+test("an overflow with uncertain effects is not safe to replay, even if the last read looks clean", async () => {
+  const { space, state, prompts } = await fixture();
+  state.history = [{ ...previous, completedAt: ago(1) }];
+  const run = () => space.stream(prompt)[Symbol.asyncIterator]().next();
+  const unsafe = { reason: "overflow", retrySafe: false };
+  for (const patch of [
+    { intermediateSummary: { compaction } },
+    { intermediateSummary: { compaction, toolCallCount: 1 } },
+    { intermediateIndex: { toolCallsBaseObjectKey: "calls" } },
+    { assistantContent: [{ type: "tool_result", text: "receipt" }] },
+    { assistantText: "draft" },
+    { intent: "steer" },
+    { userContent: undefined },
+  ]) {
+    state.readback = { ...overflow, ...patch };
+    await expect(run()).rejects.toMatchObject(unsafe);
+  }
+  state.accepted = { ...turn, status: "running", intermediateSummary: { toolCallCount: 1 } };
+  state.readback = overflow;
+  await expect(run()).rejects.toMatchObject(unsafe);
+  expect(prompts.every((entry) => entry.compactFirst === false)).toBeTrue();
+});
+
+test("compactFirst alone, prose, mismatched or non-terminal evidence cannot trigger rotation", async () => {
+  const { space, state, prompts } = await fixture();
+  const run = () => space.stream(prompt)[Symbol.asyncIterator]().next();
+  for (const patch of [
+    { summary: null, errorMessage: "context_overflow" },
+    { summary: { finishReason: "failed", reason: "context_overflow after compaction" } },
+    { summary: { ...overflow.summary, finishReason: "completed" } },
+    { summary: { ...overflow.summary, mergedIntoTurnId: "other" } },
+    { intermediateSummary: { toolCallCount: 0 } },
+    { intermediateSummary: { toolCallCount: 0, compaction: { count: 0, attemptCountTotal: 1 } } },
+    { userContent: [{ type: "text", text: "other" }] },
+    { userUuid: "other" },
+    { sourceSessionId: "foreign" },
+    { sourceTurnId: "other" },
+    { status: "cancelled" },
+  ]) {
+    state.readback = { ...overflow, ...patch };
+    await expect(run()).rejects.not.toBeInstanceOf(MainSessionFault);
+  }
+  state.session.activeTurn = { id: "busy" };
+  state.readback = overflow;
+  await expect(run()).rejects.not.toBeInstanceOf(MainSessionFault);
+  expect(prompts[0].compactFirst).toBeTrue();
 });
 
 test("private web turn never subscribes to drafts, reads tool logs, or infers a file", async () => {
@@ -517,6 +617,17 @@ async function live() {
   }
   return { ...fixtureState, consume, text, events, users };
 }
+
+test.each([false, true])(
+  "an attempted steer precludes replay, even after conflict=%s",
+  async (lostRace) => {
+    const { state, consume, text, requests } = await live();
+    state.lostRace = lostRace;
+    state.readback = { ...overflow, userText: text, userContent: [{ type: "text", text }] };
+    await expect(consume()).rejects.toMatchObject({ reason: "overflow", retrySafe: false });
+    expect(requests.filter((request) => request.endsWith("/steer"))).toHaveLength(1);
+  },
+);
 
 const merged = {
   status: "merged",

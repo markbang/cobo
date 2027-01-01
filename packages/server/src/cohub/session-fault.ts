@@ -1,4 +1,9 @@
-import { HttpError, type CohubClient, type SessionTurnResponse } from "@neta-art/cohub";
+import {
+  HttpError,
+  type CohubClient,
+  type SessionTurnRecord,
+  type SessionTurnResponse,
+} from "@neta-art/cohub";
 import { fail } from "../errors";
 
 type Space = ReturnType<CohubClient["space"]>;
@@ -48,4 +53,42 @@ export async function beforeAcceptance<T>(
     }
     throw error;
   }
+}
+
+function unlinked(turn: SessionTurnRecord) {
+  return (
+    (turn.sourceTurnId == null || turn.sourceTurnId === turn.id) &&
+    (turn.sourceSessionId == null || turn.sourceSessionId === turn.sessionId) &&
+    turn.summary?.mergedIntoTurnId == null &&
+    turn.summary?.continuedByTurnId == null &&
+    turn.summary?.interruptedByTurnId == null
+  );
+}
+
+// compactFirst is a request, not evidence that compaction actually happened.
+export function overflowAfterCompaction(turn: SessionTurnRecord) {
+  const count = turn.intermediateSummary?.compaction?.count ?? 0;
+  return (
+    turn.status === "failed" &&
+    turn.summary?.finishReason === "failed" &&
+    (turn.summary.reason === "context_overflow" ||
+      turn.summary.reason === "context_length_exceeded") &&
+    Number.isSafeInteger(count) &&
+    count > 0 &&
+    unlinked(turn)
+  );
+}
+
+export function noObservedEffects(turn: SessionTurnRecord) {
+  return (
+    unlinked(turn) &&
+    turn.intent !== "steer" &&
+    ["queued", "running", "failed"].includes(turn.status) &&
+    (turn.intermediateSummary?.toolCallCount ?? 0) === 0 &&
+    !turn.intermediateIndex?.toolCallsBaseObjectKey &&
+    !turn.summary?.text &&
+    !turn.assistantText &&
+    (turn.assistantContent == null ||
+      (Array.isArray(turn.assistantContent) && turn.assistantContent.length === 0))
+  );
 }
