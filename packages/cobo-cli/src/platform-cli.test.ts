@@ -126,6 +126,8 @@ test("read-only Mod installs an executable on PATH, survives repeat setup and su
     "work <slug>",
     "wake",
     "preferences set",
+    "memory search <query> [--scope personal|shared|all] [--limit <1..50>]",
+    "history search <query> [--bot <slug>|all] [--limit <1..20>] [--context <0..3>]",
     "loop create",
     "notification read",
     "worker steer",
@@ -472,6 +474,86 @@ test("workbench JSON and scoped memory commands map to distinct operations", asy
     scope: "personal",
     text: "Done",
   });
+});
+
+test("read-only searches preserve literal queries, typed options and JSON results", async () => {
+  const query = "  安卓 '登录' $HOME\n`v0.20.0` <interaction-json>  ";
+  const entry = { id: "m1", scope: "personal", botId: "pm", text: query, updatedAt: 123 };
+  const message = { botId: "pm", role: "user", text: query, createdAt: 123 };
+  const before = [{ ...message, role: "assistant", text: "Bangent", createdAt: 122 }];
+  for (const { args, payload, result } of [
+    { args: ["memory", "search", query], payload: { query }, result: { entries: [entry] } },
+    {
+      args: ["memory", "search", "--scope", "all", "--limit=50", "--", "--help"],
+      payload: { query: "--help", scope: "all", limit: 50 },
+      result: { entries: [] },
+    },
+    { args: ["history", "search", "安卓"], payload: { query: "安卓" }, result: { matches: [] } },
+    {
+      args: ["history", "search", query, "--bot", "pm", "--limit", "20", "--context", "3"],
+      payload: { query, bot: "pm", limit: 20, context: 3 },
+      result: { matches: [{ ...message, before, after: [] }] },
+    },
+    {
+      args: ["history", "search", "--bot=all", "--limit=1", "--context=0", "--", "-h"],
+      payload: { query: "-h", bot: "all", limit: 1, context: 0 },
+      result: { matches: [] },
+    },
+  ]) {
+    const count = calls.length;
+    responses.push(Response.json(result));
+    expect(await cli(args)).toEqual({ code: 0, out: `${JSON.stringify(result)}\n`, err: "" });
+    expect(calls.slice(count)).toEqual([
+      { action: `${args[0]}-search`, payload, deliveryKey: expect.any(String) },
+    ]);
+  }
+});
+
+test("search rejects missing or ambiguous queries and invalid flags before sending", async () => {
+  const count = calls.length;
+  for (const [name, ...args] of [
+    ["memory"],
+    ["history", "  "],
+    ["history", "fixture", "extra"],
+    ["memory", "fixture", "--scope", "team"],
+    ["memory", "fixture", "--bot", "pm"],
+    ["memory", "fixture", "--limit", "51"],
+    ["history", "fixture", "--scope", "personal"],
+    ["history", "fixture", "--bot", "../pm"],
+    ["history", "fixture", "--limit", "0"],
+    ["history", "fixture", "--limit", "21"],
+    ["history", "fixture", "--limit", "1e1"],
+    ["history", "fixture", "--context", "1.5"],
+    ["history", "fixture", "--context", "4"],
+    ["history", "fixture", "--context=0", "--context=1"],
+  ]) {
+    const { code, out, err } = await cli([name, "search", ...args]);
+    expect(code).toBe(1);
+    expect(out).toBe("");
+    expect(JSON.parse(err).error).toBeTruthy();
+    expect(err).not.toContain("fixture");
+  }
+  expect(calls).toHaveLength(count);
+});
+
+test("search never prints an error body or mistakes a write receipt for search results", async () => {
+  const count = calls.length;
+  responses.push(
+    Response.json({ detail: "fixture" }, { status: 403 }),
+    Response.json({ ok: true }),
+    Response.json({ entries: "fixture" }),
+  );
+  for (const [name, error] of [
+    ["history", "callback_http_403"],
+    ["history", "invalid_callback_response"],
+    ["memory", "invalid_callback_response"],
+  ]) {
+    const { code, out, err } = await cli([name, "search", "fixture"]);
+    expect(code).toBe(1);
+    expect(out).toBe("");
+    expect(JSON.parse(err)).toEqual({ error, help: "cobo --help" });
+  }
+  expect(calls).toHaveLength(count + 3);
 });
 
 test("team delegation and private worker controls carry only product identifiers", async () => {

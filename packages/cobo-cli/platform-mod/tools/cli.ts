@@ -30,7 +30,9 @@ async function run(args: string[]) {
     typeof reply !== "object" ||
     Array.isArray(reply) ||
     "error" in reply ||
-    ("ok" in reply && reply.ok !== true)
+    ("ok" in reply && reply.ok !== true) ||
+    (action === "memory-search" && !("entries" in reply && Array.isArray(reply.entries))) ||
+    (action === "history-search" && !("matches" in reply && Array.isArray(reply.matches)))
   )
     throw new CliError("invalid_callback_response");
   if (action === "work") {
