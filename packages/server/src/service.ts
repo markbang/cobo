@@ -27,6 +27,8 @@ export type Workspace = {
   space: AssistantSpace;
   origin: string;
   mainSessionId: string;
+  modSpaceId?: string;
+  exclusive?: <T>(work: () => Promise<T>) => Promise<T>;
   memorySessionId: string | null;
   memoryIdleMs: number;
   offline: boolean;
@@ -279,6 +281,11 @@ export class Service {
           feed,
           db: this.db,
           origin: this.auth.origin,
+          ...(this.auth.integration === "agent" &&
+            !execution && {
+              modSpaceId: this.env.COBO_PLATFORM_MOD_SPACE_ID!.trim(),
+              exclusive: <T>(work: () => Promise<T>) => this.exclusive(userId, work),
+            }),
           memoryIdleMs: this.memoryIdleMs,
           offline: adapter.kind === "fake",
           simulate: adapter.kind === "fake" ? demoReply : undefined,

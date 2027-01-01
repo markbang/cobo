@@ -10,23 +10,24 @@ import {
   UpdateLoop,
   UpdatePreferences,
 } from "@cobo/protocol";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
-import { changeAgentMemory, refreshAgentMemory } from "./agent-memory";
+import { changeAgentMemory } from "./agent-memory";
 import { openArtifact } from "./artifacts";
 import { readViewer, updatePreferences } from "./auth";
 import { callback } from "./callbacks";
-import { agentWebhook, setupAutomation } from "./cli/automation";
+import { agentWebhook } from "./cli/automation";
 import { publicContent } from "./cli/content";
 import { cliCallback } from "./cli/router";
 import { MemoryFiles } from "./cohub/fake";
-import { artifacts, loops, messages, notifications, workers } from "./db";
+import { artifacts, loops, messages, notifications } from "./db";
 import { demoArtifacts } from "./demo-artifacts";
 import { filesChanged } from "./demo-loops";
+import { prepareMain, rotateMain } from "./epoch";
 import { body, errorResponse, fail, parse, unwrap } from "./errors";
-import { expireLoopRuns, runLoop } from "./loop-runs";
-import { createLoop, stopFailedSchedules, updateLoop, webhookConfig } from "./loops";
+import { runLoop } from "./loop-runs";
+import { createLoop, updateLoop, webhookConfig } from "./loops";
 import { recheckFile } from "./recheck";
 import { Service, type Environment, type RunOptions, type Workspace } from "./service";
 import { memoryPath, updateMemory } from "./space-fs";
@@ -130,44 +131,11 @@ export function createApiRuntime(env: Environment = process.env) {
       return value instanceof Response ? value : c.json(value);
     };
   }
-  async function prepareAgent(ctx: Workspace, allowFollowup = false) {
-    if (auth.integration !== "agent") return;
-    if (!ctx.space.prepareAgent) fail("forbidden");
-    const state = ctx.feed.snapshot();
-    const active = state.thread.filter((item) => item.status === "streaming");
-    if (!allowFollowup && active.some((item) => item.botId === ctx.botId)) fail("conflict");
-    const busy =
-      !!active.length ||
-      (allowFollowup &&
-        (state.bots?.some((bot) => bot.status === "working") ||
-          !!ctx.db
-            .select({ id: workers.id })
-            .from(workers)
-            .where(
-              and(
-                eq(workers.userId, ctx.userId),
-                eq(workers.cohubSpaceId, ctx.space.id),
-                inArray(workers.status, ["running", "reported"]),
-              ),
-            )
-            .get()));
-    await ctx.space.prepareAgent(
-      ctx.mainSessionId,
-      env.COBO_PLATFORM_MOD_SPACE_ID!.trim(),
-      busy,
-      allowFollowup || undefined,
-    );
-    if (allowFollowup && busy) {
-      expireLoopRuns(ctx);
-      await stopFailedSchedules(ctx);
-    } else await setupAutomation(ctx);
-    await refreshAgentMemory(ctx);
-  }
   const agentOptions = { agentConsent: auth.integration === "agent" };
   async function submit(ctx: Workspace, c: Context, input: string | InteractionAction) {
     if (auth.integration === "agent") {
       if (typeof input !== "string") cardFor(ctx, input.messageId, input.blockId);
-      await prepareAgent(ctx, true);
+      ctx = await prepareMain(ctx, true);
     } else {
       if (c.req.header("x-cobo-allow-agent") !== undefined) fail("conflict");
       if (auth.direct) await ctx.space.checkSession(ctx.mainSessionId);
@@ -250,6 +218,18 @@ export function createApiRuntime(env: Environment = process.env) {
   );
   const runtime = { app, service, close: () => service.close() };
   if (auth.integration === "agent") {
+    app.post(
+      "/bots/:slug/reset-context",
+      product(
+        async (ctx, c) => {
+          if (new URL(c.req.url).search) fail("invalid_request");
+          await body(c.req.raw, z.strictObject({}));
+          await rotateMain(forBot(ctx, slug(c)));
+          return ctx.feed.publish();
+        },
+        { existingOnly: true, agentConsent: true },
+      ),
+    );
     app.post("/internal/cli/:action", async (c) =>
       c.json(await cliCallback(service, c.req.raw, c.req.param("action"), env)),
     );
@@ -311,8 +291,7 @@ export function createApiRuntime(env: Environment = process.env) {
     product(async (ctx, c) => {
       const input = await body(c.req.raw, CreateLoop);
       publicFields({ title: input.title });
-      const bot = forBot(ctx, input.botId ?? "cos");
-      await prepareAgent(bot);
+      const bot = await prepareMain(forBot(ctx, input.botId ?? "cos"), false);
       await createLoop(bot, input);
       return ctx.feed.publish();
     }, agentOptions),
@@ -320,8 +299,7 @@ export function createApiRuntime(env: Environment = process.env) {
   app.post(
     "/loops/:id/run",
     product(async (ctx, c) => {
-      const bot = owner(ctx, loops, id(c));
-      await prepareAgent(bot);
+      const bot = await prepareMain(owner(ctx, loops, id(c)), false);
       return runLoop(bot, id(c));
     }, agentOptions),
   );
@@ -334,9 +312,9 @@ export function createApiRuntime(env: Environment = process.env) {
   app.patch(
     "/loops/:id",
     product(async (ctx, c) => {
-      const bot = owner(ctx, loops, id(c));
+      let bot = owner(ctx, loops, id(c));
       const { enabled } = await body(c.req.raw, UpdateLoop);
-      if (enabled) await prepareAgent(bot);
+      if (enabled) bot = await prepareMain(bot, false);
       await updateLoop(bot, id(c), enabled);
       return ctx.feed.publish();
     }, agentOptions),
