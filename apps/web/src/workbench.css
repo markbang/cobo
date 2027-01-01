@@ -231,8 +231,7 @@ nav button:last-child {
   text-overflow: ellipsis;
 }
 
-.entrance,
-.opening {
+.entrance {
   align-items: center;
   justify-content: safe center;
   text-align: center;
@@ -275,42 +274,39 @@ nav button:last-child {
   display: flex;
   flex-direction: column;
 }
+.opening {
+  overflow-y: auto;
+  align-items: center;
+  padding: 12px 16px;
+}
 .welcome {
   flex: none;
-  inline-size: min(100%, 680px);
-  padding-inline: 20px;
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+  text-align: center;
+  margin-block: auto;
+  padding-block: 16px;
+  max-inline-size: min(34ch, 100%);
 }
-.welcome > svg {
-  margin-inline: auto;
-}
-.welcome p {
+.welcome h2 {
   color: var(--muted);
-  text-wrap: balance;
-  margin-block-start: 12px;
+  font-size: 1.125rem;
+  font-weight: 500;
 }
 .landscape {
   inline-size: min(72%, 326px);
   margin-inline: auto;
 }
-.welcome h2 {
-  margin: 8px auto 32px;
-  font:
-    550 clamp(1.65rem, 3vw, 2.25rem)/1.35 Georgia,
-    "Songti SC",
-    "Noto Serif CJK SC",
-    serif;
-  letter-spacing: -0.02em;
-}
-.welcome h2:lang(en) {
-  font-family: Georgia, "Times New Roman", serif;
-}
 .compose-area {
   inline-size: min(760px, 100%);
   margin-inline: auto;
-  padding: 8px 20px max(36px, env(safe-area-inset-bottom));
+  padding: 8px 20px max(28px, env(safe-area-inset-bottom));
 }
-.opening .compose-area {
-  padding-block: 0;
+@media (width < 840px) {
+  .compose-area {
+    padding: 6px 14px 0;
+  }
 }
 .compose-area [role="alert"] {
   margin-block-end: 10px;
@@ -318,42 +314,42 @@ nav button:last-child {
 .composer {
   display: flex;
   align-items: end;
-  gap: 12px;
+  gap: 8px;
   background: var(--surface);
   border: 1px solid var(--line);
-  border-radius: var(--panel-radius);
-  padding: 12px 12px 12px 22px;
-  box-shadow:
-    0 4px 16px #38230708,
-    0 12px 44px #38230708;
+  border-radius: 27px;
+  padding: 4px 4px 4px 18px;
+  box-shadow: 0 3px 14px #38230708;
+}
+.composer button,
+.jump button {
+  --radius: 50%;
 }
 .composer:focus-within {
   border-color: var(--accent);
 }
 .composer textarea {
   resize: none;
-  padding: 0;
+  padding: 9px 0;
+  field-sizing: content;
   flex: 1;
   min-block-size: 44px;
   max-block-size: min(26dvh, 220px);
-  padding-block: 9px;
   outline: none;
   line-height: 26px;
+}
+.composer textarea::placeholder {
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 ::placeholder {
   color: var(--muted);
   opacity: 1;
 }
-.agent-access {
-  text-align: center;
-  margin-block-start: 8px;
-  font-size: 0.875rem;
-}
 .starters {
   display: grid;
-  inline-size: fit-content;
+  flex: none;
   max-inline-size: 100%;
-  margin: 18px auto 0;
   color: var(--muted);
 }
 .starters button {
@@ -361,8 +357,9 @@ nav button:last-child {
   align-items: center;
   gap: 8px;
   text-align: start;
-  font-size: 0.9375rem;
-  padding: 9px 14px;
+  text-wrap: pretty;
+  font-size: 0.875rem;
+  padding: 6px 10px;
   min-block-size: 44px;
   border-radius: var(--radius);
 }
@@ -382,18 +379,33 @@ nav button:last-child {
   overscroll-behavior: contain;
   scrollbar-gutter: stable both-edges;
 }
+.scroll:focus-visible {
+  outline-offset: -2px;
+}
 .messages {
-  inline-size: min(740px, 100%);
+  inline-size: min(760px, 100%);
   margin-inline: auto;
-  padding: 32px 20px 48px;
+  padding: 20px 20px 24px;
   display: flex;
   flex-direction: column;
-  gap: 34px;
+}
+.messages > * + * {
+  margin-block-start: 16px;
+}
+.messages > time {
+  align-self: center;
+  font-size: 0.75rem;
+}
+.messages > [data-continued="true"] {
+  margin-block-start: 5px;
 }
 .jump {
   position: absolute;
-  inset: auto auto 16px 50%;
+  inset: auto auto 12px 50%;
   translate: -50% 0;
+}
+.jump button {
+  box-shadow: 0 3px 12px #16151230;
 }
 .user {
   align-self: flex-end;
@@ -402,10 +414,21 @@ nav button:last-child {
 .user .bubble {
   inline-size: fit-content;
   margin-inline-start: auto;
-  background: var(--soft);
-  border-radius: 21px 21px 6px 21px;
+  background: var(--accent);
+  color: var(--on-accent);
+  border-radius: 22px;
   white-space: pre-wrap;
-  padding: 12px 18px;
+  padding: 9px 16px;
+}
+.user .external-link {
+  color: inherit;
+  outline-color: currentColor;
+}
+.user[data-continued="true"] .bubble {
+  border-start-end-radius: 6px;
+}
+.user:has(+ [data-continued="true"]) .bubble {
+  border-end-end-radius: 6px;
 }
 .user [role="alert"] {
   margin-block-start: 6px;
@@ -414,23 +437,27 @@ nav button:last-child {
 }
 .assistant {
   display: grid;
-  gap: 14px;
-  line-height: 1.8;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
 }
-.byline {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 0.9375rem;
+.assistant > :is(.prose, .thinking) {
+  justify-self: start;
+  max-inline-size: 93%;
+  padding: 10px 16px;
+  border-radius: 21px;
+  background: var(--soft);
+  line-height: 1.6;
 }
-.byline strong {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.assistant > .prose :is(code, pre) {
+  background: var(--surface);
 }
-.byline time {
-  flex: none;
-  margin-inline-start: 4px;
+.assistant[data-continued="true"] > :is(.prose, .thinking),
+.assistant > .prose:not(:first-child) {
+  border-start-start-radius: 6px;
+}
+.assistant:has(+ [data-continued="true"]) > .prose,
+.assistant > .prose:not(:last-child) {
+  border-end-start-radius: 6px;
 }
 .assistant .thinking {
   letter-spacing: 0.28em;
@@ -676,28 +703,8 @@ dialog textarea {
   .status::before {
     width: 6px;
   }
-  .welcome h2 {
-    margin-block-end: 28px;
-  }
-  .starters button {
-    text-wrap: pretty;
-  }
-  .compose-area {
-    padding: 8px 14px max(16px, env(safe-area-inset-bottom));
-  }
-  .composer {
-    padding: 9px 9px 9px 15px;
-    border-radius: 21px;
-  }
   .messages {
-    padding: 24px 18px 32px;
-    gap: 26px;
-  }
-  .opening {
-    padding-block-end: 8dvh;
-  }
-  .user .bubble {
-    padding: 10px 15px;
+    padding: 14px 14px 18px;
   }
   .decision {
     padding: 16px;
