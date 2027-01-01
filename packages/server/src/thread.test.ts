@@ -2,9 +2,13 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { eq } from "drizzle-orm";
 import { initializeAgentMemory } from "./agent-memory";
 import * as memory from "./agent-pass";
+import { waitForUserAcceptance } from "./agent-submissions";
+import { openArtifact } from "./artifacts";
 import { FakeCohubAdapter, type Prompt } from "./cohub";
-import { assistants, bots, messages, openDatabase, userPreferences, users } from "./db";
+import { assistants, bots, decisions, messages, openDatabase, userPreferences, users } from "./db";
+import { commitEpoch, needsBootstrap } from "./epoch-store";
 import { Feed } from "./feed";
+import { recheckFile } from "./recheck";
 import type { Workspace } from "./service";
 import { forBot } from "./team";
 import { addAgentCard, addMessage, send } from "./thread";
@@ -81,6 +85,143 @@ async function fixture() {
       .filter(({ itemJson }) => itemJson.role === "user");
   return { ctx, feed, space, jobs, pass, rows, memoryRequests };
 }
+
+async function rotate(ctx: Workspace) {
+  const next = await ctx.space.createSession("main");
+  ctx.db.transaction(() => commitEpoch(ctx, next));
+  return forBot(ctx, ctx.botId);
+}
+
+test("retired cards keep their exact origin, but only the current Bot receives the choices", async () => {
+  const { ctx, feed, space, jobs, rows } = await fixture();
+  const options = [
+    { id: "yes", label: "Yes" },
+    { id: "no", label: "No" },
+  ];
+  const decision = {
+    version: 1,
+    fallback: "Ship?",
+    component: { kind: "decision", title: "Ship?", options },
+  } as const;
+  addAgentCard(ctx, "turn", "choose", decision);
+  addAgentCard(ctx, "turn", "option", {
+    ...decision,
+    component: { kind: "options", title: "Continue?", options },
+  });
+  addAgentCard(ctx, "turn", "brief", {
+    ...decision,
+    component: {
+      kind: "brief",
+      title: "Daily",
+      time: "09:00",
+      parameters: [{ id: "news", label: "News", optionId: "yes", options }],
+    },
+  });
+  const [first, option, brief] = feed.snapshot().thread;
+  const current = await rotate(await rotate(ctx));
+  addAgentCard(current, "turn", "choose", decision);
+  const original = {
+    type: "decision.resolve",
+    messageId: first.id,
+    blockId: "choose",
+    optionId: "yes",
+  } as const;
+  expect(() => send(forBot(current, "pm"), original)).toThrow("not_found");
+  expect(() => send(ctx, original)).toThrow("forbidden");
+  const requests: Prompt[] = [];
+  space.stream = async function* (input) {
+    const turnId = `fresh-${requests.push(input)}`;
+    input.onAccepted!(turnId);
+    yield { turnId, done: true, text: "" };
+  };
+  send(current, original);
+  expect(() => send(current, original)).toThrow("conflict");
+  send(current, { type: "option.send", messageId: option.id, blockId: "option", optionId: "yes" });
+  send(current, {
+    type: "brief.confirm",
+    messageId: brief.id,
+    blockId: "brief",
+    time: "09:45",
+    parameters: [{ id: "news", optionId: "yes" }],
+  });
+  await Promise.all(jobs);
+  expect(requests.map((p) => p.task)).toEqual(["Yes", "Yes", "Daily: 09:45\nNews: Yes"]);
+  expect(requests.every((p) => p.sessionId === current.mainSessionId)).toBeTrue();
+  expect(rows().every((row) => row.cohubSessionId === current.mainSessionId)).toBeTrue();
+  expect(ctx.db.select().from(decisions).all()).toMatchObject([
+    { cohubSessionId: ctx.mainSessionId, status: "resolved" },
+    { cohubSessionId: ctx.mainSessionId, status: "resolved" },
+    { cohubSessionId: current.mainSessionId, status: "pending" },
+  ]);
+  ctx.db
+    .update(messages)
+    .set({ cohubSessionId: ctx.memorySessionId })
+    .where(eq(messages.id, option.id))
+    .run();
+  expect(() =>
+    send(current, {
+      type: "option.send",
+      messageId: option.id,
+      blockId: "option",
+      optionId: "yes",
+    }),
+  ).toThrow("not_found");
+});
+
+test("recheck reads the original turn once; its attachment opens after another reset", async () => {
+  const { ctx, space } = await fixture();
+  const turn = "legacy-turn";
+  addMessage(ctx, "user", [{ type: "markdown", text: "Create a note" }], turn);
+  const reply = addMessage(ctx, "assistant", [], turn);
+  ctx.db
+    .update(messages)
+    .set({ itemJson: { ...reply, status: "failed" } })
+    .where(eq(messages.id, reply.id))
+    .run();
+  const path = `bots/cos/deliverables/${crypto.randomUUID()}/plan.md`;
+  await space.files.write({ path, content: "Original plan", encoding: "utf-8" });
+  const origins: string[][] = [];
+  space.recheckFile = async (id, { sessionId }) => {
+    origins.push([sessionId, id]);
+    return path;
+  };
+  const current = await rotate(ctx);
+  const result = await recheckFile(current, reply.id);
+  const next = await rotate(current);
+  expect(await recheckFile(next, reply.id)).toEqual(result);
+  expect(origins).toEqual([[ctx.mainSessionId, turn]]);
+  const [{ id }] = result.artifacts;
+  const request = new Request(
+    `${ctx.origin}/api/artifacts/${id}?messageId=${reply.id}&blockId=file-${id}`,
+  );
+  expect(await (await openArtifact(next, id, request)).text()).toBe("Original plan");
+});
+
+test("a queued follow-up carries bootstrap only if its predecessor was not accepted", async () => {
+  const { ctx, space, jobs } = await fixture();
+  const current = await rotate(ctx);
+  const release = Promise.withResolvers<void>();
+  const requests: Prompt[] = [];
+  space.stream = async function* (input) {
+    const index = requests.push(input);
+    if (index === 1) {
+      await release.promise;
+      throw new Error("not accepted");
+    }
+    const turnId = `accepted-${index}`;
+    input.onAccepted!(turnId);
+    yield { turnId, done: true, text: "" };
+  };
+  for (const task of ["1", "2", "3"]) send(current, task);
+  expect(needsBootstrap(current)).toBeTrue();
+  const waiting = waitForUserAcceptance(current);
+  expect(waiting).toBeDefined();
+  release.resolve();
+  await waiting;
+  expect(needsBootstrap(current)).toBeFalse();
+  await Promise.all(jobs);
+  expect(requests.map(({ text }) => !!JSON.parse(text).bootstrap)).toEqual([true, true, false]);
+});
 
 test.each([0, 2])(
   "ordered submissions, immediate snapshots and one memory pass when observer %i settles first",

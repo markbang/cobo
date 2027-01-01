@@ -3,6 +3,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { memorySnapshot } from "./agent-memory";
 import { afterAgentTurn } from "./agent-pass";
 import { messages } from "./db";
+import { needsBootstrap } from "./epoch-store";
 import { fail } from "./errors";
 import type { Workspace } from "./service";
 
@@ -16,6 +17,12 @@ type Submission = {
 };
 type Pending = Map<string, Submission>;
 const sessions = new WeakMap<Workspace["feed"], Map<string, Pending>>();
+
+export function waitForUserAcceptance(ctx: Workspace) {
+  if (!needsBootstrap(ctx)) return;
+  const pending = sessions.get(ctx.feed)?.get(ctx.mainSessionId);
+  return pending && [...pending.values()].at(-1)?.accepted;
+}
 
 function turnRows(ctx: Workspace, turnId: string) {
   return ctx.db

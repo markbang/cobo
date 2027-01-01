@@ -15,6 +15,7 @@ import { publicContent } from "./cli/content";
 import type { Prompt } from "./cohub";
 import { decisions, messages } from "./db";
 import { readMessage, storeMessage } from "./db/message";
+import { acceptedBootstrap, ownsMain } from "./epoch-store";
 import { fail } from "./errors";
 import type { Workspace } from "./service";
 import { agentTask, botPrompt, chatSystem, forBot } from "./team";
@@ -82,6 +83,7 @@ function decisionFor(
   { db, userId, botId, mainSessionId }: Workspace,
   turnId: string,
   blockId: string,
+  origin = mainSessionId,
 ) {
   return db
     .select()
@@ -90,7 +92,7 @@ function decisionFor(
       and(
         eq(decisions.userId, userId),
         eq(decisions.botId, botId),
-        eq(decisions.cohubSessionId, mainSessionId),
+        eq(decisions.cohubSessionId, origin),
         eq(decisions.cohubTurnId, turnId),
         eq(decisions.blockId, blockId),
       ),
@@ -165,30 +167,31 @@ export function addAgentCard(
   });
 }
 
-export function cardFor(
-  { db, userId, botId, mainSessionId }: Workspace,
-  messageId: string,
-  blockId: string,
-) {
+function lookupCard(ctx: Workspace, messageId: string, blockId: string) {
+  const { db, userId, botId } = ctx;
   const row = db
     .select()
     .from(messages)
-    .where(
-      and(
-        eq(messages.userId, userId),
-        eq(messages.botId, botId),
-        eq(messages.id, messageId),
-        eq(messages.cohubSessionId, mainSessionId),
-      ),
-    )
+    .where(and(eq(messages.userId, userId), eq(messages.botId, botId), eq(messages.id, messageId)))
     .get();
   if (!row?.cohubTurnId || row.itemJson.role !== "assistant") fail("not_found");
+  const origin = row.cohubSessionId;
+  if (
+    !origin ||
+    (ctx.feed.integration === "agent" ? !ownsMain(ctx, origin) : origin !== ctx.mainSessionId)
+  )
+    fail("not_found");
   if (row.itemJson.status !== "complete") fail("conflict");
   const card = readMessage(row).parts.find(
     (part): part is Card => part.type === "interaction" && part.blockId === blockId,
   );
   if (!card) fail("not_found");
-  return { component: card.spec.component, turnId: row.cohubTurnId };
+  return { component: card.spec.component, turnId: row.cohubTurnId, origin };
+}
+
+export function cardFor(ctx: Workspace, messageId: string, blockId: string) {
+  const { component, turnId } = lookupCard(ctx, messageId, blockId);
+  return { component, turnId };
 }
 
 function resolve(choice: Choice, action: InteractionAction) {
@@ -228,7 +231,7 @@ function resolve(choice: Choice, action: InteractionAction) {
 
 function select(ctx: Workspace, action: InteractionAction) {
   const { messageId, blockId } = action;
-  const { component, turnId } = cardFor(ctx, messageId, blockId);
+  const { component, turnId, origin } = lookupCard(ctx, messageId, blockId);
   if (component.kind === "artifact" || component.kind === "work") fail("invalid_request");
   if (component.kind === "options") {
     if (action.type !== "option.send") fail("invalid_request");
@@ -236,7 +239,7 @@ function select(ctx: Workspace, action: InteractionAction) {
     if (!option) fail("invalid_request");
     return option.label;
   }
-  const row = decisionFor(ctx, turnId, blockId);
+  const row = decisionFor(ctx, turnId, blockId, origin);
   if (row?.messageId !== messageId || !sameDecision(row, component)) fail("not_found");
   const { text, resolutionJson } = resolve(component, action);
   const changed = ctx.db
@@ -258,15 +261,14 @@ function select(ctx: Workspace, action: InteractionAction) {
 
 export function send(ctx: Workspace, input: string | InteractionAction) {
   const simulate = ctx.offline && ctx.simulate;
-  const { prompt, reply } = ctx.db.transaction(() => {
+  const delivery = ctx.db.transaction(() => {
     const text = typeof input === "string" ? input : select(ctx, input);
     if (!publicContent(text)) fail("invalid_request");
     const user = addMessage(ctx, "user", [{ type: "markdown", text }]);
-    const agent = ctx.feed.integration === "agent";
-    const reply = agent ? user : addMessage(ctx, "assistant", []);
-    const task = agent
-      ? { ...agentTask(ctx, text, coreMemory(ctx)), privateNotes: true, liveFollowup: true }
-      : ctx.feed.integration === "direct"
+    if (ctx.feed.integration === "agent") return { user, text };
+    const reply = addMessage(ctx, "assistant", []);
+    const task =
+      ctx.feed.integration === "direct"
         ? { text, chatSystem: chatSystem(ctx) }
         : { text: ctx.offline ? text : botPrompt(ctx, `[cobo-user] ${JSON.stringify(text)}`) };
     return {
@@ -281,7 +283,11 @@ export function send(ctx: Workspace, input: string | InteractionAction) {
     };
   });
   const snapshot = ctx.feed.publish();
-  ctx.background(stream(ctx, reply, prompt));
+  ctx.background(
+    delivery.user
+      ? runAgent(ctx, delivery.user, delivery.text)
+      : stream(ctx, delivery.reply, delivery.prompt),
+  );
   return snapshot;
 }
 
@@ -351,16 +357,25 @@ export function isAcceptingPrompt(ctx: Workspace, text: string) {
 }
 
 // The user item owns the turn lifecycle. Only explicit deliveries create assistant items.
-async function runAgent(ctx: Workspace, user: ThreadItem, prompt: Prompt) {
-  const submission = trackSubmission(ctx, user.id, prompt.task!);
+async function runAgent(ctx: Workspace, user: ThreadItem, text: string) {
+  const submission = trackSubmission(ctx, user.id, text);
   const pending = accepting.get(ctx.feed) ?? new Map<string, Prompt>();
   accepting.set(ctx.feed, pending);
+  let prompt: Prompt | undefined;
   let turnId: string | undefined;
   let complete = false;
   try {
     // Only serialize native acceptance, never the HTTP response or model execution.
     if (submission.previous) await submission.previous;
     ctx.signal.throwIfAborted();
+    prompt = {
+      ...agentTask(ctx, text, coreMemory(ctx)),
+      privateNotes: true,
+      liveFollowup: true,
+      clientMessageId: user.id,
+      sessionId: ctx.mainSessionId,
+      signal: ctx.signal,
+    };
     pending.set(ctx.mainSessionId, prompt);
     const source = ctx.space.stream({
       ...prompt,
@@ -368,7 +383,10 @@ async function runAgent(ctx: Workspace, user: ThreadItem, prompt: Prompt) {
       onAccepted(id) {
         if (turnId) fail("conflict");
         submission.verify(id);
-        write(ctx, user, id);
+        ctx.db.transaction(() => {
+          write(ctx, user, id);
+          acceptedBootstrap(ctx);
+        });
         pending.delete(ctx.mainSessionId);
         turnId = id;
         submission.accepted();
@@ -402,7 +420,6 @@ async function runAgent(ctx: Workspace, user: ThreadItem, prompt: Prompt) {
 }
 
 async function stream(ctx: Workspace, item: ThreadItem, prompt: Prompt) {
-  if (ctx.feed.integration === "agent") return runAgent(ctx, item, prompt);
   let parse = parser(ctx);
   let previous = "";
   let turnId: string | undefined;
