@@ -71,6 +71,18 @@ function Roster({ open, close }: { open: (panel: Panel) => void; close: () => vo
   );
 }
 
+function BrandMark({ standalone = true }: { standalone?: boolean }) {
+  return (
+    <span
+      className="cobo-mark"
+      role={standalone ? "img" : undefined}
+      aria-label={standalone ? "Cobo" : undefined}
+    >
+      <CoboMark size={34} />
+    </span>
+  );
+}
+
 function Rail({ children }: { children: ReactNode }) {
   const { t, snapshot } = useCobo();
   const key = `cobo-rail:${snapshot!.viewer.id}`;
@@ -110,8 +122,10 @@ function Rail({ children }: { children: ReactNode }) {
     <aside className="rail" aria-label={t("团队", "Team")} data-folded={folded}>
       <div className="rail-head">
         <div className="wordmark">
-          <CoboMark size={34} />
-          Cobo
+          <BrandMark standalone={folded} />
+          <span className="brand-name" aria-hidden={folded}>
+            Cobo
+          </span>
         </div>
         <Button
           icon
@@ -144,6 +158,7 @@ export function Team({ bot, children }: { bot: Member; children: ReactNode }) {
     <>
       <Rail>{roster}</Rail>
       <header className="mast">
+        <BrandMark />
         <div className="identity">
           <BotAvatar preset={bot.avatar} size={36} />
           <div className="current">

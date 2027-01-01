@@ -2,6 +2,16 @@
 .edit-member {
   display: none;
 }
+.rail-head .cobo-mark,
+.mast > .cobo-mark {
+  flex: none;
+}
+.mast > .cobo-mark {
+  margin-inline-end: 8px;
+}
+.identity {
+  margin-inline-end: auto;
+}
 .switch-member {
   position: absolute;
   inset: 0;
@@ -104,25 +114,29 @@
     inline-size: var(--rail-width);
     overflow: clip;
   }
-  .rail-head,
-  .wordmark {
-    display: flex;
-    align-items: center;
+  .mast > .cobo-mark {
+    display: none;
   }
   .rail-head {
+    display: flex;
     flex: none;
+    align-items: end;
     justify-content: end;
     block-size: 76px;
+    padding-block-end: 16px;
     padding-inline: 13px;
     color: var(--muted);
   }
   .wordmark {
+    display: flex;
+    align-items: center;
     position: absolute;
+    inset-block-start: 21px;
     inset-inline-start: 18px;
     color: var(--ink);
     gap: 8px;
     font-size: 1.25rem;
-    pointer-events: none;
+    white-space: nowrap;
   }
   .rail .roster {
     overflow-y: auto;
@@ -142,7 +156,10 @@
   .rail[data-folded="true"] {
     inline-size: 72px;
   }
-  .rail[data-folded="true"] :is(.wordmark, .member-label, .badge) {
+  .rail[data-folded="true"] .rail-head {
+    block-size: 128px;
+  }
+  .rail[data-folded="true"] :is(.brand-name, .member-label, .badge) {
     opacity: 0;
   }
   .rail[data-folded="true"] .roster button:focus-visible::after {
@@ -181,10 +198,13 @@
         inline-size 520ms cubic-bezier(0.32, 0.72, 0, 1),
         margin-inline-start 520ms cubic-bezier(0.32, 0.72, 0, 1);
     }
-    .rail :is(.wordmark, .member-label, .badge) {
+    .rail-head {
+      transition: block-size 520ms cubic-bezier(0.32, 0.72, 0, 1);
+    }
+    .rail :is(.brand-name, .member-label, .badge) {
       transition: opacity 150ms ease-out 150ms;
     }
-    .rail[data-folded="true"] :is(.wordmark, .member-label, .badge) {
+    .rail[data-folded="true"] :is(.brand-name, .member-label, .badge) {
       transition-delay: 0ms;
     }
   }
