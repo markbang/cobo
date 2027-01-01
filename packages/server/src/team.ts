@@ -7,6 +7,7 @@ import {
   type UpdateBot,
 } from "@cobo/protocol";
 import { and, desc, eq, or } from "drizzle-orm";
+import { agentContext, type ThinEnvelope } from "./agent-context";
 import { initializeAgentMemory } from "./agent-memory";
 import type { Auth } from "./auth";
 import { readViewer } from "./auth/users";
@@ -111,26 +112,41 @@ export function botForSession(ctx: Workspace, sessionId: string) {
   return forBot(ctx, matches[0].slug);
 }
 
+function agentProfile({ db, userId, botId }: Workspace) {
+  const row = db.select().from(bots).where(owned(userId, botId)).get();
+  if (!row) fail("not_found");
+  const { locale } = readViewer(db, userId).preferences;
+  const { slug, name, role, instructions, antiJobs } = profile(row, locale, "agent");
+  const data = JSON.stringify({ slug, name, role, instructions, antiJobs }).replaceAll(
+    "<",
+    "\\u003c",
+  );
+  return { slug, name, data };
+}
+
+// Preflight and submission share this space handle, including when switching bots.
+const versions = new WeakMap<AssistantSpace, Map<string, string | null>>();
+
 export function agentTask(
-  { db, userId, botId }: Workspace,
+  ctx: Workspace,
   task: string,
   memory?: { shared: string[]; personal: string[] },
 ) {
-  const profile = botProfiles(db, userId, "agent").find((member) => member.slug === botId);
-  if (!profile) fail("not_found");
-  const { slug, name, role, instructions, antiJobs } = profile;
+  const { slug, name, data } = agentProfile(ctx);
+  const verified = versions.get(ctx.space)?.get(slug);
+  if (verified === null) fail("conflict");
   const outputDir = `bots/${slug}/deliverables/${crypto.randomUUID()}`;
-  return {
+  const envelope: ThinEnvelope = {
+    delivery: "cli",
+    bot: { slug, name },
+    rolePath: `bots/${slug}/ROLE.md`,
+    roleVersion: verified ?? digest(render("", data)),
+    statePath: `bots/${slug}/STATE.md`,
     task,
     outputDir,
-    text: JSON.stringify({
-      delivery: "cli",
-      bot: { slug, name, role, instructions, antiJobs },
-      task,
-      outputDir,
-      memory: memory?.shared.length || memory?.personal.length ? memory : undefined,
-    }),
+    ...agentContext(ctx, memory),
   };
+  return { task, outputDir, text: JSON.stringify(envelope) };
 }
 
 export function chatSystem({ db, userId, botId }: Workspace) {
@@ -165,6 +181,36 @@ function render(current: string, data: string) {
     digest(body) === hash ? "" : block,
   );
   return `${personal}${personal && !personal.endsWith("\n") ? "\n" : ""}<!-- cobo:profile ${digest(data)} -->\n${data}\n<!-- /cobo:profile -->\n`;
+}
+
+function renderRole(current: string, data: string) {
+  const [block] = current.matchAll(managed);
+  if (block && digest(block[2]) !== block[1]) fail("conflict");
+  const before = block ? current.slice(0, block.index) : current;
+  const after = block ? current.slice(block.index + block[0].length) : "";
+  if (/^<!-- \/?cobo:profile\b/m.test(before + after)) fail("conflict");
+  return render(before, data) + after;
+}
+
+export async function syncRole(ctx: Workspace): Promise<void> {
+  const { feed, db, userId, space, botId } = ctx;
+  if (feed.integration !== "agent" || feed.userId !== userId || feed.db !== db) fail("forbidden");
+  if (forBot(ctx, botId).mainSessionId !== ctx.mainSessionId) fail("forbidden");
+  const { slug, data } = agentProfile(ctx);
+  const cache = versions.get(space) ?? new Map<string, string | null>();
+  versions.set(space, cache);
+  cache.set(slug, null);
+  const path = `bots/${slug}/ROLE.md`;
+  const result = await updateSpaceText(space.files, path, (current) =>
+    renderRole(current?.content ?? "", data),
+  );
+  if (result.status === "conflict") fail("conflict");
+  if (
+    !result.value ||
+    (result.status === "written" && (await space.files.read(path))?.content !== result.value)
+  )
+    fail("unavailable");
+  cache.set(slug, digest(result.value));
 }
 
 // Cache only verified content, never a workspace handle or a caller's credentials.
@@ -257,7 +303,10 @@ export async function createBot(ctx: Workspace, input: CreateBot) {
   if (ctx.feed.integration !== "full") {
     const agent = ctx.feed.integration === "agent";
     await ensureDirectTeam(db, userId, space, agent);
-    if (agent) await initializeAgentMemory(ctx);
+    if (agent) {
+      await syncRole(forBot(ctx, input.slug));
+      await initializeAgentMemory(ctx);
+    }
   } else {
     await ensureTeam(db, userId, space);
     await refreshTeamMemory(ctx);
@@ -277,6 +326,7 @@ export async function updateBot(ctx: Workspace, slug: string, patch: UpdateBot) 
       .get(),
   );
   if (ctx.feed.integration === "full") await ensureTeam(db, userId, space);
+  if (ctx.feed.integration === "agent") await syncRole(forBot(ctx, slug));
   return ctx.feed.publish();
 }
 
