@@ -26,7 +26,8 @@ agentTest(
   async ({ page, workspace, send, advance, snapshot, settled, trace }) => {
     const messages = page.locator(".messages");
     const replies = messages.locator("article.assistant");
-    const links = replies.getByRole("link", { name: /^下载 / });
+    const files = replies.locator(".artifact");
+    const links = replies.getByRole("link", { name: /^下载/ });
     const markdownReply = (text: string) => ({
       role: "assistant",
       status: "complete",
@@ -37,15 +38,17 @@ agentTest(
       const state = await settled(userId);
       expect(state.thread.at(-1)).toMatchObject(markdownReply(answer));
       expect(state.artifacts).toHaveLength(fileCount);
-      await expect(links).toHaveCount(fileCount);
+      await expect(files).toHaveCount(fileCount);
+      await expect(links).toHaveCount(0);
     }
     async function deliver({ task, file: { name, content } }: typeof csv, count: number) {
+      const preview = page.waitForResponse((r) => new URL(r.url()).pathname.endsWith("/preview"));
       const id = await send(task);
       const card = replies.last();
-      const label = `预览 ${name}`;
-      const toggle = card.getByRole("button", { name: label, exact: true });
-      await expect(toggle).toBeVisible();
-      await expect(links).toHaveCount(count);
+      const open = card.getByRole("button", { name: `打开 ${name}`, exact: true });
+      await expect(open).toBeVisible();
+      await expect(files).toHaveCount(count);
+      await expect(links).toHaveCount(0);
       await expect(messages).not.toContainText(/\[file\]|\[answer\]|PRIVATE_TOOL/);
       const state = await settled(id);
       expect(state.artifacts).toHaveLength(count);
@@ -57,26 +60,39 @@ agentTest(
       const file = paths.find((entry) => entry.name === name)!;
       const bytes = Buffer.from(content);
       expect(await readFile(join(file.parentPath, name))).toEqual(bytes);
-      const preview = page.waitForResponse((r) => new URL(r.url()).pathname.endsWith("/preview"));
-      await toggle.click();
       const response = await preview;
+      const { id: messageId, parts } = state.thread.at(-1)!;
+      const part = parts[0];
+      if (part.type !== "interaction" || part.spec.component.kind !== "artifact")
+        throw new Error("Expected a delivered artifact");
+      const path = `/api/artifacts/${part.spec.component.artifactId}`;
+      const query = new URLSearchParams({ messageId, blockId: part.blockId });
+      expect(response.url()).toBe(`${new URL(page.url()).origin}${path}/preview?${query}`);
       expect(response.ok()).toBe(true);
       expect(response.headers()["x-cobo-preview"]).toBe(
         name.endsWith(".csv") ? "code" : "markdown",
       );
       expect(await response.body()).toEqual(bytes);
-      const region = card.getByRole("region", { name: label, exact: true });
+      const excerpt = card.getByRole("region", { name: `预览 ${name}`, exact: true });
+      await expect(excerpt).toContainText("下午");
+      await open.click();
+      const drawer = page.getByRole("dialog", { name, exact: true });
+      const region = drawer.getByRole("region", { name: "预览", exact: true });
       if (name.endsWith(".csv")) {
         await expect(region.locator("pre code")).toHaveText(content);
       } else {
         await expect(region.getByRole("heading", { name: "今天的安排" })).toBeVisible();
         await expect(region.getByRole("listitem")).toHaveText(["上午登记", "下午复核"]);
       }
+      const link = drawer.getByRole("link", { name: "下载", exact: true });
+      await expect(link).toHaveAttribute("href", `${path}?${query}`);
       const downloaded = page.waitForEvent("download");
-      await card.getByRole("link", { name: `下载 ${name}` }).click();
+      await link.click();
       const download = await downloaded;
       expect(download.suggestedFilename()).toBe(name);
       expect(await readFile(await download.path())).toEqual(bytes);
+      await drawer.getByRole("button", { name: "关闭" }).click();
+      await expect(drawer).toHaveCount(0);
     }
 
     async function workspaceFiles() {
@@ -101,6 +117,9 @@ agentTest(
     await page.screenshot({ path: test.info().outputPath("first-delivery.png") });
     advance("continue");
     await expect(replies.locator(".prose")).toHaveText([question.opening, question.answer]);
+    await expect(messages.getByRole("article", { name: "CoS", exact: true })).toHaveCount(2);
+    await expect(replies.locator(".byline, time")).toHaveCount(0);
+    await expect(page.locator(".starters")).toHaveCount(0);
     const second = await snapshot();
     expect(second.thread).toMatchObject([busy, first.thread[1], markdownReply(question.answer)]);
     expect(second.artifacts).toEqual([]);
@@ -113,6 +132,7 @@ agentTest(
       { ...first.thread[0], status: "complete" },
       ...second.thread.slice(1),
     ]);
+    await expect(files).toHaveCount(0);
     await expect(links).toHaveCount(0);
     const system = ".agents/SYSTEM.md";
     const rolePath = "bots/cos/ROLE.md";

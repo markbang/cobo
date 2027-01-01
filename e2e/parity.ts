@@ -45,7 +45,6 @@ export function agentTest(title: string, script: Step[], check: (agent: Agent) =
       expect(origin).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
       if (cookie) await page.context().addCookies([{ ...session, url: origin }]);
       const events = page.waitForResponse(`${origin}/api/events`);
-      page.once("dialog", (dialog) => dialog.accept());
       await page.goto(origin);
       expect((await events).headers()["content-type"]).toContain("text/event-stream");
       const client = createCoboClient({
@@ -88,6 +87,7 @@ export function agentTest(title: string, script: Step[], check: (agent: Agent) =
         if ((await field.inputValue()) !== task) await field.fill(task);
         await expect(submit).toBeEnabled();
         const count = submissions;
+        if (!count) page.once("dialog", (dialog) => dialog.accept());
         const sent = page.waitForResponse(`${origin}/api/messages`, { timeout: 5000 });
         await submit.click();
         if (nextDraft) {

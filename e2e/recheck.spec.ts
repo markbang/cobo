@@ -18,14 +18,22 @@ test("recheck only offers the bound reply and replaces it without resending", as
     cursor: 1,
     thread: [unbound, { ...failed, canRecheck: true }],
   };
+  const binding = "messageId=reply&blockId=file-doc";
+  const preview = `/api/artifacts/doc/preview?${binding}`;
   const requests: string[] = [];
   let checks = 0;
   await page.route("**/api/**", (route) => {
     const request = route.request();
-    const path = new URL(request.url()).pathname;
+    const { pathname: path, search } = new URL(request.url());
     if (path === "/api/workbench") return route.fulfill({ json: data });
     if (path === "/api/events") return route.fulfill({ status: 204 });
-    requests.push(`${request.method()} ${path}`);
+    requests.push(`${request.method()} ${path}${search}`);
+    if (path + search === preview && request.method() === "GET")
+      return route.fulfill({
+        contentType: "text/plain",
+        headers: { "X-Cobo-Preview": "markdown" },
+        body: "# 核验清单",
+      });
     if (path !== "/api/messages/reply/recheck" || request.postData()) return route.abort();
     if (!checks++) return route.fulfill({ status: 409, json: { error: "conflict" } });
     const file = { id: "doc", name: "guide.md", mime: "text/markdown" };
@@ -54,7 +62,20 @@ test("recheck only offers the bound reply and replaces it without resending", as
   await check.click();
   await expect(page.getByText(/仍未能核验文件/)).toBeVisible();
   await check.click();
-  await expect(page.getByRole("link", { name: /下载 guide.md/ })).toBeVisible();
+  const reply = page.locator(".messages > article.assistant").last();
+  await expect(reply.getByRole("heading", { name: "核验清单" })).toBeVisible();
   await expect(check).toHaveCount(0);
-  expect(requests).toEqual(Array(2).fill("POST /api/messages/reply/recheck"));
+  await reply.getByRole("button", { name: "打开 guide.md" }).click();
+  const drawer = page.getByRole("dialog", { name: "guide.md" });
+  await expect(drawer.getByRole("link", { name: "下载" })).toHaveAttribute(
+    "href",
+    `/api/artifacts/doc?${binding}`,
+  );
+  await drawer.getByRole("button", { name: "关闭" }).click();
+  await expect(check).toHaveCount(0);
+  expect(requests).toEqual([
+    "POST /api/messages/reply/recheck",
+    "POST /api/messages/reply/recheck",
+    `GET ${preview}`,
+  ]);
 });

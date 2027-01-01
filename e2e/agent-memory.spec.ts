@@ -321,7 +321,16 @@ test("legacy Agent chats upgrade in place; CLI and read-only passes update open 
     await save(pmNote);
     expect((await disk("pm")).entries).toMatchObject([{ text: pmNote }]);
     await close();
+    async function checkPersonal(name: string, text: string) {
+      await button(page, `成员详情 · ${name}`).click();
+      const details = page.getByRole("dialog", { name: "成员详情" });
+      await expect(details.getByRole("radio", { name: "记忆" })).toBeChecked();
+      await expect(details.locator(".note")).toHaveText([text]);
+      await button(details, "关闭").click();
+    }
+    await checkPersonal("PM", pmNote);
     await button(page, "CoS").click();
+    await checkPersonal("CoS", personal);
 
     await send(page, edits[1]);
     await send(page, edits[2]);
