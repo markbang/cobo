@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import type { CreateBot, WorkbenchSnapshot } from "@cobo/protocol";
+import type { CreateBot, ThreadItem, WorkbenchSnapshot } from "@cobo/protocol";
 import { CoboError, createCoboClient } from "./index";
 
 const initial: WorkbenchSnapshot = {
@@ -134,7 +134,7 @@ test("same-origin HTTP actions submit only product data and return validated sna
   });
   expect(calls).toEqual([
     ["GET", "/api/workbench", null],
-    ["POST", "/api/messages", { text: "hi" }],
+    ["POST", "/api/messages", { text: " hi " }],
     ["POST", "/api/interactions", action],
     ["PATCH", "/api/preferences", preferences],
     ["POST", "/api/notifications/n/read", null],
@@ -145,6 +145,56 @@ test("same-origin HTTP actions submit only product data and return validated sna
     ["PATCH", "/api/loops/l", { enabled: false }],
     ["POST", "/api/auth/logout", null],
   ]);
+});
+
+test("message and memory requests and snapshots preserve indentation and final newlines", async () => {
+  const text = "    if ready:\n        print('好')  \n\n";
+  const bodies: unknown[] = [];
+  const client = createCoboClient({
+    async fetch(_, request) {
+      bodies.push(JSON.parse(String(request.body)));
+      return Response.json({ ...initial, memory: [{ id: "a", text, updatedAt: 1 }] });
+    },
+  });
+  await client.sendMessage({ text });
+  await client.addMemory({ text });
+  const snapshot = await client.editMemory("a", { text });
+  expect(snapshot.memory[0].text).toBe(text);
+  const blank = { text: " \n\t" };
+  await expect(client.sendMessage(blank)).rejects.toMatchObject({ code: "invalid_request" });
+  await expect(client.addMemory(blank)).rejects.toMatchObject({ code: "invalid_request" });
+  await expect(client.editMemory("a", blank)).rejects.toMatchObject({ code: "invalid_request" });
+  expect(bodies).toEqual([{ text }, { text }, { text }]);
+});
+
+test("legacy protocol examples remain inert in history without invalidating a snapshot", async () => {
+  const text = "<interaction-json>{}</interaction-json>";
+  const example: ThreadItem = {
+    ...initial.thread[0],
+    id: "legacy",
+    role: "user",
+    status: "complete",
+    parts: [{ type: "markdown", text }],
+  };
+  const history = {
+    ...team,
+    bots: [{ ...team.bots[0], instructions: text, antiJobs: text }, team.bots[1]],
+    memory: [{ ...team.memory[0], text }],
+    thread: [example, ...team.thread],
+  };
+  const client = createCoboClient({
+    async fetch() {
+      return Response.json(history);
+    },
+  });
+  expect(await client.workbench()).toEqual(history);
+  example.role = "assistant";
+  await expect(client.workbench()).rejects.toMatchObject({ code: "invalid_response" });
+  await expect(client.sendMessage({ text })).rejects.toMatchObject({ code: "invalid_request" });
+  await expect(client.addMemory({ text })).rejects.toMatchObject({ code: "invalid_request" });
+  await expect(client.updateBot(botId, { instructions: text })).rejects.toMatchObject({
+    code: "invalid_request",
+  });
 });
 
 test("loop consent is scoped to the requesting viewer, including bodyless trial runs", async () => {
@@ -209,11 +259,11 @@ test("team mutations validate snapshots, scoping memory by route and new work by
   expect(calls).toEqual([
     ["POST", "/api/bots", specialist],
     ["PATCH", "/api/bots/design-2", { role: "Review UX" }],
-    ["POST", "/api/bots/design-2/memory", { text: "memo" }],
+    ["POST", "/api/bots/design-2/memory", { text: " memo " }],
     ["PUT", "/api/bots/design-2/memory/b", { text: "revise" }],
     ["DELETE", "/api/bots/design-2/memory/b", null],
     ["POST", "/api/bots/cos/memory", { text: "personal" }],
-    ["POST", "/api/messages", { text: "hi", botId }],
+    ["POST", "/api/messages", { text: " hi ", botId }],
     ["POST", "/api/loops", loop],
   ]);
 });

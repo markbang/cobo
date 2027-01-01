@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { findUser, registerUser } from "../auth/users";
 import { FakeCohubAdapter } from "../cohub";
 import { assistants, loops } from "../db";
@@ -10,6 +10,10 @@ import { installHooks, provisionAssistantSpace, SETUP_VERSION } from "./index";
 const origin = "https://cobo.example";
 const challenge = "goals/cobo-probe.json";
 const log = ".cohub/cobo/hook-probe.json";
+const system = ".agents/SYSTEM.md";
+const source = Bun.file(new URL(`../../../cobo-cli/platform-mod/${system}`, import.meta.url));
+const oldBody = "Old Cobo system.\n旧版说明。\n";
+const previousSystem = `<!-- Managed by Cobo: system-v1 sha256=${Bun.SHA256.hash(oldBody, "hex")} -->\n${oldBody}`;
 const services: Service[] = [];
 afterEach(async () => {
   while (services.length) await services.pop()!.close();
@@ -82,6 +86,85 @@ test("concurrent requests share one binding and a warm M0 binding upgrades exact
   expect(binding()).toEqual({ ...before, updatedAt: expect.any(Number) });
   for (const path of preserved) expect((await space.files.read(path))?.content).toBe("personal");
   expect(await space.files.read("memory/entries.json")).toEqual(memory);
+});
+
+test("full setup installs exact SYSTEM bytes; only user re-entry upgrades them without reprovisioning", async () => {
+  const { prepare, binding } = fixture();
+  const { space } = await prepare();
+  const { files } = space;
+  const expected = await source.bytes();
+  const installed = await files.read(system);
+  expect(new TextEncoder().encode(installed!.content)).toEqual(expected);
+  const original = binding();
+  const receipt = await files.read(challenge);
+  await prepare();
+  expect(await files.read(system)).toEqual(installed);
+
+  await updateSpaceText(files, system, () => previousSystem);
+  const old = await files.read(system);
+  await prepare(true);
+  expect(await files.read(system)).toEqual(old);
+  await prepare();
+  expect(new TextEncoder().encode((await files.read(system))!.content)).toEqual(expected);
+  expect(await files.read(challenge)).toEqual(receipt);
+  expect(binding()).toEqual(original);
+});
+
+test("full setup preserves custom, empty and hand-edited SYSTEM files, including concurrent edits", async () => {
+  using events = spyOn(console, "error").mockImplementation(() => {});
+  const { prepare, binding } = fixture();
+  const { space } = await prepare();
+  const { files } = space;
+  const before = binding();
+  for (const text of [
+    "",
+    "Personal instructions",
+    previousSystem.trimEnd(),
+    `${previousSystem}Mine`,
+  ]) {
+    await updateSpaceText(files, system, () => text);
+    const personal = await files.read(system);
+    await expect(prepare()).rejects.toThrow("Move the custom or edited .agents/SYSTEM.md");
+    expect(await files.read(system)).toEqual(personal);
+    expect((await prepare(true)).space).toBe(space);
+    expect(events.mock.calls).toEqual([["cobo.system_prompt_conflict", "full"]]);
+    events.mockClear();
+  }
+  await updateSpaceText(files, system, () => previousSystem);
+  const write = files.write;
+  files.write = async (input) => {
+    if (input.path === system) {
+      await write({ path: system, content: "Personal edit", encoding: "utf-8" });
+    }
+    await write(input);
+  };
+  await expect(prepare()).rejects.toThrow("Move the custom or edited");
+  expect(events.mock.calls).toEqual([["cobo.system_prompt_conflict", "full"]]);
+  expect((await files.read(system))?.content).toBe("Personal edit");
+  expect(binding()).toEqual(before);
+});
+
+test("a missing SYSTEM write cannot mark full setup ready; retry resumes the same workspace", async () => {
+  const { prepare, adapter, binding } = fixture();
+  const create = adapter.createSpace.bind(adapter);
+  adapter.createSpace = async (options) => {
+    const space = await create(options);
+    const write = space.files.write;
+    space.files.write = async (input) => {
+      if (input.path === system) {
+        space.files.write = write;
+        return;
+      }
+      await write(input);
+    };
+    return space;
+  };
+  await expect(prepare()).rejects.toThrow("SYSTEM.md readback failed");
+  const partial = binding();
+  expect(partial.spaceState).toBe("provisioning");
+  const { space } = await prepare();
+  expect(space.id).toBe(partial.cohubSpaceId!);
+  expect((await space.files.read(system))?.content).toBe(await source.text());
 });
 
 test("M1 refreshes the managed Mod once on sign-in, keeping personal instructions and sessions", async () => {

@@ -1,4 +1,4 @@
-import { BotId } from "@cobo/protocol";
+import { BotId, SaveMemory, WorkbenchSnapshot } from "@cobo/protocol";
 import { HttpError } from "@neta-art/cohub";
 import { err, ok, type Result } from "neverthrow";
 import { z } from "zod";
@@ -34,13 +34,7 @@ async function mutate<T>(operation: () => Promise<Update<T>>): Outcome<T | null>
 }
 
 const entries = z
-  .array(
-    z.strictObject({
-      id: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
-      text: z.string().trim().min(1).max(8192),
-      updatedAt: z.int().nonnegative(),
-    }),
-  )
+  .array(WorkbenchSnapshot.shape.memory.element.omit({ botId: true }))
   .refine((items) => new Set(items.map((item) => item.id)).size === items.length);
 export type MemoryEntry = z.infer<typeof entries>[number];
 
@@ -67,7 +61,14 @@ export async function updateMemory(
   botId?: BotId,
 ): Outcome<MemoryEntry[]> {
   const result = await mutate(() =>
-    updateSpaceJson(files, memoryPath(botId), entries.parse, (current) => edit(current ?? [])),
+    updateSpaceJson(files, memoryPath(botId), entries.parse, (current) => {
+      const previous = new Map(current?.map(({ id, text }) => [id, text]));
+      const next = edit(current ?? []);
+      for (const { id, text } of next) {
+        if (previous.get(id) !== text) SaveMemory.shape.text.parse(text);
+      }
+      return next;
+    }),
   );
   return result.map((value) => value ?? []);
 }

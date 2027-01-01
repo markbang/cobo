@@ -120,14 +120,19 @@ test("only the Bot's own scheduled automation settles; M2 primary cron prompts s
   expect(() => settleLoop(ctx, "other", { prompt, text: "Wrong" })).toThrow("not_found");
   addMessage(pm, "user", [{ type: "markdown", text: prompt }], "chat");
   expect(settleLoop(pm, "chat", { prompt, text: "Wrong" })).toBeUndefined();
-  settleLoop(pm, "echo", { prompt, text: prompt })!();
-  expect(findLoop(pm, specialist.id).runJson).toMatchObject({ status: "completed", summary: null });
+  for (const text of [prompt, prompt.split("\n").slice(2).join("\n"), "bad\0summary", "\ud800"]) {
+    settleLoop(pm, "echo", { prompt, text })!();
+    expect(findLoop(pm, specialist.id).runJson).toMatchObject({
+      status: "completed",
+      summary: null,
+    });
+  }
   expect(ctx.feed.snapshot().notifications[0].title).toBe("Morning");
   const text = `<interaction-json>{"version":1,"fallback":"Plan: bots\\u002fpm/deliverables/spec.md","component":{"kind":"artifact","artifactId":"unknown","title":"Plan"}}</interaction-json>`;
   settleLoop(pm, "result", { prompt, text })!();
   expect(ctx.feed.snapshot().notifications[0]).toMatchObject({
     botId: "pm",
-    title: "Plan: [private]",
+    title: "Plan: bots/pm/deliverables/spec.md",
   });
 });
 
@@ -266,15 +271,13 @@ test("fake cron honors timezone, replays once per tick, checks enablement, and f
   expect(await client.workbench()).toEqual(paused);
   await client.updateLoop(id, { enabled: true });
   const settled = ctx.space.settled;
-  ctx.space.settled = async (...args) => ({
-    ...(await settled(...args))!,
-    text: `Changed\n  today. ${ctx.space.id} .cohub/hooks/test.yml`,
-  });
+  const text = `Changed\n  today. ${ctx.space.id} .cohub/hooks/test.yml ${"a".repeat(64)} Bearer example`;
+  ctx.space.settled = async (...args) => ({ ...(await settled(...args))!, text });
   await tickOffline(service, eight + day * 3);
   const changed = await client.workbench();
   expect(changed.notifications).toHaveLength(initial.notifications.length + 1);
   expect(changed.notifications[0]).toMatchObject({
-    title: "Changed today. [private] [private]",
+    title: text,
     delivery: "silent",
   });
   expect(changed.loops[0].lastRun?.summary).toBe(changed.notifications[0].title);

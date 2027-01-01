@@ -9,6 +9,10 @@ Cobo gives you a personal team. Start with **CoS** or talk to a specialist direc
 
 **Deployment modes.** [Agent tasks](#agent-tasks) run native tools, handoffs and Loops in each user’s workspace. [Direct chat](#direct-chat) is read-only. `full` uses a separate signed callback protocol and Mod; its offline demo uses deterministic rules. Local tests do not verify live credentials or delivery.
 
+**Personal Agent instructions.** Agent setup and `full` provisioning install the same [SYSTEM.md](./packages/cobo-cli/platform-mod/.agents/SYSTEM.md) at `/workspace/.agents/SYSTEM.md`. This replaces the platform fallback with Cobo’s teammate roles, tools and verification rules; each mode keeps its own delivery protocol. Mounting a Mod alone does not load this file. Preparation installs missing files, leaves identical copies alone and upgrades only managed copies whose `system-v1` SHA-256 matches every byte after the first LF. A custom, empty, edited or symlinked file stops setup. Have the owner review and move it aside before retrying.
+
+If the server logs `cobo.agent_preflight_failed setup`, verify the mounted Mod and CLI, then ask the owner to check `.agents` and `SYSTEM.md` for links or manual edits. The event alone does not confirm a file conflict.
+
 ## Run locally without credentials
 
 Use Bun ≥ 1.5.0 and Node.js 24. Run commands from the repository root. Integration tests need a Unix environment with `sh`, `bash`, `flock`, `cmp` and `sha256sum`.
@@ -106,11 +110,13 @@ Cards store a work ID and summary, not an upstream URL. Cobo resolves the curren
 
 “Build this public project and send it to me to try” authorizes the public download, local build and private delivery. After task access is granted, there’s no additional confirmation card for those steps. A teammate asks when there’s no reasonable default or a risky action needs approval. This request doesn’t authorize sending to others, publishing, pushing to a remote, spending money or deleting your data. A successful build doesn’t prove the package was installed or tested on a device.
 
-Download the original from its attachment in the workbench, on desktop or mobile. Only the owner has access. Supported text and code preview up to 2 MiB (HTML is static and sandboxed); PNG, JPEG, WebP and GIF preview up to 12 MiB. Larger files, installers, archives and PDFs are download-only. External HTTP(S) links in messages and card Markdown open separately, including links with ordinary UUIDs. Never include internal IDs, credentials or private paths in a link.
+Download the original from its attachment in the workbench, on desktop or mobile. Only the owner has access. Supported text and code preview up to 2 MiB (HTML is static and sandboxed); PNG, JPEG, WebP and GIF preview up to 12 MiB. Larger files, installers, archives and PDFs are download-only.
+
+Messages and cards preserve examples such as `/workspace`, `cobo say`, UUIDs and HTTP(S) links as written. Quoting a path or command neither attaches a file nor grants access.
 
 ### Sandbox CLI
 
-Run `command -v cobo`, `cobo --help` or `cobo spawn --help` in the user sandbox. The examples below are separate actions for authorized main turns. Quote text or JSON as one argument, or supply it on UTF-8 stdin. Replace placeholders such as `<id>` with returned values. Check the exit status and JSON result; never substitute a plain reply for a failed command.
+Run `command -v cobo`, `cobo --help` or `cobo spawn --help` in the user sandbox. The examples below are separate actions for authorized main turns. Quote text or JSON as one argument, or supply it on UTF-8 stdin. Replace placeholders such as `<id>` with returned values. Check the exit status and JSON result; never substitute a plain reply for a failed command. HTTP failures report `callback_http_<status>` without the response body.
 
 ```sh
 cobo say 'I’ll check the release scope first.'
@@ -155,7 +161,7 @@ Agent-only `POST /api/internal/cli/:action` uses the platform’s short-lived `C
 - No “remember this” needed. A teammate can quietly keep stable facts, preferences (including dislikes), standing work rules and lasting decisions from ordinary conversation. In “I work in Hangzhou every Friday, how should we schedule next week’s meetings?” the first clause can become a personal note. Questions, one-off requests and guesses are not preferences. Sharing requires an explicit team request.
 - After a successful user turn, a separate native `read_only` Agent compares the current user’s words with that teammate’s recent personal notes. It never learns from the answer or depends on a foreground tool call. The server accepts up to three verbatim statements, skipping duplicates. An explicit lasting correction can replace a personal rule only if the unique same-topic note was shown and its text and version still match. The pass cannot delete notes or edit shared entries. Tool-using passes are rejected. With no eligible input, Cobo skips the model call but still refreshes notes and logs verified deliveries. Failure does not undo a reply.
 - A malformed or oversized memory file disables only that scope. The workbench, conversations and other notes stay available. Cobo omits stale notes from prompts, preserves the file and rejects writes to that scope (HTTP 503). Repair the affected file or restore a valid copy, then reopen the workbench.
-- Do not provide secrets. Credential and payment-card patterns are rejected. Forgetting removes the note and retains a normalized text hash to block automatic restoration of the same text. It does **not** erase chat history, prior prompts or backups.
+- Memory does not mask text. Use examples instead of real secrets. Forgetting removes the note and retains a normalized text hash to block automatic restoration of the same text. It does **not** erase chat history, prior prompts or backups.
 
 ## Direct chat
 

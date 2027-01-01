@@ -10,7 +10,7 @@ import { createCoboClient } from "../packages/sdk/src";
 import type { Step } from "../packages/server/test/natural-fixture";
 
 const privateData =
-  /PRIVATE_|\[file\]|\[answer\]|\[cobo-|Memory pass:|personal-alice|(?:space|session|turn|worker)Id|COHUB_|\.cohub|\.agents|\/workspace\/|\/mods\//i;
+  /PRIVATE_|\[file\]|\[answer\]|\[cobo-|Memory pass:|personal-alice|fixture-alice|(?:space|session|turn|worker)Id|COHUB_EXECUTION_TOKEN|\.cohub|\.agents\/skills|bots\/cos\/deliverables\/|\/mods\//i;
 
 type Agent = {
   page: Page;

@@ -167,7 +167,7 @@ function scenario(mobile: boolean, locale: "zh-CN" | "en", dark: boolean) {
         expect(state.artifacts).toEqual([]);
         expect(state.thread).toHaveLength(3);
         expect(JSON.stringify(state)).not.toMatch(internal);
-        expect(JSON.stringify(state.thread)).not.toContain(origin);
+        expect(JSON.stringify(state.thread.slice(0, 2))).not.toContain(origin);
         const message = state.thread[1];
         const part = message.parts[0];
         if (part.type !== "interaction" || part.spec.component.kind !== "work")
@@ -182,6 +182,15 @@ function scenario(mobile: boolean, locale: "zh-CN" | "en", dark: boolean) {
         expect(part.spec.fallback).toContain(`/w/${card.workId}`);
         mountWork(await readFile(join(workspace, "published.html")));
         const durable = `/w/${card.workId}`;
+        expect(state.thread[2]).toMatchObject({
+          role: "assistant",
+          parts: [
+            {
+              type: "markdown",
+              text: `[Counter](${origin}${durable}?view=wide#start) ${canonical}`,
+            },
+          ],
+        });
         const chat = page.locator(".messages .work-card");
         await expect(chat.getByRole("heading")).toHaveText(card.title);
         await expect(chat).toContainText(card.subtitle!);

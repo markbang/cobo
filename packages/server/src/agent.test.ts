@@ -70,13 +70,11 @@ function fixture() {
         ? " "
         : fault === "large"
           ? "a".repeat(2 * 1024 * 1024 + 1)
-          : fault === "private"
-            ? target
-            : fault === "brand" || fault === "unreadable"
-              ? brandGuide
-              : target.endsWith(".json")
-                ? publicJson
-                : document,
+          : fault === "brand" || fault === "unreadable"
+            ? brandGuide
+            : target.endsWith(".json")
+              ? publicJson
+              : document,
     );
   }
   const notes = new Map<string, { content: string; mtimeMs: number; size: number }>();
@@ -137,22 +135,19 @@ function fixture() {
         params.get("spaceId") === spaceId
       )
         return json({ runs: fault === "active" ? [{}] : [] });
-      if (
-        path === "/api/spaces/extension/checkpoints/latest/fs/file" &&
-        params.get("path") === "AGENTS.md"
-      ) {
+      if (path === "/api/spaces/extension/checkpoints/latest/fs/file") {
         if (fault === "denied") return new Response(null, { status: 403 });
-        const content =
-          fault === "old"
-            ? "cobo-delivery-v1"
-            : "cobo-delivery-v1 cobo-delivery-v2 cobo-delivery-v3";
-        return json({
-          path: "AGENTS.md",
-          encoding: "utf-8",
-          content,
-          size: content.length,
-          mtimeMs: 1,
-        });
+        const name = params.get("path");
+        let content: string;
+        if (name === "AGENTS.md")
+          content =
+            fault === "old"
+              ? "cobo-delivery-v1"
+              : "cobo-delivery-v1 cobo-delivery-v2 cobo-delivery-v3";
+        else if (name === ".agents/SYSTEM.md" && fault !== "missing-system")
+          content = fault === "empty-system" ? "" : "Personal Agent\n";
+        else return json({ code: "path_not_found" }, { status: 404 });
+        return json({ path: name, encoding: "utf-8", content, size: content.length, mtimeMs: 1 });
       }
       if (path === `${root}/mods`) {
         if (req.method === "POST") {
@@ -175,6 +170,7 @@ function fixture() {
       }
       if (path === `${root}/commands`) {
         observed.commands.push(body.command);
+        if (fault === "probe-denied") return new Response("private failure", { status: 403 });
         return json({ taskRunId: `check-${userUuid}` });
       }
       if (path === `/api/tasks/check-${userUuid}`)
@@ -183,7 +179,7 @@ function fixture() {
             id: `check-${userUuid}`,
             spaceId,
             status: "completed",
-            result: { exitCode: fault === "probe" ? 1 : 0 },
+            result: { exitCode: fault === "probe" ? 1 : 0, stderr: "private output" },
           },
         });
       if (path === `${root}/fs/file`) {
@@ -540,6 +536,12 @@ test("installation is opt-in, non-destructive, idle-only, verified and retryable
     await expect(submit()).rejects.toThrow();
     expect(observed.mounts).toBeEmpty();
   }
+  for (const fault of ["missing-system", "empty-system"]) {
+    observed.fault = fault;
+    await expect(submit()).rejects.toMatchObject({ status: 403 });
+    expect(observed.mounts).toBeEmpty();
+    expect(observed.commands).toBeEmpty();
+  }
   for (const fault of ["not-mounted", "probe", "disabled"]) {
     observed.fault = fault;
     await expect(submit()).rejects.toThrow();
@@ -552,7 +554,19 @@ test("installation is opt-in, non-destructive, idle-only, verified and retryable
   expect(observed.mounts).toHaveLength(2);
   expect(observed.commands).toHaveLength(2);
   expect(observed.commands[0]).toContain("cobo-delivery-v3");
-  expect(observed.commands[0]).toContain("/mods/cobo/.cohub/setup.sh");
+  for (const command of observed.commands)
+    expect(command).toContain(
+      [
+        "test -f /mods/cobo/.agents/SYSTEM.md",
+        "test ! -L /mods/cobo/.agents/SYSTEM.md",
+        "test -s /mods/cobo/.agents/SYSTEM.md",
+        "/bin/bash /mods/cobo/.cohub/setup.sh",
+        "test ! -L /workspace/.agents",
+        "test -f /workspace/.agents/SYSTEM.md",
+        "test ! -L /workspace/.agents/SYSTEM.md",
+        "cmp -s /mods/cobo/.agents/SYSTEM.md /workspace/.agents/SYSTEM.md",
+      ].join(" && "),
+    );
   expect(observed.commands[0]).toContain("command -v cobo");
   expect(observed.commands[0]).toContain("cobo --help");
   expect(observed.commands[0]).toContain("/mods/cobo/AGENTS.md");
@@ -564,6 +578,34 @@ test("installation is opt-in, non-destructive, idle-only, verified and retryable
   expect(observed.commands[0]).toContain(
     "grep -Fq cobo-memory-v1 /mods/cobo/.agents/skills/cobo-memory/SKILL.md",
   );
+});
+
+test("failed probes log only a fixed category without changing the public error", async () => {
+  const { start, observed } = fixture();
+  const { alice } = start();
+  const initial = await alice.workbench();
+  const submit = () => alice.sendMessage({ text: "private message" }, initial.viewer.id);
+  const log = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    observed.fault = "probe";
+    await expect(submit()).rejects.toMatchObject({
+      status: 503,
+      code: "unavailable",
+      message: "unavailable",
+    });
+    expect(log.mock.calls).toEqual([["cobo.agent_preflight_failed", "setup"]]);
+    log.mockClear();
+    observed.fault = "probe-denied";
+    await expect(submit()).rejects.toMatchObject({ status: 403, code: "forbidden" });
+    expect(log.mock.calls).toEqual([["cobo.agent_preflight_failed", "setup"]]);
+    expect(observed.prompts).toBeEmpty();
+    log.mockClear();
+    observed.fault = "";
+    await finish(alice, await submit());
+    expect(log.mock.calls).toBeEmpty();
+  } finally {
+    log.mockRestore();
+  }
 });
 
 test("one read-only mount serves PM, CoS and later teammates; only verified bytes reach their owner", async () => {
@@ -669,13 +711,14 @@ test("one read-only mount serves PM, CoS and later teammates; only verified byte
 test("a public brand survives the task but neither agent notes nor automatic writes reach the user", async () => {
   const { start, observed } = fixture();
   const { alice } = start();
-  const text = "介绍 Cohub。Write a Cohub guide.";
+  const text = `支持一下 cohub APP。Cohub Space, cohub apps, https://cohub.live/docs\n${crypto.randomUUID()} /workspace/.agents/AGENTS.md cobo say "Bearer example"`;
   observed.fault = "chat";
   observed.response = "Cohub 使用指南已完成。";
   const state = await finish(
     alice,
     await alice.sendMessage({ text }, (await alice.workbench()).viewer.id),
   );
+  expect(JSON.parse(observed.prompts[0].content[0].text).task).toBe(text);
   expect(state.thread[0].parts).toEqual([{ type: "markdown", text }]);
   expect(state.thread).toHaveLength(1);
   expect(state.thread[0].status).toBe("complete");
@@ -693,10 +736,13 @@ test("recheck recovers a historical file in place once, without running tasks or
   const old = start();
   observed.fault = "unreadable";
   const failed = await old.historical("介绍   Cohub");
-  const [user, reply] = failed.thread;
+  const [original, reply] = failed.thread;
   await expect(old.alice.recheckFile(reply.id)).rejects.toThrow();
   expect(reply).toMatchObject({ status: "failed", canRecheck: true });
-  const original = { ...user, parts: [{ type: "markdown" as const, text: "介绍   [private]" }] };
+  const redacted = {
+    ...original,
+    parts: [{ type: "markdown" as const, text: "介绍   [private]" }],
+  };
   const submitted = observed.prompts[0].content[0];
   const { bot, task, outputDir } = JSON.parse(submitted.text);
   const date = new Date(reply.createdAt).toISOString().slice(0, 10);
@@ -711,7 +757,7 @@ test("recheck recovers a historical file in place once, without running tasks or
     .set({ agentPromptHash: null, itemJson: legacy })
     .where(eq(messages.id, reply.id))
     .run();
-  old.db.update(messages).set({ itemJson: original }).where(eq(messages.id, user.id)).run();
+  old.db.update(messages).set({ itemJson: redacted }).where(eq(messages.id, original.id)).run();
   await old.stop();
   const { alice, bob, client, app, db } = start();
   const writes = [...observed.writes];
@@ -722,7 +768,7 @@ test("recheck recovers a historical file in place once, without running tasks or
     await expect(client("alice", origin).recheckFile(reply.id)).rejects.toMatchObject({
       status: 403,
     });
-  await expect(alice.recheckFile(user.id)).rejects.toMatchObject({ status: 404 });
+  await expect(alice.recheckFile(original.id)).rejects.toMatchObject({ status: 404 });
   const endpoint = `/api/messages/${reply.id}/recheck`;
   for (const [url, body] of [
     [`${endpoint}?path=other`, undefined],
@@ -735,16 +781,20 @@ test("recheck recovers a historical file in place once, without running tasks or
     });
     expect(response.status).toBe(400);
   }
+  observed.fault = "recheck";
+  await expect(retry()).rejects.toMatchObject({ status: 409 });
+  expect((await alice.workbench()).thread).toEqual([redacted, reply]);
+  db.update(messages).set({ itemJson: original }).where(eq(messages.id, original.id)).run();
   const before = await alice.workbench();
   expect(before.thread).toEqual([original, reply]);
-  const content = files.get(path)!;
-  expect(content).toBe(brandGuide);
-  const origin = db.select().from(messages).where(eq(messages.id, user.id)).get()!;
-  db.update(messages).set({ cohubTurnId: null }).where(eq(messages.id, user.id)).run();
+  const content = `${brandGuide}\nCohub Session personal-alice private-turn-1 Bearer example\n${path}`;
+  files.set(path, content);
+  const origin = db.select().from(messages).where(eq(messages.id, original.id)).get()!;
+  db.update(messages).set({ cohubTurnId: null }).where(eq(messages.id, original.id)).run();
   await expect(retry()).rejects.toMatchObject({ status: 409 });
   db.update(messages)
     .set({ cohubTurnId: origin.cohubTurnId })
-    .where(eq(messages.id, user.id))
+    .where(eq(messages.id, original.id))
     .run();
   for (const fault of [
     "foreign",
@@ -784,15 +834,7 @@ test("recheck recovers a historical file in place once, without running tasks or
   }
   submitted.text = JSON.stringify(envelope);
   expect(observed.reads).toEqual([`${outputDir}/pm-inbox.md`]);
-  for (const unsafe of [
-    "Cohub Session",
-    "personal-alice",
-    "private-turn-1",
-    "COHUB_EXECUTION_TOKEN=hidden",
-    path,
-    " ",
-    "a".repeat(2 * 1024 * 1024 + 1),
-  ]) {
+  for (const unsafe of ["<interaction-json>", " ", "a".repeat(2 * 1024 * 1024 + 1)]) {
     files.set(path, unsafe);
     await expect(retry()).rejects.toThrow();
   }
@@ -884,7 +926,6 @@ test("legacy file retries still require write evidence and safe bytes", async ()
     "large",
     "invalid-utf8",
     "nul",
-    "private",
   ]) {
     observed.fault = fault;
     const state = await historical("Write a spec");
@@ -906,6 +947,8 @@ test("a refresh preserves both user messages while the same Bot verifies them in
   expect(observed.prompts).toHaveLength(1);
   observed.verifying = Promise.withResolvers<void>();
   const followup = await alice.sendMessage({ text: "Again" }, owner);
+  expect(observed.mounts).toHaveLength(1);
+  expect(observed.commands).toHaveLength(1);
   expect(followup.thread).toMatchObject([
     initial.thread[0],
     { role: "user", status: "streaming", parts: [{ type: "markdown", text: "Again" }] },
@@ -1000,6 +1043,9 @@ test("one current native write, not a model path or card, selects the file and M
     ["page.html", "text/html", "html"],
     ["spec.md", "text/markdown", "markdown"],
     ["a".repeat(80) + ".md", "text/markdown", "markdown"],
+    ["outputDir.txt", "text/plain", "code"],
+    ["private-turn-1.md", "text/markdown", "markdown"],
+    [`${crypto.randomUUID()}.md`, "text/markdown", "markdown"],
   ]) {
     observed.filename = filename;
     const old = await historical("Export");
@@ -1038,7 +1084,7 @@ test("one current native write, not a model path or card, selects the file and M
   }
 });
 
-test("invalid, nested and private filenames never reach the reader", async () => {
+test("invalid and nested filenames never reach the reader", async () => {
   const { start, observed } = fixture();
   const { alice, historical } = start();
   observed.response = "Done";
@@ -1053,9 +1099,6 @@ test("invalid, nested and private filenames never reach the reader", async () =>
     "a.js",
     "a.md\n",
     "a".repeat(81) + ".md",
-    "outputDir.txt",
-    "private-turn-1.md",
-    `${crypto.randomUUID()}.md`,
   ]) {
     observed.filename = name;
     const old = await historical("Export");

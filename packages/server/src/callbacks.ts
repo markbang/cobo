@@ -3,6 +3,7 @@ import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { registeredArtifactId, registerArtifact } from "./artifacts";
 import { canPrompt, executionBinding, type ExecutionGrant } from "./auth/execution";
+import { publicContent } from "./cli/content";
 import { messages, type CoboDatabase } from "./db";
 import { deliveryId, deliverOnce, turnDelivered } from "./delivery";
 import { body, fail, parse } from "./errors";
@@ -11,15 +12,10 @@ import { report, reportBot, settleHandoff, tell, tellBot } from "./handoffs";
 import { runTrigger, settleLoop } from "./loop-runs";
 import type { Service, Workspace } from "./service";
 import { botProfiles, refreshTeamMemory } from "./team";
-import { importReply, protect, registerDecision } from "./thread";
+import { importReply, registerDecision } from "./thread";
 
 const id = z.string().trim().min(1).max(128);
-const title = z
-  .string()
-  .trim()
-  .min(1)
-  .max(256)
-  .refine((value) => !/<\/?interaction-json|\.(cohub|agents)\/|\/workspace\//i.test(value));
+const title = z.string().trim().min(1).max(256).refine(publicContent);
 const envelope = z.strictObject({
   deliveryKey: z.string().trim().min(1).max(256),
   payload: z.record(z.string(), z.unknown()),
@@ -128,10 +124,10 @@ async function settled(ctx: Workspace, turnId: string, key: string) {
   const cache = await space.promptCache(memorySessionId);
   const compactFirst =
     cache !== null && Date.now() - cache.completedAtMs >= (cache.ttlMs ?? ctx.memoryIdleMs);
-  const prompt = protect(ctx, turnId, turn.prompt).slice(0, 32_000);
+  const prompt = turn.prompt.slice(0, 32_000);
   const data = {
     user: prompt,
-    assistant: protect(ctx, turnId, turn.text).slice(0, 32_000 - prompt.length),
+    assistant: turn.text.slice(0, 32_000 - prompt.length),
   };
   await space.submit({
     sessionId: memorySessionId,
@@ -167,9 +163,6 @@ async function deliver(
   { deliveryKey, payload }: z.infer<typeof envelope>,
 ) {
   const { userId, db, botId } = ctx;
-  function visible(text: string) {
-    if (protect(ctx, grant.turnId!, text) !== text) fail("invalid_request");
-  }
   async function once(
     identity: unknown,
     prepare: (key: string) => Promise<(() => void) | undefined>,
@@ -203,7 +196,6 @@ async function deliver(
       return;
     case "decision": {
       const { blockId, title, options } = parse(schemas.decision, payload);
-      visible(JSON.stringify({ blockId, title, options }));
       return once(
         [grant.turnId, blockId],
         async () => () =>
@@ -213,7 +205,6 @@ async function deliver(
     }
     case "notification": {
       const notice = parse(schemas.notification, payload);
-      visible(notice.title);
       return once(
         notice.eventId,
         async () => () => notify(db, { ...notice, userId, botId }),
@@ -222,7 +213,6 @@ async function deliver(
     }
     case "artifact": {
       const { path, mime } = parse(schemas.artifact, payload);
-      visible(path.split("/").at(-1)!);
       await once(
         [grant.turnId, path, mime],
         () => registerArtifact(ctx, grant.turnId!, path, mime),

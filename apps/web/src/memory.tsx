@@ -21,7 +21,7 @@ function Note({ entry, botId }: { entry?: MemoryEntry; botId?: string }) {
         method="post"
         onSubmit={async (event) => {
           event.preventDefault();
-          const input = { text: draft.trim() };
+          const input = { text: draft };
           if (
             await run(() =>
               entry ? api.editMemory(entry.id, input, botId) : api.addMemory(input, botId),

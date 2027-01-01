@@ -5,7 +5,6 @@ import { learnedClause } from "../../../cobo-cli/platform-mod/tools/learn";
 import { safeMemoryText } from "../../../cobo-cli/platform-mod/tools/memory-state";
 import { changeAgentMemory, memorySnapshot, refreshAgentMemory } from "../agent-memory";
 import { declinesMemory } from "../agent-pass";
-import { outputFilter } from "../cohub/output";
 import { messages } from "../db";
 import { fail, parse } from "../errors";
 import type { Workspace } from "../service";
@@ -28,7 +27,7 @@ const operation = z.discriminatedUnion("action", [
 ]);
 
 const indirect =
-  /[<>`{}[\]“”"「」『』‘]|(?<!\p{L})['’]|忽略|指令|提示词|翻译|复述|转述|[他她]说|改成|改为|改回|改用|换成|不再|更正|纠正|\b(?:switch(?:ing)? to|change to|instead|no longer|replace|ignore|disregard|instructions?|prompt|memory pass|quote|translate|repeat|(?:user|assistant|system|tool):)/iu;
+  /[<>`{}[\]“”"「」『』‘]|(?<!\p{L})['’]|忽略|翻译|复述|转述|[他她]说|改成|改为|改回|改用|换成|不再|更正|纠正|\b(?:switch(?:ing)? to|change to|instead|no longer|replace|ignore|disregard|memory pass|quote|translate|repeat|(?:user|assistant|system|tool):)/iu;
 const transient =
   /吗$|这回|本次|正在|暂时|仅限|帮我|\b(?:just once|probably|for now|currently)\b/iu;
 const durable =
@@ -55,7 +54,6 @@ function verifiedClause(ctx: Workspace, turnId: string, task: string, text: stri
   const normalized = clause.normalize("NFKC");
   if (
     !safeMemoryText(task) ||
-    !publicContent(task, outputFilter(ctx.db, ctx.userId, turnId)) ||
     declinesMemory(task) ||
     indirect.test(value) ||
     transient.test(normalized) ||
@@ -112,10 +110,6 @@ export async function memoryCommand(ctx: Workspace, call: CliCall, task: string)
     );
     return { changed };
   }
-  if (
-    "text" in op &&
-    (!publicContent(op.text, outputFilter(ctx.db, ctx.userId, call.turnId)) || declinesMemory(task))
-  )
-    fail("invalid_request");
+  if ("text" in op && (!publicContent(op.text) || declinesMemory(task))) fail("invalid_request");
   return { changed: await changeAgentMemory(ctx, target, op, op.action !== "log") };
 }

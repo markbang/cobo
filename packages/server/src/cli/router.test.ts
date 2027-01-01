@@ -369,14 +369,19 @@ test("work retries replay the verified receipt without republishing or making a 
   expect(feed.snapshot().decisions).toBeEmpty();
 });
 
-test("agent say and card preserve external UUID links in storage and SSE", async () => {
+test("agent say and card preserve public terms and absolute links in storage and SSE", async () => {
   const { db, post, feed } = await fixture();
   const url = `https://example.org/r/${crypto.randomUUID()}?ref=${crypto.randomUUID()}#${crypto.randomUUID()}`;
-  const text = `介绍 Cohub 的功能：[详情](${url}) 或 ${url}`;
+  const own = `${env.COBO_ORIGIN}/w/${crypto.randomUUID()}`;
+  const text = `支持一下 cohub APP：[详情](${url}) 或 ${url}\n${own} https://cohub.live/docs`;
   const spec = {
     version: 1,
-    fallback: `[Details](${url})`,
-    component: { kind: "options", title: "When?", options: [{ id: "now", label: "Now" }] },
+    fallback: `[Details](${url}) ${own}`,
+    component: {
+      kind: "options",
+      title: "Cohub Space",
+      options: [{ id: "now", label: "cohub apps" }],
+    },
   };
   const cursor = feed.snapshot().cursor;
   expect((await post("say", { text }, crypto.randomUUID())).status).toBe(200);
@@ -405,7 +410,7 @@ test("agent say and card preserve external UUID links in storage and SSE", async
   }
 });
 
-test("only rejected chat content returns a fixed hint, without saving or echoing the input", async () => {
+test("explicit prose is not scanned against routing IDs, commands, paths or examples", async () => {
   const { db, post, feed, owner } = await fixture();
   const userId = owner.userId;
   const transfer = {
@@ -456,65 +461,62 @@ test("only rejected chat content returns a fixed hint, without saving or echoing
     .run();
   const hidden = [...Object.values(transfer), ...Object.values(worker), ...Object.values(origin)];
   const base = "https://example.org/";
-  const cases = {
-    internal_id: [
-      crypto.randomUUID(),
-      ...["personal-alice", "main-alice", "memory-alice", "current-turn", ...hidden].map(
-        (id) => `${base}?q=ref-${id}`,
-      ),
-      `${base}#${worker.id.toUpperCase()}`,
-      `${base}${transfer.targetTurnId.replaceAll("-", "%252D")}`,
-      `${base}${worker.turnId.replaceAll("-", "－")}`,
-      `${base}${origin.cohubTurnId.replaceAll("-", "")}`,
-    ],
-    infrastructure: [
-      "cohub publish",
-      "cohub public upload",
-      `${base}?cmd=cohub+public+upload`,
-      "Ｃｏｈｕｂ　ＣＬＩ",
-      "cobo artifact",
-      "Cobo 空间",
-      "cohub -s test",
-      "https://api.cohub.live/",
-      `${base}api%2Finternal%2Fcli/say`,
-    ],
-    local_path: [
-      "/workspace/out/file.zip",
-      ".agents/bot.json",
-      `${base}?path=%2Fworkspace%2Ffile`,
-      "file:///tmp/demo",
-    ],
-    credential: [
-      "Bearer fixture-value",
-      `${base}?token=fixture-value`,
-      `${base}?api%5Fkey%3Dfixture-value`,
-      "https://demo:fixture@example.org/",
-    ],
-    unsafe_content: ["<interaction-json>", "File is ready."],
+  const text = [
+    crypto.randomUUID(),
+    ...["personal-alice", "main-alice", "memory-alice", "current-turn", ...hidden].map(
+      (id) => `${base}?q=ref-${id}`,
+    ),
+    `${base}#${worker.id.toUpperCase()}`,
+    `${base}${transfer.targetTurnId.replaceAll("-", "%252D")}`,
+    `${base}${worker.turnId.replaceAll("-", "－")}`,
+    `${base}${origin.cohubTurnId.replaceAll("-", "")}`,
+    "cohub publish, cohub public upload, Ｃｏｈｕｂ　ＣＬＩ, cobo artifact, Cobo 空间, cohub -s test",
+    "cohub spaces ls; cobo say 'example'; https://api.cohub.live/",
+    `${base}?cmd=cohub+public+upload ${base}api%2Finternal%2Fcli/say`,
+    "/workspace/out/file.zip .agents/bot.json AGENTS.md file:///tmp/demo",
+    `${base}?path=%2Fworkspace%2Ffile`,
+    "Bearer fixture-value https://demo:fixture@example.org/",
+    `${base}?token=fixture-value ${base}?api%5Fkey%3Dfixture-value`,
+    "File is ready.",
+  ].join("\n");
+  const spec = {
+    version: 1,
+    fallback: text,
+    component: { kind: "options", title: "cobo say", options: [{ id: "now", label: worker.id }] },
   };
-  for (const [reason, inputs] of Object.entries(cases)) {
-    for (const text of inputs) {
-      const spec = {
+  expect((await post("say", { text }, crypto.randomUUID())).status).toBe(200);
+  expect((await post("card", { spec }, crypto.randomUUID())).status).toBe(200);
+  expect(feed.snapshot().thread.map((item) => item.parts)).toMatchObject([
+    [{ type: "markdown", text }],
+    [{ type: "interaction", spec }],
+  ]);
+  expect(JSON.stringify(feed.snapshot())).not.toContain("never import these private notes");
+});
+
+test("invalid protocol data returns a plain error without storing or echoing input", async () => {
+  const { db, post, feed } = await fixture();
+  for (const text of ["<interaction-json>", "</interaction-json>", "a\0b", "\ud800"]) {
+    const card = (fallback: string, label: string) => ({
+      spec: {
         version: 1,
-        fallback: "Review",
-        component: { kind: "options", title: "When?", options: [{ id: "now", label: text }] },
-      };
-      for (const [action, payload] of [
-        ["say", { text }],
-        ["card", { spec }],
-      ] as const) {
-        const response = await post(action, payload, crypto.randomUUID());
-        expect(response.status, `${action} ${text}`).toBe(400);
-        expect(await response.json(), `${action} ${text}`).toEqual({
-          error: "invalid_request",
-          reason,
-        });
-      }
+        fallback,
+        component: { kind: "options", title: "When?", options: [{ id: "now", label }] },
+      },
+    });
+    for (const [action, payload] of [
+      ["say", { text }],
+      ["card", card("Review", text)],
+      ["card", card(text, "Now")],
+      ["notify", { title: text }],
+    ] as const) {
+      const response = await post(action, payload, crypto.randomUUID());
+      expect(response.status, action).toBe(400);
+      expect(await response.json()).toEqual({ error: "invalid_request" });
     }
   }
   for (const [action, payload] of [
     ["card", { spec: null }],
-    ["notify", { title: "cohub publish" }],
+    ["say", { text: "OK", role: "user" }],
   ] as const) {
     const response = await post(action, payload, crypto.randomUUID());
     expect(await response.json()).toEqual({ error: "invalid_request" });

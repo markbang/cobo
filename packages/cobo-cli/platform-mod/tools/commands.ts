@@ -8,7 +8,7 @@ const scope = "[--scope personal|shared]";
 const responsibilities =
   "State what the Bot owns in role and instructions. In antiJobs, say what it must not do and which Bot takes over (see cobo bot list).";
 const usage = {
-  say: "[TEXT]  Send Markdown to the user.",
+  say: "[TEXT]  Send Markdown to the user. Use cobo card for interactions and cobo artifact for private files.",
   card: `[JSON]  {"version":1,"fallback":"Markdown","component":{"kind":"decision","title":"Ship?","options":[{"id":"yes","label":"Yes"}]}}
     decision/options: title, options[{id,label}]; multi: 2–12 choices.
     comparison: 2–6 choices, each with benefit and tradeoff too.
@@ -97,6 +97,7 @@ export function help(args: string[]) {
   if (!selected.length) throw new CliError("unknown_command");
   return `Usage: cobo <command> [--help]
 Main chat only, except worker wake and platform hooks. Success: JSON; failure: stderr and nonzero exit.
+HTTP errors report callback_http_<status> without the response body.
 Quote TEXT or JSON as a single argument, omit it or use - to read UTF-8 stdin. Use -- before literal leading dashes.
 ${selected.map((name) => `  cobo ${name} ${usage[name]}`).join("\n")}`;
 }
@@ -124,7 +125,7 @@ function parse(name: Name, args: string[]) {
   }
 }
 
-async function input(value?: string) {
+async function input(name: Name, value?: string) {
   const maxBytes = 128 * 1024;
   if (value === undefined || value === "-") {
     if (process.stdin.isTTY) throw new CliError("missing_input");
@@ -136,9 +137,8 @@ async function input(value?: string) {
       chunks.push(chunk);
     }
     try {
-      value = new TextDecoder("utf-8", { fatal: true })
-        .decode(Buffer.concat(chunks))
-        .replace(/\r?\n$/, "");
+      value = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks));
+      if (name === "memory learn" || name === "memory log") value = value.replace(/\r?\n$/, "");
     } catch {
       throw new CliError("invalid_utf8");
     }
@@ -213,7 +213,7 @@ export async function command(args: string[]): Promise<Call> {
     if (!value?.trim()) throw new CliError("missing_argument");
     return value;
   };
-  const text = () => input(positionals.shift());
+  const text = () => input(name, positionals.shift());
   const object = async () => {
     const data = json(await text());
     if (!data || typeof data !== "object" || Array.isArray(data))

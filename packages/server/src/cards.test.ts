@@ -212,19 +212,32 @@ test("multi and edited brief are validated against their own blocks and persiste
   expect(persisted()).toEqual(second.decisions);
 });
 
-test("registered CLI decisions keep precedence; escaped private labels and truncated cards fall back", async () => {
+test("registered decisions keep precedence; decoded labels survive while malformed cards fall back", async () => {
   const { ctx, client, persisted, reject } = await fixture();
   registerDecision(ctx, "cli-turn", "b1", {
     kind: "decision",
     title: "Go?",
     options: [{ id: "yes", label: "Yes" }],
   });
-  const hidden = demo("多选").replace("Weather", "\\u002fworkspace/private.txt");
-  importReply(ctx, "cli-turn", demo("方案对比") + hidden + demo("确认简报").slice(0, -5));
+  const label = demo("多选").replace("Weather", "\\u002fworkspace/private.txt");
+  const malformed = demo("多选").replace("Weather", "bad\\u0000label");
+  importReply(
+    ctx,
+    "cli-turn",
+    demo("方案对比") + label + malformed + demo("确认简报").slice(0, -5),
+  );
   const state = await client.workbench();
-  expect(JSON.stringify(state)).not.toMatch(/private.txt|interaction-json/);
-  expect(state.thread[1].parts.every((part) => part.type === "markdown")).toBeTrue();
-  expect(state.decisions).toHaveLength(1);
+  expect(JSON.stringify(state)).not.toMatch(/bad\\u0000label|interaction-json/);
+  expect(state.thread[1].parts.map((part) => part.type)).toEqual([
+    "markdown",
+    "interaction",
+    "markdown",
+    "markdown",
+  ]);
+  expect(state.decisions).toHaveLength(2);
+  expect(state.decisions.find((card) => card.blockId === "b2")?.options.at(-1)?.label).toBe(
+    "/workspace/private.txt",
+  );
   const action = {
     type: "decision.resolve",
     messageId: state.thread[0].id,
@@ -234,5 +247,8 @@ test("registered CLI decisions keep precedence; escaped private labels and trunc
   await reject({ ...action, type: "comparison.choose" });
   await reject({ ...action, messageId: state.thread[1].id }, 404);
   await client.interact(action);
-  expect(persisted()).toMatchObject([{ status: "resolved", optionId: "yes" }]);
+  expect(persisted().find((card) => card.blockId === "b1")).toMatchObject({
+    status: "resolved",
+    optionId: "yes",
+  });
 });

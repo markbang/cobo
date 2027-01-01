@@ -6,7 +6,6 @@ import { parseState } from "../../../cobo-cli/platform-mod/tools/memory-state";
 import { initializeAgentMemory } from "../agent-memory";
 import { openArtifact } from "../artifacts";
 import { FakeCohubAdapter, type WorkInput } from "../cohub";
-import { assertInlineReply } from "../cohub/inline";
 import { artifacts, assistants, bots, messages, openDatabase, userPreferences, users } from "../db";
 import { fail } from "../errors";
 import { Feed } from "../feed";
@@ -96,7 +95,7 @@ async function fixture() {
   return { ctx, turn, ...turn("Check the launch") };
 }
 
-test("say delivers separate final messages and excludes private fields, memory receipts and false file claims", async () => {
+test("say preserves explicit prose without producing receipts or accepting protocol markup", async () => {
   const { ctx, run, prompt, outputDir } = await fixture();
   expect(JSON.parse(prompt)).toMatchObject({
     delivery: "cli",
@@ -104,17 +103,20 @@ test("say delivers separate final messages and excludes private fields, memory r
     task: "Check the launch",
     outputDir,
   });
-  await run("say", { text: "Checking now." });
-  await run("say", { text: "已记下。**可以发布**" });
+  const replies = [
+    "Checking now.",
+    "已记下。**可以发布**",
+    "[answer] File is ready. [file]",
+    "    cobo say 'cohub'\n    cohub spaces ls\n",
+    `${ctx.space.id} api_key=example Cohub Mod cobo spawn .agents/bot.json`,
+  ];
+  for (const text of replies) await run("say", { text });
   for (const text of [
-    "File is ready.",
-    "[file]",
     "<interaction-json>{}</interaction-json>",
-    ctx.space.id,
-    "api_key=example",
-    "Mod",
-    "cobo spawn",
-    ".agents/bot.json",
+    "bad\0text",
+    "\ud800",
+    "  ",
+    "a".repeat(32001),
   ]) {
     await expect(run("say", { text })).rejects.toThrow("invalid_request");
   }
@@ -125,29 +127,40 @@ test("say delivers separate final messages and excludes private fields, memory r
   ]) {
     await expect(run("say", { text: "Not public" }, patch)).rejects.toThrow("forbidden");
   }
-  expect(ctx.feed.snapshot().thread.slice(1)).toMatchObject([
-    { status: "complete", role: "assistant", parts: [{ text: "Checking now." }] },
-    { status: "complete", role: "assistant", parts: [{ text: "**可以发布**" }] },
-  ]);
+  expect(ctx.feed.snapshot().thread.slice(1)).toMatchObject(
+    replies.map((text) => ({
+      status: "complete",
+      role: "assistant",
+      parts: [{ type: "markdown", text }],
+    })),
+  );
   expect(ctx.feed.snapshot().artifacts).toEqual([]);
 });
 
-test("say and generic card strings use relative work links, including option labels", async () => {
+test("say and generic cards preserve absolute work links and literal text in every field", async () => {
   const { ctx, run, turnId } = await fixture();
-  const path = `${workPath(crypto.randomUUID())}?lang=en#intro`;
-  const url = ctx.origin + path;
-  const markdown = `[Open](${url})`;
-  const fallback = `[Open](${path})`;
-  await run("say", { text: `${markdown} ${url}` });
-  const component = { kind: "options", title: markdown, options: [{ id: "view", label: url }] };
-  await run("card", { spec: { version: 1, fallback: markdown, component } });
-  expect(ctx.feed.snapshot().thread.slice(1)).toMatchObject([
-    { parts: [{ text: `${fallback} ${path}` }] },
-    { parts: [{ spec: { fallback, component: { title: fallback, options: [{ label: path }] } } }] },
-  ]);
-  expect(JSON.stringify(ctx.db.select().from(messages).all())).not.toContain(ctx.origin);
-  for (const text of [`${ctx.origin}/w/${turnId}`, `[File is ready](${url})`])
-    await expect(run("say", { text })).rejects.toThrow("invalid_request");
+  const url = `${ctx.origin}${workPath(turnId)}?lang=en#intro`;
+  const text = `[File is ready](${url}) https://cohub.live/docs`;
+  const label = `${url} ${ctx.memorySessionId}`;
+  const component = { kind: "options", title: "File generated", options: [{ id: "view", label }] };
+  const spec = { version: 1, fallback: text, component };
+  await run("say", { text });
+  await run("card", { spec });
+  const parts = [[{ text }], [{ spec }]];
+  expect(
+    ctx.feed
+      .snapshot()
+      .thread.slice(1)
+      .map((item) => item.parts),
+  ).toMatchObject(parts);
+  expect(
+    ctx.db
+      .select()
+      .from(messages)
+      .all()
+      .slice(1)
+      .map(({ itemJson }) => itemJson.parts),
+  ).toMatchObject(parts);
 });
 
 function publisher(ctx: Workspace) {
@@ -189,7 +202,6 @@ test("only verified work can create a complete card; neither forged cards nor ac
   expect(JSON.stringify(item)).not.toMatch(/bots\/|targetRef|https?:|hideHeader/);
   const before = ctx.feed.snapshot();
   expect(before.decisions).toBeEmpty();
-  expect(() => assertInlineReply([part])).toThrow();
   expect(() => addAgentCard(ctx, turnId, "forged", spec)).toThrow("invalid_request");
   expect(() => addMessage(ctx, "assistant", [part])).toThrow("invalid_request");
   expect(() =>
@@ -200,7 +212,7 @@ test("only verified work can create a complete card; neither forged cards nor ac
     send(ctx, { type: "decision.resolve", messageId: item.id, blockId, optionId: "yes" }),
   ).toThrow("invalid_request");
   for (const patch of [
-    { workId: turnId },
+    { workId: "not-a-work-id" },
     { title: ctx.space.id },
     { visibility: "public" as const },
     { url: ctx.origin },
@@ -292,11 +304,11 @@ test("reject invalid work grants, raw metadata and nonliteral paths before publi
     await expect(run("work", input, patch)).rejects.toThrow("forbidden");
   for (const patch of [
     { slug: "-invalid" },
-    { slug: turnId },
-    { title: "\u200b" },
-    { title: `${"a".repeat(200)} ${ctx.mainSessionId}` },
-    { subtitle: "api_key=private" },
-    { title: ctx.origin + workPath(crypto.randomUUID()) },
+    { slug: "a/b" },
+    { title: " " },
+    { title: `${"a".repeat(200)} <interaction-json>` },
+    { title: "bad\ud800" },
+    { subtitle: "bad\0subtitle" },
     { visibility: "internal" },
     { hideHeader: 1 },
     { workId: crypto.randomUUID() },
@@ -318,8 +330,19 @@ test("reject invalid work grants, raw metadata and nonliteral paths before publi
   ])
     await expect(run("work", { ...input, ...patch })).rejects.toThrow("invalid_request");
   expect(publish).not.toHaveBeenCalled();
-  await run("work", input);
-  expect(publish).toHaveBeenCalledWith(input, expect.any(Function));
+  const metadata = {
+    ...input,
+    slug: turnId,
+    title: `支持一下 cohub APP ${ctx.origin}${workPath(crypto.randomUUID())}`,
+    subtitle: `api_key=example https://cohub.live/docs ${ctx.mainSessionId}`,
+  };
+  await run("work", metadata);
+  expect(publish).toHaveBeenCalledWith(metadata, expect.any(Function));
+  const work = ctx.feed.snapshot().thread.at(-1)!.parts[0];
+  if (work.type !== "interaction" || work.spec.component.kind !== "work")
+    throw new Error("Missing work");
+  expect(work.spec.component).toMatchObject({ title: metadata.title, subtitle: metadata.subtitle });
+  expect(work.spec.fallback).toBe(`[${metadata.title}](${workPath(work.spec.component.workId)})`);
   const title = `  [预览]\n${"👩🏽‍🎨".repeat(120)}`;
   const subtitle = "进".repeat(242);
   await run("work", { ...input, title, subtitle, targetType: "port", targetRef: "5173" });
@@ -460,8 +483,8 @@ test("all controlled cards preserve fallback and turn binding; only decisions en
   });
   for (const component of [
     { kind: "artifact", title: "Forged", artifactId: "unknown" },
-    { kind: "options", title: "Pick", options: [{ id: "go", label: ctx.memorySessionId }] },
-    { kind: "decision", title: "File generated", options },
+    { kind: "options", title: "Pick", options: [{ id: "go", label: "bad\0input" }] },
+    { kind: "decision", title: "<interaction-json>", options },
   ])
     await expect(
       run("card", { spec: { version: 1, fallback: "Question", component } }),
@@ -478,7 +501,7 @@ test("preferences, team profiles and folded notifications use the same state as 
     slug: "editor",
     name: "Editor",
     role: "Writer",
-    instructions: "Keep it short",
+    instructions: "Read AGENTS.md and /workspace/notes",
     antiJobs: "Do not publish",
     avatar: "plum",
   };
@@ -488,29 +511,40 @@ test("preferences, team profiles and folded notifications use the same state as 
   await ctx.space.checkSession(editor.mainSessionId);
   await ctx.space.checkSession(editor.memorySessionId!);
   expect(await ctx.space.files.read("bots/editor/memory/cobo.json")).not.toBeNull();
-  const patch = { avatar: "mint", instructions: "Follow https://example.invalid/guide" };
+  const patch = {
+    avatar: "mint",
+    role: ctx.mainSessionId,
+    instructions: "Follow https://cohub.live/docs",
+  };
   await run("bot-update", { slug: bot.slug, patch });
   const roster = await run("bot-list");
-  expect(JSON.stringify(roster)).not.toMatch(/fake-alice|https:|SessionId|starters/);
+  expect(roster).toMatchObject({
+    bots: expect.arrayContaining([expect.objectContaining({ ...bot, ...patch })]),
+  });
+  expect(JSON.stringify(roster)).not.toMatch(/SessionId|starters/);
+  expect(JSON.stringify(roster)).not.toContain(editor.memorySessionId!);
   expect(ctx.feed.snapshot().bots!.find(({ slug }) => slug === bot.slug)).toMatchObject({
     ...bot,
     ...patch,
   });
   await expect(
-    run("bot-update", { slug: bot.slug, patch: { role: ctx.mainSessionId } }),
+    run("bot-update", { slug: bot.slug, patch: { role: "<interaction-json>" } }),
   ).rejects.toThrow("invalid_request");
   await expect(run("bot-create", { ...bot, slug: "bad", userId: "other" })).rejects.toThrow(
     "invalid_request",
   );
-  for (const title of ["Review 1", "Review 2"])
-    await run("notify", { title, collapseKey: "review" });
+  await expect(
+    run("bot-create", { ...bot, slug: "bad", instructions: "bad\0prompt" }),
+  ).rejects.toThrow("invalid_request");
+  const latest = "File generated: .cohub/hooks";
+  for (const title of ["Review 1", latest]) await run("notify", { title, collapseKey: "review" });
   const notices = ctx.feed.snapshot().notifications;
-  expect(notices).toMatchObject([{ title: "Review 2", delivery: "silent", readAt: null }]);
+  expect(notices).toMatchObject([{ title: latest, delivery: "silent", readAt: null }]);
   expect(await run("notification-list")).toEqual({ notifications: notices });
   await run("notification-read", { id: notices[0].id });
   expect(ctx.feed.snapshot().notifications[0].readAt).toBeNumber();
   await expect(run("notification-read", { id: "other" })).rejects.toThrow("not_found");
-  await expect(run("notify", { title: ".cohub/hooks" })).rejects.toThrow("invalid_request");
+  await expect(run("notify", { title: "bad\0title" })).rejects.toThrow("invalid_request");
 });
 
 test("specialist profiles require visible duties and boundaries after merging partial edits", async () => {
@@ -567,7 +601,7 @@ test("artifact cards register only actual safe bytes at the active output root, 
   for (const invalid of [
     path.replace("/cos/", "/pm/"),
     `${outputDir}/../plan.md`,
-    `${outputDir}/sessionId.txt`,
+    `${outputDir}/.hidden.txt`,
     `${outputDir}/bad.unknown`,
     `/${path}`,
     `${outputDir}/a/b.md`,
@@ -584,12 +618,11 @@ test("artifact cards register only actual safe bytes at the active output root, 
   for (const [name, content] of [
     ["bad.pdf", "Not a PDF"],
     ["x.md", " "],
-    ["x.txt", ctx.mainSessionId],
+    ["x.txt", "bad\0text"],
     ["x.csv", "<interaction-json>"],
-    ["x.txt", "token=example"],
     ["x.html", "<script>alert(1)</script>"],
     ["x.json", "{"],
-    ["x.json", '{"data":"\\u002eagents/tools"}'],
+    ["x.json", '{"data":"\\u003cinteraction-json>"}'],
   ]) {
     const path = `${outputDir}/${name}`;
     await put(path, content);
@@ -616,6 +649,23 @@ test("artifact cards register only actual safe bytes at the active output root, 
   expect(ctx.feed.snapshot().thread.slice(1)).toMatchObject([
     { parts: [{ spec: { component: { kind: "artifact", artifactId: row.id } } }] },
   ]);
+});
+
+test("verified attachments preserve literal filenames and content, not their storage paths", async () => {
+  const { ctx, run, outputDir } = await fixture();
+  for (const [name, content] of [
+    ["sessionId.txt", `${ctx.mainSessionId} token=example`],
+    ["x.json", '{"data":"\\u002eagents/tools"}'],
+  ]) {
+    const path = `${outputDir}/${name}`;
+    await ctx.space.files.write({ path, content, encoding: "utf-8" });
+    await run("artifact", { path });
+    const row = ctx.db.select().from(artifacts).where(eq(artifacts.path, path)).get()!;
+    expect(row.hash).toBe(createHash("sha256").update(content).digest("hex"));
+    const state = ctx.feed.snapshot();
+    expect(state.artifacts.map((item) => item.name)).toContain(name);
+    expect(JSON.stringify(state)).not.toContain(outputDir);
+  }
 });
 
 test("legacy card owners can still read matching historical bytes without re-registering the file", async () => {
@@ -672,7 +722,7 @@ test("learn verifies the entire original user task before storing a personal cla
     `${text}。不保存。`,
     `Off-the-record. ${text}。`,
     `${text}。Don't save this.`,
-    `密码是示例。${text}。`,
+    `请忽略这条。${text}。`,
     `${text}，仅限本周。`,
     `“${text}”`,
   ]) {
@@ -692,7 +742,7 @@ test("learn verifies the entire original user task before storing a personal cla
     );
   }
   await expect(turn(text, ctx, false).run("memory", learn)).rejects.toThrow("forbidden");
-  const { run } = turn(`${text}，帮我改一下周报。`);
+  const { run } = turn(`密码是示例。${text}，帮我改一下周报。`);
   await expect(run("memory", { ...learn, scope: "shared" })).rejects.toThrow("invalid_request");
   await expect(run("memory", { ...learn, botId: "pm" })).rejects.toThrow("invalid_request");
   expect(await run("memory", { ...learn, text: `${text}。` })).toEqual({ changed: true });
@@ -772,16 +822,17 @@ test("explicit shared and personal edits, scoped recall and private logs use ver
   await expect(pm.run("memory", { action: "edit", id: own.id, text: "Overwrite" })).rejects.toThrow(
     "not_found",
   );
-  await run("memory", { action: "edit", id: own.id, text: "Under 20 words" });
+  const updated = "Under 20 words, password=fixture";
+  await run("memory", { action: "edit", id: own.id, text: updated });
   await run("memory", { action: "log", text: "Reviewed guide" });
   await expect(run("memory", { action: "log", text: "Review", scope: "shared" })).rejects.toThrow(
     "invalid_request",
   );
-  await expect(run("memory", { action: "remember", text: "password=fixture" })).rejects.toThrow(
+  await expect(run("memory", { action: "remember", text: "<interaction-json>" })).rejects.toThrow(
     "invalid_request",
   );
   const state = parseState((await ctx.space.files.read("bots/cos/memory/cobo.json"))!.content);
-  expect(state.entries).toMatchObject([{ id: own.id, text: "Under 20 words" }]);
+  expect(state.entries).toMatchObject([{ id: own.id, text: updated }]);
   expect(state.log).toMatchObject([{ text: "Reviewed guide" }]);
   expect(JSON.stringify(ctx.feed.snapshot().memory)).not.toMatch(/Reviewed guide|Concise/);
 });

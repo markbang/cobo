@@ -157,7 +157,7 @@ export async function automationCommand(ctx: Workspace, call: CliCall): Promise<
       parse(z.strictObject({}), payload);
       return { loops: ctx.feed.snapshot().loops.filter((loop) => loop.botId === ctx.botId) };
     case "loop-create":
-      return { id: await createLoop(ctx, parse(CreateLoop, payload), turnId) };
+      return { id: await createLoop(ctx, parse(CreateLoop, payload)) };
     case "loop-update": {
       const { id, enabled } = parse(UpdateLoop.extend(target.shape), payload);
       await updateLoop(ctx, id, enabled);

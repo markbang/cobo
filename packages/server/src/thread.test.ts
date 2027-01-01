@@ -88,7 +88,11 @@ test.each([0, 2])(
     const { ctx, feed, space, jobs, pass, rows } = await fixture();
     const accept = Promise.withResolvers<void>();
     const submitted = Promise.withResolvers<void>();
-    const tasks = ["I like short answers", "Use /workspace/notes", "Choose Friday"];
+    const tasks = [
+      '支持一下 cohub APP，"cohub spaces ls"\nCohub Session: https://cohub.live/docs',
+      `Use /workspace/.agents/AGENTS.md and cobo say; Bearer example; ${ctx.mainSessionId} ${crypto.randomUUID()}`,
+      "Choose Friday",
+    ];
     const finish = tasks.map(() => Promise.withResolvers<void>());
     const requests: Prompt[] = [];
     space.stream = async function* (input) {
@@ -124,7 +128,7 @@ test.each([0, 2])(
     expect(() => send(forBot(ctx, "pm"), action)).toThrow("not_found");
     expect(third.decisions[0].status).toBe("resolved");
     expect(third.thread.slice(1)).toMatchObject(
-      [tasks[0], "Use [private]", tasks[2]].map((text) => ({
+      tasks.map((text) => ({
         status: "streaming",
         parts: [{ text }],
       })),
@@ -156,7 +160,7 @@ test.each([0, 2])(
     await next();
     for (const count of [1, 2, 3]) {
       const event = await next();
-      expect(event).not.toContain("/workspace");
+      expect(event).not.toMatch(/private reasoning|cohubSessionId|cohubTurnId|outputDir/);
       expect(JSON.parse(event.split("data: ")[1]).snapshot.thread).toEqual(
         third.thread.slice(0, count + 1),
       );
@@ -174,10 +178,28 @@ test.each([0, 2])(
     expect(new Feed(ctx.db, ctx.userId, "agent").snapshot().thread).toEqual(
       third.thread.map((item) => ({ ...item, status: "complete" })),
     );
-    expect(JSON.stringify(rows())).not.toMatch(/private reasoning|\/workspace/);
+    expect(rows().map(({ itemJson }) => itemJson.parts)).toEqual(
+      tasks.map((text) => [{ type: "markdown", text }]),
+    );
+    expect(JSON.stringify(rows())).not.toContain("private reasoning");
     await events.cancel();
   },
 );
+
+test("invalid user protocol fails before storage, publication or native submission", async () => {
+  const { ctx, feed, jobs, rows } = await fixture();
+  const initial = feed.snapshot();
+  for (const text of [
+    "hello\0world",
+    "\ud800",
+    "<Interaction-JSON>{}</interaction-json>",
+    "</interaction-json>",
+  ])
+    expect(() => send(ctx, text)).toThrow("invalid_request");
+  expect(rows()).toBeEmpty();
+  expect(jobs).toBeEmpty();
+  expect(feed.snapshot()).toEqual(initial);
+});
 
 test("two verified continuations can settle before the final prompt is accepted", async () => {
   const { ctx, space, jobs, pass, rows, memoryRequests } = await fixture();

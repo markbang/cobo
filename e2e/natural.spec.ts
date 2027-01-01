@@ -52,7 +52,7 @@ agentTest(
         { type: "interaction", spec: { component: { kind: "artifact", title: name } } },
       ]);
       const paths = await readdir(workspace, { recursive: true, withFileTypes: true });
-      expect(paths.filter((entry) => entry.isFile())).toHaveLength(initialFiles.length + count);
+      expect(paths.filter((entry) => entry.isFile())).toHaveLength(installedFiles.length + count);
       const file = paths.find((entry) => entry.name === name)!;
       const bytes = Buffer.from(content);
       expect(await readFile(join(file.parentPath, name))).toEqual(bytes);
@@ -113,7 +113,12 @@ agentTest(
       ...second.thread.slice(1),
     ]);
     await expect(links).toHaveCount(0);
-    expect(await workspaceFiles()).toEqual(initialFiles);
+    const system = ".agents/SYSTEM.md";
+    const installedFiles = [join(workspace, system), ...initialFiles];
+    expect(await workspaceFiles()).toEqual(installedFiles);
+    expect(await readFile(join(workspace, system))).toEqual(
+      await readFile(join("packages/cobo-cli/platform-mod", system)),
+    );
 
     async function askAfterFile({ task, answer }: typeof thanks, count: number) {
       const previous = await readdir(workspace, { recursive: true });

@@ -229,7 +229,7 @@ test("agent upgrades both existing chats once, resumes partial setup and support
   expect(files.has("bots/writer/memory/cobo.json")).toBeTrue();
 });
 
-test("agent panel enforces origin, scope and sensitive filters; MVCC retries preserve writes, verify forget and reject stale changes", async () => {
+test("agent panel enforces origin, scope and protocol; MVCC retries preserve writes, verify forget and reject stale changes", async () => {
   const { app, api, sessions, writes, faults, files, service, principal } = fixture();
   for (const source of ["", "https://elsewhere.invalid"]) {
     const res = await app.request("/api/memory", { method: "POST", headers: { origin: source } });
@@ -238,12 +238,19 @@ test("agent panel enforces origin, scope and sensitive filters; MVCC retries pre
   expect(sessions).toBeEmpty();
   await api.workbench();
   for (const text of [
-    "my password is 123",
-    "原始卡号 4111111111111111",
-    "original-cos",
-    "bots/pm/memory/cobo.json",
+    "  \t\n",
+    "bad\0note",
+    "bad\ud800",
+    "<interaction-json>",
+    "</INTERACTION-JSON>",
   ]) {
-    await expect(api.addMemory({ text })).rejects.toMatchObject({ status: 400 });
+    await expect(api.addMemory({ text })).rejects.toMatchObject({ code: "invalid_request" });
+    const response = await app.request("/api/memory", {
+      method: "POST",
+      headers: { origin, "content-type": "application/json" },
+      body: JSON.stringify({ text }),
+    });
+    expect(response.status).toBe(400);
   }
   await expect(api.addMemory({ text: "Try" }, "unknown")).rejects.toMatchObject({ status: 404 });
   expect(writes).toHaveLength(3);
@@ -271,27 +278,71 @@ test("agent panel enforces origin, scope and sensitive filters; MVCC retries pre
   expect((await api.workbench()).memory).toEqual([memory[0]]);
 });
 
-test("memory accepts product UUIDs without disclosing real bindings or UUIDs in note text", async () => {
+test("manual memory survives SDK, file, feed and restart as supplied without adding runtime fields", async () => {
+  const { api, files, start, service, principal } = fixture();
+  const id = "11111111-2222-4333-8444-555555555555";
+  const text = `    支持一下 cohub APP，cohub spaces ls，cobo say，Bearer example，密码示例\n/workspace/.agents/AGENTS.md original-cos\nhttps://s-${id}-3000.cohub.live/w/${id}\n`;
+  const snapshot = await api.addMemory({ text }, "pm");
+  expect(snapshot.memory).toEqual([
+    { id: expect.any(String), botId: "pm", text, updatedAt: expect.any(Number) },
+  ]);
+  expect(parseState(files.get(pm)!.content).entries[0].text).toBe(text);
+  await service.run(principal, (ctx) => {
+    expect(coreMemory(forBot(ctx, "pm")).personal).toEqual([text]);
+    expect(coreMemory(ctx).personal).toEqual([]);
+  });
+  expect((await start().api.workbench()).memory).toEqual(snapshot.memory);
+  expect(JSON.stringify(snapshot)).not.toMatch(
+    /original-space|original-pm|new-session-|cohubTurnId/,
+  );
+});
+
+test("legacy interaction examples stay readable alongside valid notes but never enter agent prompts", async () => {
+  const { api, service, principal, set, files } = fixture();
+  const text = '<interaction-json>{"fallback":"Example"}</interaction-json>';
+  const entries = [
+    { id: "example", text, updatedAt: 1 },
+    { id: "style", text: "Use lists", updatedAt: 2 },
+  ];
+  const old = set(
+    shared,
+    JSON.stringify({ ...emptyMemory(), entries, log: [{ text, updatedAt: 3 }] }),
+  );
+  const snapshot = await api.workbench();
+  expect(snapshot.memory).toEqual(entries);
+  expect(snapshot.memoryUnavailable).toBeUndefined();
+  expect(snapshot.thread).toEqual([item]);
+  await service.run(principal, async (ctx) => {
+    expect(coreMemory(ctx).shared).toEqual(["Use lists"]);
+    await expect(
+      changeAgentMemory(ctx, undefined, { action: "remember", text }, true),
+    ).rejects.toThrow("invalid_request");
+  });
+  expect(files.get(shared)).toEqual(old);
+  expect((await api.addMemory({ text: "New note" })).memory.slice(0, 2)).toEqual(entries);
+});
+
+test("memory entries are projected by scope and schema, not by UUID or binding matches", async () => {
   const { api, db, set, files, writes } = fixture();
   const product = crypto.randomUUID();
   const privateId = crypto.randomUUID();
   const uuidInText = "38aecfea-bfb3-40ff-aa0b-ccd00fabcd9b";
   db.update(messages).set({ cohubTurnId: privateId }).run();
+  const entries = [
+    { id: product, text: "Morning meetings", updatedAt: 1 },
+    { id: privateId, text: "Turn example", updatedAt: 2 },
+    { id: "original-pm", text: "Bot example", updatedAt: 3 },
+    { id: "uuid", text: uuidInText, updatedAt: 4 },
+  ];
   const original = set(
     shared,
-    JSON.stringify({
-      ...emptyMemory(),
-      entries: [
-        { id: product, text: "Morning meetings", updatedAt: 1 },
-        { id: privateId, text: "Hidden turn", updatedAt: 2 },
-        { id: "original-pm", text: "Hidden bot", updatedAt: 3 },
-        { id: "uuid", text: uuidInText, updatedAt: 4 },
-      ],
-    }),
+    JSON.stringify({ ...emptyMemory(), entries, log: [{ text: "Hidden log", updatedAt: 5 }] }),
   );
   const snapshot = await api.workbench();
-  expect(snapshot.memory).toEqual([{ id: product, text: "Morning meetings", updatedAt: 1 }]);
-  await expect(api.addMemory({ text: uuidInText })).rejects.toMatchObject({ status: 400 });
+  expect(snapshot.memory).toEqual(entries);
+  await expect(api.addMemory({ text: "<interaction-json>" })).rejects.toMatchObject({
+    code: "invalid_request",
+  });
   expect(files.get(shared)).toEqual(original);
   const broken = set(shared, "{incomplete");
   expect(await api.workbench()).toMatchObject({

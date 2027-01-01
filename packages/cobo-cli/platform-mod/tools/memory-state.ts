@@ -18,22 +18,19 @@ const maxLog = 80;
 const normalized = (text: string) =>
   text.normalize("NFKC").toLowerCase().replace(/\s+/gu, " ").trim();
 const digest = (text: string) => createHash("sha256").update(normalized(text)).digest("hex");
-const credentials =
-  /password|passwd|passphrase|passcode|\b(?:pwd|otp|pin|cvv|cvc)\b|secret|token|bearer|authorization|api[ _-]?key|access[ _-]?key|private[ _-]?key|cookie|密码|密钥|口令|令牌|验证码|银行卡|信用卡|卡号|凭据|凭证/iu;
-const opaque =
-  /\b(?:sk[-_]|gh[pousr]_|github_pat_|xox[baprs]-)[\w-]{6,}|\b(?:akia|asia)[a-z0-9]{16}\b|eyj[\w-]+\.[\w-]+\.|:\/\/[^\s/]+:[^\s/]+@/iu;
+
+function storedMemoryText(text: string): boolean {
+  return (
+    typeof text === "string" &&
+    text.length <= 8192 &&
+    text.trim().length > 0 &&
+    text.isWellFormed() &&
+    !text.includes("\0")
+  );
+}
 
 export function safeMemoryText(text: string): boolean {
-  if (typeof text !== "string" || text.length > 8192 || !text.isWellFormed()) return false;
-  const value = normalized(text);
-  return (
-    !!value &&
-    !/[\p{Cc}\p{Cf}]/u.test(value) &&
-    !credentials.test(value) &&
-    !opaque.test(value) &&
-    !value.match(/[a-z0-9_+/=-]{40,}/gu)?.some((part) => /\d/.test(part)) &&
-    !/(?:\d[ -]*){13}/u.test(value)
-  );
+  return storedMemoryText(text) && !/<\/?interaction-json/iu.test(text);
 }
 
 export function emptyMemory(): MemoryState {
@@ -50,11 +47,7 @@ function keys(value: unknown, allowed: string[]) {
 }
 
 function validId(id: unknown): id is string {
-  return (
-    typeof id === "string" &&
-    (/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(id) ||
-      (/^[A-Za-z0-9_-]{1,128}$/.test(id) && safeMemoryText(id)))
-  );
+  return typeof id === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(id);
 }
 
 function validNote(note: Note, log: boolean) {
@@ -62,7 +55,7 @@ function validNote(note: Note, log: boolean) {
     keys(note, log ? ["text", "updatedAt"] : ["id", "text", "updatedAt"]) &&
     Number.isSafeInteger(note.updatedAt) &&
     note.updatedAt >= 0 &&
-    safeMemoryText(note.text) &&
+    storedMemoryText(note.text) &&
     (!log || (note.text.length <= 320 && !/[\r\n]/.test(note.text)))
   );
 }
@@ -131,7 +124,7 @@ export function changeMemory(current: MemoryState, op: MemoryOp, explicit = fals
     if (text !== undefined) throw new Error("invalid_operation");
   } else {
     if (text === undefined || !safeMemoryText(text)) throw new Error("unsafe_memory_text");
-    const note = { text: text.trim(), updatedAt: Date.now() };
+    const note = { text, updatedAt: Date.now() };
     const hash = digest(note.text);
     if (action === "log") {
       if (!validNote(note, true)) throw new Error("invalid_log");
@@ -149,6 +142,10 @@ export function changeMemory(current: MemoryState, op: MemoryOp, explicit = fals
         return current;
     }
     const duplicate = entries.find((entry) => digest(entry.text) === hash);
+    if (duplicate && duplicate === old && explicit && action === "edit" && old.text !== text) {
+      next.entries = entries.map((entry) => (entry === old ? { ...entry, ...note } : entry));
+      return validate(next);
+    }
     if (duplicate && (!old || duplicate === old)) return current;
     if (duplicate || (action === "remember" && old)) throw new Error("conflicting_memory");
     if (forgotten.includes(hash)) {

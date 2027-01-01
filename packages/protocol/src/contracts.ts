@@ -82,7 +82,15 @@ const line = z
   .trim()
   .min(1)
   .regex(/^[^\r\n\u2028\u2029]+$/);
-const instructions = z.string().trim().min(1).max(4000);
+// Historical plain text may quote protocol tags. Only new submissions reserve them.
+const storedText = (limit: number) =>
+  z
+    .string()
+    .max(limit)
+    .refine((text) => !!text.trim() && text.isWellFormed() && !text.includes("\0"));
+const bodyText = (limit: number) =>
+  storedText(limit).refine((text) => !/<\/?interaction-json/iu.test(text));
+const instructions = bodyText(4000);
 export const CreateBot = z.strictObject({
   slug: BotId,
   name: line.max(48),
@@ -97,6 +105,8 @@ export const UpdateBot = CreateBot.omit({ slug: true })
   .refine((patch) => Object.values(patch).some((value) => value !== undefined));
 export type UpdateBot = z.infer<typeof UpdateBot>;
 export const BotProfile = CreateBot.extend({
+  instructions: storedText(4000),
+  antiJobs: storedText(4000),
   isPrimary: z.boolean(),
   starters: z.array(z.string().trim().min(1)).max(4),
   status: z.enum(["thinking", "working", "waiting", "done", "error"]),
@@ -109,9 +119,9 @@ export const BotHandoff = z
     id: ProductId,
     fromBotId: BotId,
     toBotId: BotId,
-    goal: z.string().trim().min(1).max(500).refine(cardText),
+    goal: bodyText(500),
     status: z.enum(["running", "completed", "failed"]),
-    report: z.string().trim().min(1).max(2000).refine(cardText).nullable(),
+    report: bodyText(2000).nullable(),
     artifactIds: z
       .array(ProductId)
       .max(12)
@@ -145,7 +155,7 @@ const workCardLabel = (limit: number) =>
     .string()
     .min(1)
     .refine(cardText)
-    .refine((text) => text === workLabel(text, limit) && !/https?:\/\//i.test(text));
+    .refine((text) => text.isWellFormed() && text === workLabel(text, limit));
 export const WorkCard = z.strictObject({
   kind: z.literal("work"),
   workId,
@@ -265,7 +275,7 @@ export const ThreadItem = z
   );
 export type ThreadItem = z.infer<typeof ThreadItem>;
 export const SendMessage = z.strictObject({
-  text: z.string().trim().min(1).max(32000),
+  text: bodyText(32000),
   botId: BotId.optional(),
 });
 export type SendMessage = z.infer<typeof SendMessage>;
@@ -280,7 +290,7 @@ export const NotificationItem = z.strictObject({
 });
 export type NotificationItem = z.infer<typeof NotificationItem>;
 
-export const SaveMemory = z.strictObject({ text: z.string().trim().min(1).max(8192) });
+export const SaveMemory = z.strictObject({ text: bodyText(8192) });
 export type SaveMemory = z.infer<typeof SaveMemory>;
 export const MemoryEntry = SaveMemory.extend({
   id: ProductId,
@@ -348,7 +358,7 @@ export const WorkbenchSnapshot = z.strictObject({
   thread: z.array(ThreadItem),
   decisions: z.array(DecisionCard),
   notifications: z.array(NotificationItem),
-  memory: z.array(MemoryEntry),
+  memory: z.array(MemoryEntry.extend({ text: storedText(8192) })),
   memoryUnavailable: z.array(z.union([z.literal("shared"), BotId])).optional(),
   loops: z.array(LoopSpec),
   artifacts: z.array(ArtifactRef),

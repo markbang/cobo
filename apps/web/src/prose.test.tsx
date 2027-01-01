@@ -94,16 +94,40 @@ test("inline handoff text only activates the work among inert destinations", () 
   expect(html).not.toMatch(/\/api\/help|javascript:|data:|vbscript:/);
 });
 
-test("work links require a literal path and the exact site, without making private routes clickable", () => {
+test("absolute links retain their origins; only local work routes require a literal work path", () => {
   const location = Object.getOwnPropertyDescriptor(globalThis, "location");
-  const origin = "https://app.example.org";
+  const origin = `https://s-${id}-3000.example.org`;
   Object.defineProperty(globalThis, "location", { configurable: true, value: new URL(origin) });
   try {
     const wiki = "https://en.wikipedia.org/w/index.php?title=World_Wide_Web";
     const docs = `https://docs.example.org/w/document/${id}?ref=${id}`;
-    const text = `[查看](${origin}${work}) （${origin}${named}） ${source} [Wiki](${wiki}) ${docs}.`;
-    const html = renderToStaticMarkup(<Prose text={text} />);
-    for (const url of [work, named, source, wiki, docs]) expect(html).toContain(`href="${url}"`);
+    const urls = [
+      origin,
+      `${origin}/`,
+      `${origin}${work}`,
+      `${origin}${named}`,
+      `https://other.example.org${work}`,
+      `${origin}.fake.test${named}`,
+      `${origin}:444${named}`,
+      "https://example.org/docs",
+      source,
+      docs,
+    ];
+    const text = `${id} （${urls.join("，")}） [Wiki](${wiki}) [查看](${origin}${work})`;
+    for (const view of [
+      <Prose text={text} />,
+      <InlineText text={text} />,
+      <CardLinks title="链接" fallback={text} />,
+    ]) {
+      const html = renderToStaticMarkup(view);
+      for (const url of urls)
+        expect(html).toContain(
+          `href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`,
+        );
+      expect(html).toContain(`href="${wiki}"`);
+      expect(html).not.toContain('href="/w/');
+    }
+    expect(renderToStaticMarkup(<InlineText text={text} />)).toStartWith(`${id} （`);
     for (const url of [
       `${work}/extra`,
       `${work}/../api/help`,
@@ -114,9 +138,6 @@ test("work links require a literal path and the exact site, without making priva
       `javascript:${work}`,
       `data:${work}`,
       `vbscript:${work}`,
-      `https://other.example.org${work}`,
-      `${origin}.fake.test${named}`,
-      `${origin}:444${named}`,
       `${origin}@example.org${work}`,
       `${origin}/w/index.php`,
       `https://user:pass@example.org/w/index.php`,
@@ -126,9 +147,10 @@ test("work links require a literal path and the exact site, without making priva
       `${work}?next=%2F%2Fexample.org`,
       `${named}?to=javascript:alert`,
     ]) {
-      expect(renderToStaticMarkup(<Prose text={`[查看](${url}) ${url}`} />), url).not.toContain(
-        "href=",
-      );
+      const input = `[查看](${url}) ${url}`;
+      for (const view of [<Prose text={input} />, <InlineText text={input} />]) {
+        expect(renderToStaticMarkup(view), url).not.toContain("href=");
+      }
     }
   } finally {
     if (location) Object.defineProperty(globalThis, "location", location);

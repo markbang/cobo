@@ -2,7 +2,6 @@ import { CreateBot, ThreadItem } from "@cobo/protocol";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { isTurnArtifact, registerAgentArtifact } from "./artifacts";
-import { outputFilter } from "./cohub/output";
 import { messages } from "./db";
 import { fail, parse } from "./errors";
 import type { Workspace } from "./service";
@@ -18,17 +17,12 @@ const current = envelope.extend({
   memory: z.strictObject({ shared: z.array(z.string()), personal: z.array(z.string()) }).optional(),
 });
 
-function originalTarget(
-  source: string,
-  ctx: Workspace,
-  row: typeof messages.$inferSelect,
-  saved: string,
-) {
+function originalTarget(source: string, row: typeof messages.$inferSelect, saved: string) {
   const { botId: slug, agentPromptHash, createdAt } = row;
   if (agentPromptHash !== null) {
     if (digest(source) !== agentPromptHash) fail("conflict");
     const { bot, task, outputDir } = parse(current, JSON.parse(source));
-    if (bot.slug !== slug || outputFilter(ctx.db, ctx.userId)(task) !== saved) fail("conflict");
+    if (bot.slug !== slug || task !== saved) fail("conflict");
     return { outputDir };
   }
   const input = parse(legacy, JSON.parse(source));
@@ -36,11 +30,10 @@ function originalTarget(
   const nonce = deliveryPath.split("/")[3];
   const date = new Date(createdAt).toISOString().slice(0, 10);
   const outputDir = `bots/${slug}/deliverables/${nonce?.toLowerCase()}`;
-  // Older messages masked the product name. Never treat a redaction as a wildcard.
   if (
     JSON.stringify(input) !== source ||
     bot.slug !== slug ||
-    (task !== saved && task.replace(/\bCohub\b/gi, "[private]") !== saved) ||
+    task !== saved ||
     !z.uuidv4().safeParse(nonce).success ||
     deliveryPath !== `${outputDir}/${slug}-${date}.md`
   )
@@ -96,7 +89,7 @@ export async function recheckFile(workspace: Workspace, id: string) {
   const path = await space.recheckFile(turnId, {
     sessionId: mainSessionId,
     signal,
-    targetFor: (source) => originalTarget(source, ctx, row, part.text),
+    targetFor: (source) => originalTarget(source, row, part.text),
   });
   const commit = await registerAgentArtifact(ctx, turnId, path, (file) => {
     const updated = db

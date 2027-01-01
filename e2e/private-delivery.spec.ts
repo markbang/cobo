@@ -31,7 +31,35 @@ const spec = {
 };
 const resources = {
   task: "给我项目文档和版本链接，再列一下参考资料。",
-  rejectPrivate: true,
+  invalidCommands: [
+    ["say", "<interaction-json>{}</interaction-json>"],
+    ["card", JSON.stringify({ ...spec, fallback: "bad\0text" })],
+    [
+      "card",
+      JSON.stringify({ ...spec, component: { ...spec.component, title: "<interaction-json>" } }),
+    ],
+    ["card", JSON.stringify({ ...spec, version: 2 })],
+    [
+      "card",
+      JSON.stringify({
+        ...spec,
+        component: { kind: "artifact", title: "附件", artifactId: "forged" },
+      }),
+    ],
+    [
+      "card",
+      JSON.stringify({
+        ...spec,
+        component: {
+          kind: "work",
+          title: "作品",
+          workId: uuid,
+          workType: "web",
+          visibility: "public",
+        },
+      }),
+    ],
+  ],
   commands: [
     ["say", text],
     ["card", JSON.stringify(spec)],
@@ -135,7 +163,7 @@ for (const mobile of [false, true]) {
     }
 
     agentTest(
-      "CLI say and card link external UUIDs but reject bound IDs and private content",
+      "CLI say and card link UUIDs, but reject malformed input and forged deliveries",
       [resources],
       async ({ page, send, settled, reload }) => {
         const context = page.context();
@@ -145,6 +173,8 @@ for (const mobile of [false, true]) {
           { role: "assistant", parts: [{ type: "markdown", text }] },
           { role: "assistant", parts: [{ type: "interaction", spec }] },
         ]);
+        expect(state.artifacts).toEqual([]);
+        expect(state.decisions).toEqual([]);
         const replies = page.locator(".messages article.assistant");
         for (const [index, links] of [
           [

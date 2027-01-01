@@ -9,7 +9,6 @@ import {
   type MemoryOp,
   type MemoryState,
 } from "../../cobo-cli/platform-mod/tools/memory-state";
-import { outputFilter } from "./cohub/output";
 import { assistants, bots } from "./db";
 import { fail, parse } from "./errors";
 import type { Feed } from "./feed";
@@ -67,29 +66,24 @@ export function memorySnapshot({ feed, botId }: Workspace) {
   return snapshot;
 }
 
-function visible(
-  state: MemoryState,
-  scope: string | undefined,
-  clean: ReturnType<typeof outputFilter>,
-) {
-  return state.entries
-    .filter(
-      ({ id, text }) =>
-        safeMemoryText(text) && clean(text) === text && clean(id, "product-id") === id,
-    )
-    .map(({ id, text, updatedAt }) => ({ id, text, updatedAt, ...(scope && { botId: scope }) }));
+function visible(state: MemoryState, scope: Scope) {
+  return state.entries.map(({ id, text, updatedAt }) => ({
+    id,
+    text,
+    updatedAt,
+    ...(scope && { botId: scope }),
+  }));
 }
 
 async function load(ctx: Workspace, initialize: boolean): Promise<void> {
   const ids = scopes(ctx);
-  const clean = outputFilter(ctx.db, ctx.userId);
   const entries: MemoryEntry[] = [];
   const tombstones = new Map<Scope, string[]>();
   function project(source: string | null, scope: Scope) {
     const state = decode(source);
     if (!state) return [];
     tombstones.set(scope, state.forgotten);
-    return visible(state, scope, clean);
+    return visible(state, scope);
   }
   for (let i = 0; i < ids.length; i += 4) {
     const groups = await Promise.all(
@@ -153,10 +147,7 @@ export function changeAgentMemory(
       fail("forbidden");
     if (!explicit && op.action === "forget") fail("forbidden");
     if (!explicit && op.action === "edit" && (!expected || scope !== ctx.botId)) fail("forbidden");
-    const clean = outputFilter(ctx.db, ctx.userId);
-    if (op.id !== undefined && clean(op.id, "product-id") !== op.id) fail("invalid_request");
-    if (op.text !== undefined && (!safeMemoryText(op.text) || clean(op.text) !== op.text))
-      fail("invalid_request");
+    if (op.text !== undefined && !safeMemoryText(op.text)) fail("invalid_request");
     const path = pathFor(scope);
     const { files } = ctx.space;
     const tombstones = forgotten.get(ctx.feed);
@@ -173,7 +164,7 @@ export function changeAgentMemory(
       const current = checked(file?.content ?? null);
       if (expected) {
         // Recheck every MVCC attempt. Only additions tolerate a concurrent append.
-        const entries = visible(current, scope, clean);
+        const entries = visible(current, scope);
         const compare =
           op.action === "remember" ? entries.slice(0, expected.entries.length) : entries;
         if (
@@ -183,7 +174,7 @@ export function changeAgentMemory(
           return null;
       }
       if (op.action === "edit" || op.action === "forget") {
-        const target = visible(current, scope, clean).find((entry) => entry.id === op.id);
+        const target = visible(current, scope).find((entry) => entry.id === op.id);
         if (!target) fail("not_found");
         const seen = ctx.feed.memoryEntries.find(
           (entry) => entry.botId === scope && entry.id === op.id,
@@ -202,7 +193,7 @@ export function changeAgentMemory(
     const file = await files.read(path);
     const saved = checked(file?.content ?? null);
     tombstones?.set(scope, saved.forgotten);
-    ctx.feed.setMemoryScope(scope, visible(saved, scope, clean));
+    ctx.feed.setMemoryScope(scope, visible(saved, scope));
     if (!isDeepStrictEqual(saved, decode(result.value))) fail("conflict");
     return result.status === "written";
   });
@@ -217,7 +208,7 @@ export function coreMemory(ctx: Workspace): { shared: string[]; personal: string
       .filter((entry) => entry.botId === scope)
       .sort((a, b) => b.updatedAt - a.updatedAt);
     for (const { text } of entries) {
-      if (text.length > remaining) continue;
+      if (text.length > remaining || !safeMemoryText(text)) continue;
       texts.push(text);
       remaining -= text.length;
       if (texts.length === 8) break;

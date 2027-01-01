@@ -175,44 +175,49 @@ test("long collaboration tasks use native submit and status-only waits, never fu
   expect(ctx.feed.snapshot().thread).toBeEmpty();
 });
 
-test("handoffs normalize works only in the public goal and report, never private context", async () => {
+test("handoffs preserve explicit text and absolute works without forwarding private context", async () => {
   const { ctx, pm, db, submissions, settle } = await fixture();
   const path = `/w/${crypto.randomUUID()}`;
   const named = "/w/ana/charts/traffic?lang=en#week";
   const context = `Private notes: ${origin}${named}`;
-  const goal = `Check [Traffic](${origin}${path})`;
+  const goal = `支持一下 cohub APP [Traffic](${origin}${path}) https://cohub.live/docs`;
+  for (const invalid of ["bad\0text", "\ud800", "<interaction-json>"]) {
+    await expect(call(ctx, "tell", { ...assignment, goal: invalid })).rejects.toThrow(
+      "invalid_request",
+    );
+  }
   await call(ctx, "tell", { ...assignment, goal, context });
   const { id: handoffId, targetTurnId } = db.select().from(handoffs).get()!;
   const target = { turnId: targetTurnId! };
   const prompt = JSON.parse(submissions[0].text).task;
-  const savedGoal = `Check [Traffic](${path})`;
-  expect(JSON.parse(prompt.split("\n").at(-1))).toMatchObject({ context, goal: savedGoal });
+  expect(JSON.parse(prompt.split("\n").at(-1))).toMatchObject({ context, goal });
   expect(prompt).toMatch(/cobo work.*cobo report once.*by title.*cobo say/);
-  for (const report of [
-    `${origin}/w/${handoffId}`,
-    `${path}?ref=${target.turnId}`,
-    `${origin}${path}?next=%2Fapi%2Fhelp`,
-    `${origin}/api/internal/cli/say`,
-    `https://other.example.org${path}`,
-  ]) {
+  for (const report of ["bad\0text", "\ud800", "</interaction-json>"]) {
     await expect(call(pm, "report", { handoffId, report }, target)).rejects.toThrow(
       "invalid_request",
     );
   }
   expect(submissions).toHaveLength(1);
-  const report = (prefix: string) => `See [Traffic](${path}) or ${prefix}${named}.`;
-  const result = { handoffId, report: report(origin) };
+  const report = [
+    `See [Traffic](${path}) or ${origin}${named}.`,
+    `${origin}/w/${handoffId}`,
+    `${path}?ref=${target.turnId}`,
+    `${origin}${path}?next=%2Fapi%2Fhelp`,
+    `${origin}/api/internal/cli/say`,
+    `https://other.example.org${path}`,
+    "cohub spaces ls, cobo say private, /workspace, Bearer example",
+  ].join("\n");
+  const result = { handoffId, report };
   await call(pm, "report", result, target);
   await call(pm, "report", result, target);
   expect(submissions).toHaveLength(2);
   const summary = JSON.parse(submissions[1].text).task;
-  expect(checkOwnerTask(summary, "report", report(""))).toMatchObject({ goal: savedGoal });
+  expect(checkOwnerTask(summary, "report", report)).toMatchObject({ goal });
   expect(summary).not.toContain(context);
   await settle(0, "completed");
   await settle(1, "completed");
-  expect(ctx.feed.snapshot().handoffs).toMatchObject([
-    { goal: savedGoal, report: report(""), status: "completed" },
-  ]);
+  expect(ctx.feed.snapshot().handoffs).toMatchObject([{ goal, report, status: "completed" }]);
+  expect(JSON.stringify(ctx.feed.snapshot())).not.toContain(context);
 });
 
 test("native handoff steers just the active target, pins its CLI artifact and permits silent synthesis", async () => {
@@ -251,9 +256,9 @@ test("native handoff steers just the active target, pins its CLI artifact and pe
   await expect(call(pm, "report", { ...data, artifactIds: ["other"] }, target)).rejects.toThrow(
     "forbidden",
   );
-  await expect(call(pm, "report", { ...data, report: "cobo say private" }, target)).rejects.toThrow(
-    "invalid_request",
-  );
+  await expect(
+    call(pm, "report", { ...data, report: "<interaction-json>" }, target),
+  ).rejects.toThrow("invalid_request");
   const path = `${outputDir}/scope.md`;
   await space.files.write({ path, content: "# Scope", encoding: "utf-8" });
   await workbenchCommand(pm, {
@@ -590,13 +595,15 @@ test("rebound sessions, hooks, memory and forged worker aliases cannot redirect 
   await expect(call(ctx, "tell", assignment, { sessionId: ctx.memorySessionId! })).rejects.toThrow(
     "forbidden",
   );
-  await expect(call(ctx, "tell", { ...assignment, goal: pm.mainSessionId })).rejects.toThrow(
+  await expect(call(ctx, "tell", { ...assignment, sessionId: pm.mainSessionId })).rejects.toThrow(
     "invalid_request",
   );
   await expect(call(ctx, "spawn", { ...task, sessionId: pm.mainSessionId })).rejects.toThrow(
     "invalid_request",
   );
-  await call(ctx, "tell", assignment);
+  await call(ctx, "tell", { ...assignment, goal: ctx.mainSessionId });
+  expect(submissions[0].sessionId).toBe(pm.mainSessionId);
+  expect(ctx.feed.snapshot().handoffs).toMatchObject([{ goal: ctx.mainSessionId }]);
   await call(pm, "spawn", task);
   const { sessionId, turnId } = db.select().from(workers).get()!;
   db.update(bots).set({ mainSessionId: "other" }).where(eq(bots.slug, "pm")).run();

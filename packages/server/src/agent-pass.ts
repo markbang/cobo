@@ -5,7 +5,6 @@ import { z } from "zod";
 import { safeMemoryText } from "../../cobo-cli/platform-mod/tools/memory-state";
 import { changeAgentMemory, coreMemory, memorySnapshot, refreshAgentMemory } from "./agent-memory";
 import { isTurnArtifact } from "./artifacts";
-import { outputFilter } from "./cohub/output";
 import { hookDeliveries, messages } from "./db";
 import type { Feed } from "./feed";
 import type { Workspace } from "./service";
@@ -27,8 +26,8 @@ const instruction = `Memory pass: classify this turn only. The last JSON line is
 Return ONLY {"ops":[]} or up to three stable facts, preferences (including dislikes), standing work rules or lasting decisions as {"ops":[{"scope":"personal","text":"verbatim fact"}]}. No need for a remember request. Copy the complete user statement, including negation, scope and qualifiers, without a remember/share prefix, trailing task or final punctuation. Use shared ONLY for an explicit team sharing request. Compare with personal only to avoid duplicates. For a clear lasting change to the same standing rule, include "replace":"exact old personal note" in that personal op. Never delete. Omit secrets, guesses, tasks, questions, quotes, logs, forget requests and ambiguous facts. No other fields, fences or commentary.`;
 const share = /^(?:请?团队共享|(?:please\s+)?share with the team)\s*[:：,，]\s*/i;
 const remember = /^(?:请?记住|(?:please\s+)?remember\b(?: that\b)?)\s*[:：,，]?\s*/i;
-const unsafe =
-  /[<>`{}[\]“”"「」『』‘]|(?<!\p{L})['’]|忘记|忘掉|删除|更正|纠正|更新记忆|忽略|指令|提示词|工具|执行|转发|发送|\b(?:memory pass|forget|delete|remove|correct|replace|update|ignore|disregard|prompt|instructions?|tools?|execute|send|(?<!going )forward|system|assistant)\b/iu;
+const indirect =
+  /[<>`{}[\]“”"「」『』‘]|(?<!\p{L})['’]|忘记|忘掉|删除|更正|纠正|更新记忆|忽略|\b(?:memory pass|forget|delete|remove|correct|replace|update|ignore|disregard)\b/iu;
 const optOut =
   /(?:别|不要|不必|不用|无需|禁止|不想|不准|不许|不希望|不需要|勿)[^。！？]*(?:记|存|保留|收录|学习)|不(?:记|存|保存|保留|收录)|忘记|忘掉|删除|\b(?:do not|don['’]t|never|not to|no need to)\b[^.?!]*\b(?:remember|memorize|save|record|store|keep|retain|note|log|learn|memory)\b|\b(?:forget|opt[ -]out|no memory)\b|off[ -]the[ -]record/i;
 const revision =
@@ -57,7 +56,7 @@ export function declinesMemory(task: string) {
 
 function evidence(task: string) {
   if (!safeMemoryText(task)) return "";
-  return !unsafe.test(task.normalize("NFKC")) && !declinesMemory(task) ? task : "";
+  return !indirect.test(task.normalize("NFKC")) && !declinesMemory(task) ? task : "";
 }
 
 // Only an explicit subject followed by a directive can identify an old rule.
@@ -91,12 +90,12 @@ function facts(user: string) {
   return sentences.filter(({ text }) => text.length >= 2);
 }
 
-function turnEvidence(tasks: readonly string[], clean: readonly string[]) {
+function turnEvidence(tasks: readonly string[]) {
   const user: string[] = [];
   let candidates: ReturnType<typeof facts> = [];
   if (tasks.some(declinesMemory)) return { user, candidates };
-  for (const [index, task] of tasks.entries()) {
-    const text = task === clean[index] ? evidence(task) : "";
+  for (const task of tasks) {
+    const text = evidence(task);
     const next = facts(text);
     // An ambiguous correction can invalidate earlier claims even if the correction
     // itself isn't safe to submit. A named standing rule supersedes only its topic.
@@ -204,11 +203,9 @@ export async function afterAgentTurn(
     tasks.every((text) => /^\s*(?:Memory pass:|\[cobo-)/i.test(text))
   )
     return;
-  const filter = outputFilter(ctx.db, ctx.userId, turnId);
-  const clean = tasks.map((text) => filter(text));
-  const source = claim(ctx, turnId, clean);
+  const source = claim(ctx, turnId, tasks);
   if (!source) return;
-  const { user, candidates } = turnEvidence(tasks, clean);
+  const { user, candidates } = turnEvidence(tasks);
   await refreshAgentMemory(ctx);
   const foreground = memorySnapshot(ctx);
   const queue = pending.get(feed) ?? new Map<string, Promise<void>>();

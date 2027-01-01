@@ -252,11 +252,11 @@ test("agent downloads outgrow preview limits without skipping text checks at chu
   await (await client.downloadArtifact(image)).body!.cancel();
   await expect(deliver("invalid.txt", utf8.subarray(0, 1))).rejects.toThrow("invalid_request");
   for (const [name, start, end] of [
-    ["example.ts", "\ntok", "en=example"],
+    ["example.ts", "\nnull", "\0"],
     ["index.HTML", "<scr", "ipt>"],
-    ["private.csv", ctx.mainSessionId.slice(0, 8), ctx.mainSessionId.slice(8)],
-    ["command.txt", "cobo ", " ".repeat(256 * 1024) + "say"],
-    ["data.json", '{"data":"\\u00', '2eagents/path"}'],
+    ["protocol.csv", "<interac", "tion-json>"],
+    ["event.html", "<p onclick", " ".repeat(256 * 1024) + "=x>"],
+    ["data.json", '{"data":"\\u00', '3cinteraction-json>"}'],
   ]) {
     const prefix = Buffer.alloc(128 * 1024 - Buffer.byteLength(start), 32);
     await expect(deliver(name, prefix, Buffer.from(start), Buffer.from(end))).rejects.toThrow(
@@ -273,6 +273,24 @@ test("agent downloads outgrow preview limits without skipping text checks at chu
   expect(ctx.feed.snapshot().artifacts).toHaveLength(3);
 }, 15_000);
 
+test("explicit attachments preserve filenames and bytes across chunk boundaries", async () => {
+  const { ctx, deliver, client } = await agentFixture();
+  for (const [name, start, end] of [
+    ["AGENTS.md", "\ntok", "en=example Bearer example /workspace"],
+    ["sessionId.csv", ctx.mainSessionId.slice(0, 8), ctx.mainSessionId.slice(8)],
+    ["command.txt", "cobo ", " ".repeat(256 * 1024) + "say"],
+    ["data.json", '{"to\\u006ben":"\\u00', '2eagents/path"}'],
+  ]) {
+    const prefix = Buffer.alloc(128 * 1024 - Buffer.byteLength(start), 32);
+    const chunks = [prefix, Buffer.from(start), Buffer.from(end)];
+    const input = await deliver(name, ...chunks);
+    expect(ctx.feed.snapshot().artifacts.at(-1)?.name).toBe(name);
+    expect(await (await client.downloadArtifact(input)).text()).toBe(
+      Buffer.concat(chunks).toString(),
+    );
+  }
+});
+
 test("streamed JSON validates the entire document and checks unescaped keys and values across windows", async () => {
   const { ctx, deliver, client } = await agentFixture();
   for (const value of [
@@ -281,20 +299,31 @@ test("streamed JSON validates the entire document and checks unescaped keys and 
     "0 1",
     "[1e]",
     '"bad\\u00xx"',
-    '{"to\\u006ben":"example"}',
+    '{"to\\u0000ken":"example"}',
+    '{"value":"\\ud800"}',
+    '{"\\u003cinteraction-json>":true}',
   ]) {
     await expect(deliver("invalid.json", Buffer.from(value))).rejects.toThrow("invalid_request");
   }
-  const start = '["' + "a".repeat(128 * 1024 - 6) + " cob";
+  const start = '["' + "a".repeat(128 * 1024 - 4) + "<int";
   await expect(
-    deliver("command.json", Buffer.from(start), Buffer.from("\\u00"), Buffer.from('6f say"]')),
+    deliver("tag.json", Buffer.from(start), Buffer.from("\\u00"), Buffer.from('65raction-json>"]')),
   ).rejects.toThrow("invalid_request");
   const prefix = Buffer.from(`{"rows":[${'{"value":true},'.repeat(20_000)}`);
   await expect(
-    deliver("rows.json", prefix, Buffer.from('{"name":"\\u002eag'), Buffer.from('ents/file"}]}')),
+    deliver(
+      "rows.json",
+      prefix,
+      Buffer.from('{"name":"\\u003c/interac'),
+      Buffer.from('tion-json>"}]}'),
+    ),
   ).rejects.toThrow("invalid_request");
   expect(ctx.feed.snapshot().artifacts).toBeEmpty();
-  const chunks = [prefix, Buffer.from('"\\ud83d'), Buffer.from('\\ude00"]}')];
+  const chunks = [
+    Buffer.from('["' + "a".repeat(128 * 1024 - 1)),
+    Buffer.from("\\ud83d"),
+    Buffer.from('\\ude00"]'),
+  ];
   const input = await deliver("rows.json", ...chunks);
   expect(await (await client.downloadArtifact(input)).text()).toBe(
     Buffer.concat(chunks).toString(),

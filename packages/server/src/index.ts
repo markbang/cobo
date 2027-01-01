@@ -18,9 +18,9 @@ import { openArtifact } from "./artifacts";
 import { readViewer, updatePreferences } from "./auth";
 import { callback } from "./callbacks";
 import { agentWebhook, setupAutomation } from "./cli/automation";
+import { publicContent } from "./cli/content";
 import { cliCallback } from "./cli/router";
 import { MemoryFiles } from "./cohub/fake";
-import { outputFilter } from "./cohub/output";
 import { artifacts, loops, messages, notifications, workers } from "./db";
 import { demoArtifacts } from "./demo-artifacts";
 import { filesChanged } from "./demo-loops";
@@ -51,10 +51,9 @@ function owner(
   return forBot(ctx, row.botId);
 }
 
-function publicFields(ctx: Workspace, values: object) {
-  const clean = outputFilter(ctx.db, ctx.userId);
+function publicFields(values: object) {
   for (const value of Object.values(values)) {
-    if (typeof value === "string" && clean(value) !== value) fail("invalid_request");
+    if (typeof value === "string" && !publicContent(value)) fail("invalid_request");
   }
 }
 
@@ -69,7 +68,7 @@ async function memory(ctx: Workspace, scope: string | undefined, id?: string, te
     );
     return ctx.feed.snapshot();
   }
-  publicFields(ctx, { text });
+  publicFields({ text });
   const entryId = id ?? crypto.randomUUID();
   const updatedAt = Date.now();
   let found = false;
@@ -185,7 +184,7 @@ export function createApiRuntime(env: Environment = process.env) {
     "/bots",
     product(async (ctx, c) => {
       const input = await body(c.req.raw, CreateBot);
-      publicFields(ctx, input);
+      publicFields(input);
       return createBot(ctx, input);
     }),
   );
@@ -193,7 +192,7 @@ export function createApiRuntime(env: Environment = process.env) {
     "/bots/:slug",
     product(async (ctx, c) => {
       const input = await body(c.req.raw, UpdateBot);
-      publicFields(ctx, input);
+      publicFields(input);
       return updateBot(ctx, slug(c), input);
     }),
   );
@@ -311,7 +310,7 @@ export function createApiRuntime(env: Environment = process.env) {
     "/loops",
     product(async (ctx, c) => {
       const input = await body(c.req.raw, CreateLoop);
-      publicFields(ctx, { title: input.title });
+      publicFields({ title: input.title });
       const bot = forBot(ctx, input.botId ?? "cos");
       await prepareAgent(bot);
       await createLoop(bot, input);

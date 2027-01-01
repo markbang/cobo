@@ -65,15 +65,25 @@ export async function prepareAgent(
   }
   if (!(await mounted(space, modSpaceId))) {
     if (busy) fail("conflict");
-    // Reject an old callback package before mounting anything in the user's workspace.
-    const guide = await client.space(modSpaceId).checkpoints.latest().files.get("AGENTS.md");
+    const files = client.space(modSpaceId).checkpoints.latest().files;
+    const guide = await files.get("AGENTS.md");
     const instructions = await guide?.text();
     if (!instructions?.includes("cobo-delivery-v2") || !instructions.includes("cobo-delivery-v3"))
       fail("forbidden");
+    if (!(await files.get(".agents/SYSTEM.md"))?.size) fail("forbidden");
     await idle(client, space);
     await space.mods.create({ mountSlug: "cobo", modSpaceId });
     if (!(await mounted(space, modSpaceId))) fail("unavailable");
   }
+  try {
+    await probe(client, space);
+  } catch (error) {
+    console.error("cobo.agent_preflight_failed", "setup");
+    throw error;
+  }
+}
+
+async function probe(client: CohubClient, space: Space) {
   const { taskRunId } = await space.runCommand({
     command: [
       "test ! -e /mods/cobo/bin/cobo",
@@ -87,7 +97,14 @@ export async function prepareAgent(
       "command -v flock >/dev/null",
       "command -v node >/dev/null",
       "grep -Fq cobo-memory-v1 /mods/cobo/.agents/skills/cobo-memory/SKILL.md",
+      "test -f /mods/cobo/.agents/SYSTEM.md",
+      "test ! -L /mods/cobo/.agents/SYSTEM.md",
+      "test -s /mods/cobo/.agents/SYSTEM.md",
       "/bin/bash /mods/cobo/.cohub/setup.sh",
+      "test ! -L /workspace/.agents",
+      "test -f /workspace/.agents/SYSTEM.md",
+      "test ! -L /workspace/.agents/SYSTEM.md",
+      "cmp -s /mods/cobo/.agents/SYSTEM.md /workspace/.agents/SYSTEM.md",
       'test "$(command -v cobo)" = /home/node/.local/bin/cobo',
       "cobo --help >/dev/null",
     ].join(" && "),

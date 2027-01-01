@@ -1,7 +1,11 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   cpSync,
+  existsSync,
+  linkSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -15,6 +19,8 @@ import { join } from "node:path";
 import { CreateBot, UpdateBot } from "../../protocol/src";
 
 const home = mkdtempSync(join(tmpdir(), "cobo-path-"));
+const workspace = mkdtempSync(join(home, "workspace-"));
+const system = ".agents/SYSTEM.md";
 const mod = join(home, "Mod's files");
 const setup = join(mod, ".cohub/setup.sh");
 const bin = join(home, ".local/bin");
@@ -44,8 +50,12 @@ afterAll(() => {
   rmSync(home, { recursive: true, force: true });
 });
 
-function install() {
-  const result = Bun.spawnSync(["/bin/bash", setup], { cwd: home, env });
+function runSetup(cwd: string, userHome: string, script = setup) {
+  return Bun.spawnSync(["/bin/bash", script], { cwd, env: { ...env, HOME: userHome } });
+}
+
+function install(cwd = workspace) {
+  const result = runSetup(cwd, home);
   expect(result.stderr.toString()).toBe("");
   expect(result.exitCode).toBe(0);
 }
@@ -57,6 +67,7 @@ beforeAll(() => {
     `export const origin = ${JSON.stringify(server.url.origin)};`,
   );
   chmodSync(setup, 0o444);
+  chmodSync(join(mod, system), 0o444);
   chmodSync(join(mod, "tools/cli.ts"), 0o444);
   install();
 });
@@ -108,6 +119,7 @@ test("read-only Mod installs an executable on PATH, survives repeat setup and su
   const result = await cli(["--help"], "", offline);
   expect(result.code).toBe(0);
   expect(result.err).toBe("");
+  expect(result.out).toContain("callback_http_<status>");
   for (const command of [
     "say",
     "card",
@@ -138,6 +150,103 @@ test("both Bot help examples specify ownership, exclusions and a handoff destina
   }
 });
 
+test("setup installs exact workspace instructions, without rewriting them or an existing CLI", () => {
+  const target = join(workspace, system);
+  const expected = readFileSync(join(mod, system));
+  expect(readFileSync(target)).toEqual(expected);
+  expect(existsSync(join(home, system))).toBeFalse();
+  const before = statSync(target);
+  install();
+  expect(statSync(target).ino).toBe(before.ino);
+  expect(statSync(target).mtimeMs).toBe(before.mtimeMs);
+
+  const cli = statSync(join(bin, "cobo"));
+  const fresh = mkdtempSync(join(home, "cli-only-"));
+  install(fresh);
+  expect(readFileSync(join(fresh, system))).toEqual(expected);
+  expect(statSync(join(bin, "cobo")).ino).toBe(cli.ino);
+});
+
+const oldBody = "旧版 Cobo\n";
+const digest = createHash("sha256").update(oldBody).digest("hex");
+const oldSystem = `<!-- Managed by Cobo: system-v1 sha256=${digest} -->\n${oldBody}`;
+
+test("an intact older managed prompt upgrades atomically, preserving other workspace files", () => {
+  const dir = mkdtempSync(join(home, "upgrade-"));
+  mkdirSync(join(dir, ".agents"));
+  const target = join(dir, system);
+  const custom = join(dir, ".agents/APPEND_SYSTEM.md");
+  writeFileSync(custom, "user instructions");
+  writeFileSync(target, oldSystem);
+  const before = statSync(target);
+  install(dir);
+  expect(statSync(target).ino).not.toBe(before.ino);
+  expect(readFileSync(target)).toEqual(readFileSync(join(mod, system)));
+  expect(readFileSync(custom, "utf8")).toBe("user instructions");
+});
+
+test("custom, empty, hand-edited or unrecognized instructions block setup before CLI installation", () => {
+  for (const content of [
+    "custom",
+    "",
+    oldSystem.trimEnd(),
+    oldSystem + "edit",
+    oldSystem.replace("v1", "v2"),
+  ]) {
+    const dir = mkdtempSync(join(home, "custom-"));
+    const target = join(dir, system);
+    mkdirSync(join(dir, ".agents"));
+    writeFileSync(target, content);
+    const result = runSetup(dir, dir);
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stderr.toString()).toContain(`Move the existing ${target}`);
+    expect(readFileSync(target, "utf8")).toBe(content);
+    expect(existsSync(join(dir, ".local/bin/cobo"))).toBeFalse();
+  }
+});
+
+test("setup refuses linked and non-regular instruction paths even for managed content", () => {
+  const outside = mkdtempSync(join(home, "outside-"));
+  const other = join(outside, "SYSTEM.md");
+  writeFileSync(other, oldSystem);
+  for (const kind of ["linked-dir", "file", "directory", "symlink", "dangling", "hardlink"]) {
+    const dir = mkdtempSync(join(home, "unsafe-"));
+    const agents = join(dir, ".agents");
+    const target = join(dir, system);
+    if (kind === "linked-dir") symlinkSync(outside, agents);
+    else if (kind === "file") writeFileSync(agents, "custom");
+    else {
+      mkdirSync(agents);
+      if (kind === "directory") mkdirSync(target);
+      if (kind === "symlink") symlinkSync(other, target);
+      if (kind === "dangling") symlinkSync(join(outside, "missing"), target);
+      if (kind === "hardlink") linkSync(other, target);
+    }
+    const path = kind === "linked-dir" || kind === "file" ? agents : target;
+    const before = lstatSync(path);
+    const result = runSetup(dir, home);
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stderr.toString()).toContain(`Move the existing ${path}`);
+    expect(lstatSync(path).ino).toBe(before.ino);
+    expect(readFileSync(other, "utf8")).toBe(oldSystem);
+  }
+});
+
+test("a damaged Mod checksum blocks both upgrades and CLI installation", () => {
+  const dir = mkdtempSync(join(home, "broken-"));
+  const broken = join(dir, "mod");
+  cpSync(mod, broken, { recursive: true });
+  chmodSync(join(broken, system), 0o644);
+  writeFileSync(join(broken, system), oldSystem + "edited");
+  mkdirSync(join(dir, ".agents"));
+  writeFileSync(join(dir, system), oldSystem);
+  const result = runSetup(dir, dir, join(broken, ".cohub/setup.sh"));
+  expect(result.exitCode).not.toBe(0);
+  expect(result.stderr.toString()).toContain(join(broken, system));
+  expect(readFileSync(join(dir, system), "utf8")).toBe(oldSystem);
+  expect(existsSync(join(dir, ".local/bin/cobo"))).toBeFalse();
+});
+
 test("setup leaves unrelated commands and symlinks alone", () => {
   for (const linked of [false, true]) {
     const dir = mkdtempSync(join(home, "other-"));
@@ -146,24 +255,28 @@ test("setup leaves unrelated commands and symlinks alone", () => {
     if (linked) symlinkSync(join(bin, "cobo"), target);
     else writeFileSync(target, "user command");
     const previous = readFileSync(target, "utf8");
-    const result = Bun.spawnSync(["/bin/bash", setup], { env: { ...env, HOME: dir } });
+    const result = runSetup(dir, dir);
     expect(result.exitCode).not.toBe(0);
     expect(result.stderr.toString()).toContain("Move the existing");
     expect(readFileSync(target, "utf8")).toBe(previous);
+    expect(existsSync(join(dir, system))).toBeFalse();
   }
 });
 
 test("a quoted message and a stdin card use only the pinned route and return JSON receipts", async () => {
   const link =
     "https://example.org/builds/d235b989-34c1-4d8b-bf52-0feabcd78696?platform=android#v1";
-  const message = "中文 ' `echo test` $HOME\n**Markdown** " + link;
+  const message =
+    "中文 ' `echo test` $HOME\n**Markdown** /workspace/.agents AGENTS.md `cobo say` `cohub spaces ls` Bearer example " +
+    link;
   await submit(["say", message], "say", { text: message });
-  await submit(["say"], "say", { text: message }, `${message}\n`);
+  const stdin = `${message}\n`;
+  await submit(["say"], "say", { text: stdin }, stdin);
   expect(calls.at(-1)?.deliveryKey).not.toBe(calls.at(-2)?.deliveryKey);
   await submit(["say", "--", "--help"], "say", { text: "--help" });
   const spec = {
     version: 1,
-    fallback: `[Ship?](${link}) Yes`,
+    fallback: `[Ship?](${link}) Yes\n${message}`,
     component: { kind: "decision", title: "Ship?", options: [{ id: "yes", label: "Yes" }] },
   };
   await submit(["card", "-"], "card", { spec }, JSON.stringify(spec));
@@ -289,6 +402,23 @@ test("work reuses one delivery key on retry and requires the full card receipt",
   }
 });
 
+test("explicit stdin text preserves indentation and trailing line breaks", async () => {
+  const text = "    第一行\r\n\t第二行  \r\n\r\n";
+  await submit(["say", "-"], "say", { text }, text);
+  await submit(
+    ["memory", "remember"],
+    "memory",
+    { action: "remember", scope: "personal", text },
+    text,
+  );
+  await submit(
+    ["memory", "edit", "abc", "-"],
+    "memory",
+    { action: "edit", id: "abc", scope: "personal", text },
+    text,
+  );
+});
+
 test("workbench JSON and scoped memory commands map to distinct operations", async () => {
   const bot = {
     slug: "pm",
@@ -315,6 +445,11 @@ test("workbench JSON and scoped memory commands map to distinct operations", asy
     action: "learn",
     scope: "personal",
     text: "我喜欢茶",
+  });
+  await submit(["memory", "remember", "password=fixture"], "memory", {
+    action: "remember",
+    scope: "personal",
+    text: "password=fixture",
   });
   await submit(["memory", "remember", "--scope", "shared", "Green"], "memory", {
     action: "remember",
@@ -448,7 +583,7 @@ test("invalid arguments, unsafe evidence and worker target overrides fail before
     ["spawn", "a", "--model", "one", "--model", "two"],
     ["memory", "learn", "我喜欢茶，别记下来"],
     ["memory", "learn", "--scope", "shared", "Tea"],
-    ["memory", "remember", "password=fixture"],
+    ["memory", "remember", "<interaction-json>fixture</interaction-json>"],
     ["hook", "fs"],
   ]) {
     const result = await cli(args);
@@ -460,53 +595,24 @@ test("invalid arguments, unsafe evidence and worker target overrides fail before
   expect(calls).toHaveLength(count);
 });
 
-test("say and card give fixed content hints without echoing rejected data or retrying", async () => {
+test("invalid requests return only the HTTP code and help without retrying or echoing data", async () => {
   const count = calls.length;
-  const hints = [
-    ["internal_id", "Remove internal IDs"],
-    ["infrastructure", "Remove infrastructure"],
-    ["local_path", "cobo artifact"],
-    ["credential", "Remove credentials"],
-    ["unsafe_content", "Rewrite"],
-  ];
-  for (const [index, [reason, hint]] of hints.entries()) {
-    responses.push(
-      Response.json(
-        { error: "invalid_request", reason, detail: "private-response" },
-        { status: 400 },
-      ),
-    );
-    const args = index % 2 ? ["card", '{"fallback":"private-input"}'] : ["say", "private-input"];
+  responses.push(
+    Response.json({ error: "invalid_request", detail: "private-response" }, { status: 400 }),
+    new Response("private-response", { status: 400 }),
+    new Response(null, { status: 400 }),
+  );
+  for (const args of [
+    ["say", "<interaction-json>private-input</interaction-json>"],
+    ["card", '{"fallback":"private-input"}'],
+    ["artifact", "../private-input"],
+  ]) {
     const { code, out, err } = await cli(args);
     expect(code).toBe(1);
     expect(out).toBe("");
-    expect(JSON.parse(err).error).toContain(`callback_http_400: ${reason}:`);
-    expect(err).toContain(hint);
-    expect(err).not.toMatch(/private-input|private-response|fixture/);
+    expect(JSON.parse(err)).toEqual({ error: "callback_http_400", help: "cobo --help" });
   }
-  expect(calls).toHaveLength(count + hints.length);
-});
-
-test("unknown and unrelated 400 responses retain the generic input hint", async () => {
-  const invalid = (reason: unknown) =>
-    Response.json({ error: "invalid_request", reason }, { status: 400 });
-  for (const response of [
-    invalid("private-response"),
-    invalid("constructor"),
-    invalid(["credential"]),
-    Response.json({ error: "private-response", reason: "local_path" }, { status: 400 }),
-    new Response("private-response", { status: 400 }),
-  ]) {
-    responses.push(response);
-    const result = await cli(["say", "private-input"]);
-    expect(result.code).toBe(1);
-    expect(result.err).toContain("callback_http_400: Check the input");
-    expect(result.err).not.toContain("private-");
-  }
-  responses.push(invalid("local_path"));
-  expect((await cli(["artifact", "private-input"])).err).toContain(
-    "callback_http_400: Check the input",
-  );
+  expect(calls).toHaveLength(count + 3);
 });
 
 test("a transient gateway failure reuses one key; denial, redirects and malformed responses never claim success", async () => {
@@ -522,15 +628,15 @@ test("a transient gateway failure reuses one key; denial, redirects and malforme
     new Response("fixture"),
   );
   for (const message of [
-    "Only the main chat",
-    "307",
+    "callback_http_403",
+    "callback_http_307",
     "invalid_callback_response",
     "invalid_callback_response",
   ]) {
     const result = await cli(["say", "Once"]);
     expect(result.code).toBe(1);
     expect(result.out).toBe("");
-    expect(result.err).toContain(message);
+    expect(JSON.parse(result.err).error).toBe(message);
     expect(result.err).not.toContain("fixture");
   }
   expect(calls).toHaveLength(count + 6);

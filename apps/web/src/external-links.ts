@@ -14,8 +14,8 @@ function publicHref(href: unknown) {
       if (!/^https?:\/\/[^/]/i.test(href)) return;
       const url = new URL(href);
       if (url.username || url.password) return;
-      if (url.origin !== globalThis.location?.origin)
-        return isWorkPath(url.pathname) ? undefined : href;
+      if (url.origin !== globalThis.location?.origin) return href;
+      if (href === url.origin || href === `${url.origin}/`) return href;
       if (href.slice(0, url.origin.length) !== url.origin) return;
       local = href.slice(url.origin.length);
     }
@@ -23,7 +23,7 @@ function publicHref(href: unknown) {
     if (!isWorkPath(path)) return;
     const tail = decodeURIComponent(local.slice(path.length));
     if (/[\\\p{Cc}]|(?:javascript|data|vbscript):|\/\/|\/api\//iu.test(tail)) return;
-    return local;
+    return href;
   } catch {
     return;
   }

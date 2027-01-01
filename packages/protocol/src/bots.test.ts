@@ -5,7 +5,9 @@ import {
   BotProfile,
   CreateBot,
   InteractionIntent,
+  MemoryEntry,
   SaveMemory,
+  SendMessage,
   UpdateBot,
   UpdateLoop,
 } from "./index";
@@ -42,19 +44,30 @@ test("bot slugs are canonical, bounded and safe as one route segment", () => {
     expect(BotId.safeParse(id).success).toBeFalse();
 });
 
-test("creation and patching trim the same editable fields and reject server-managed fields", () => {
-  expect(CreateBot.parse({ ...profile, name: " Research ", role: " 查证来源 " })).toEqual(profile);
-  expect(UpdateBot.parse({ instructions: ` ${profile.instructions} ` })).toEqual({
-    instructions: profile.instructions,
+test("creation and patching trim single lines but preserve instruction bodies", () => {
+  const bodies = {
+    instructions: `    ${profile.instructions}\n`,
+    antiJobs: `\t${profile.antiJobs}  \n\n`,
+  };
+  expect(
+    CreateBot.parse({ ...profile, ...bodies, name: " Research ", role: " 查证来源 " }),
+  ).toEqual({
+    ...profile,
+    ...bodies,
   });
+  expect(UpdateBot.parse(bodies)).toEqual(bodies);
   for (const patch of [
     { name: " " },
     { name: "a".repeat(49) },
     { role: "A\nB" },
     { role: "a".repeat(161) },
-    { instructions: " " },
+    { instructions: " \n\t" },
+    { instructions: "<interaction-json>" },
+    { instructions: "\ud800" },
     { instructions: "a".repeat(4001) },
     { antiJobs: "" },
+    { antiJobs: "a\0b" },
+    { antiJobs: "</interaction-json>" },
     { antiJobs: "a".repeat(4001) },
     { avatar: "other" },
     { isPrimary: true },
@@ -96,11 +109,22 @@ test("handoffs carry bounded public summaries and distinct product references on
     updatedAt: 1,
   } satisfies BotHandoff;
   expect(BotHandoff.parse(handoff)).toEqual(handoff);
+  const completed = {
+    ...handoff,
+    status: "completed",
+    goal: "    规划产品\n\t包括示例\n",
+    report: "    if ready:\n        run()  \n\n",
+  } satisfies BotHandoff;
+  expect(BotHandoff.parse(completed)).toEqual(completed);
   for (const invalid of [
     { toBotId: "cos" },
     { fromBotId: "pm/" },
     { goal: " " },
+    { goal: "\ud800" },
+    { goal: "<interaction-json>" },
     { goal: "a".repeat(501) },
+    { report: "\t\n" },
+    { report: "a\0b" },
     { report: "a".repeat(2001) },
     { report: "<interaction-json>" },
     { artifactIds: ["../doc"] },
@@ -114,6 +138,31 @@ test("handoffs carry bounded public summaries and distinct product references on
     { depth: 1 },
   ])
     expect(BotHandoff.safeParse({ ...handoff, ...invalid }).success).toBeFalse();
+});
+
+test("message and memory text retain whitespace and reject malformed or blank bodies", () => {
+  const text = "    if ready:\r\n\tprint('好')  \n\n";
+  const entry = { id: "note", updatedAt: 1 };
+  for (const [schema, fields, limit] of [
+    [SendMessage, {}, 32000],
+    [SaveMemory, {}, 8192],
+    [MemoryEntry, entry, 8192],
+  ] as const) {
+    expect(schema.parse({ ...fields, text }).text).toBe(text);
+    const full = "x".repeat(limit);
+    expect(schema.parse({ ...fields, text: full }).text).toBe(full);
+    for (const invalid of [
+      "",
+      " \n\t　",
+      `${full}\n`,
+      "a\0b",
+      "\ud800",
+      "<interaction-json>",
+      "</INTERACTION-JSON>",
+      "<interaction-json/>",
+    ])
+      expect(schema.safeParse({ ...fields, text: invalid }).success).toBeFalse();
+  }
 });
 
 test("memory bodies and actions bound to existing IDs cannot override ownership", () => {

@@ -60,14 +60,25 @@ test("work cards keep only identity and a bounded single-line summary", () => {
     { title: `${title}!` },
     { subtitle: `${subtitle}!` },
     { subtitle: "a\nb" },
+    { title: "a\0b" },
+    { subtitle: "\ud800" },
     { subtitle: "<interaction-json>" },
-    { subtitle: `https://${workId}/` },
     { visibility: "private" },
     { workType: "directory" },
     { url: workPath(workId) },
   ]) {
     expect(WorkCard.safeParse({ ...component, ...patch }).success).toBeFalse();
   }
+});
+
+test("work labels preserve literal examples and URLs without supplying the card destination", () => {
+  const card = {
+    ...component,
+    title: `Bearer example · https://${workId}/`,
+    subtitle: `参考 http://docs.example.org/guide · https://app.example.org/w/${workId}`,
+  };
+  expect(WorkCard.parse(card)).toEqual(card);
+  expect(WorkCard.safeParse({ ...card, url: "https://example.org" }).success).toBeFalse();
 });
 
 test("label truncation counts the ellipsis and keeps combining marks and emoji intact", () => {
