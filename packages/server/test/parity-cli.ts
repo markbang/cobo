@@ -6,13 +6,18 @@ import { dirname, join } from "node:path";
 
 export type Denial = 400 | 403;
 
-export function sandbox(workspace: string, origin: string) {
+const delta = "cobo-context-delta-v1";
+
+export function sandbox(workspace: string, origin: string, legacyMod = false) {
   assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
   const home = mkdtempSync(join(dirname(workspace), "sandbox-"));
   const mod = join(home, "mod");
   const bin = join(home, ".local/bin");
   const env = { HOME: home, PATH: `${bin}:${process.env.PATH}` };
   cpSync(join(import.meta.dir, "../../cobo-cli/platform-mod"), mod, { recursive: true });
+  const guide = join(mod, "AGENTS.md");
+  assert.ok(lstatSync(guide).isFile() && readFileSync(guide, "utf8").includes(delta));
+  if (legacyMod) writeFileSync(guide, readFileSync(guide, "utf8").replace(delta, ""));
   const path = join(mod, "tools/origin.ts");
   const prod = "https://s-f18fb135-66ec-4e45-bb02-f7490b4dc65c-3000.cohub.live";
   const source = readFileSync(path, "utf8");
@@ -70,6 +75,14 @@ export function sandbox(workspace: string, origin: string) {
       const resolved = execFileSync("/bin/bash", ["-c", "command -v cobo"], options).trim();
       assert.equal(resolved, join(bin, "cobo"));
       assert.match(execFileSync(resolved, ["--help"], options), /cobo say/);
+      const detect = `if test ! -L /mods/cobo/AGENTS.md && /usr/bin/grep -Fq ${delta} /mods/cobo/AGENTS.md; then echo ${delta}; fi`;
+      assert.ok(command.endsWith(detect));
+      const stdout = execFileSync(
+        "/bin/bash",
+        ["-c", detect.replaceAll("/mods/cobo/AGENTS.md", '"$1"'), "probe", guide],
+        options,
+      );
+      return { exitCode: 0, stdout };
     },
     async run(token: string, args: string[], denied?: Denial) {
       const child = Bun.spawn([join(bin, "cobo"), ...args], {

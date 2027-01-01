@@ -21,6 +21,7 @@ import { sandbox, type Denial } from "./parity-cli";
 import { workFixture, type WorkStep } from "./work-fixture";
 
 export type Step = MemoryStep & {
+  legacyMod?: boolean;
   opening?: string;
   answer?: string;
   failed?: boolean;
@@ -47,7 +48,10 @@ export type PromptTrace = {
   sessionId: string;
   compactFirst: boolean;
   envelope: ReturnType<typeof JSON.parse>;
+  promptHash: string;
   results: ReturnType<typeof JSON.parse>[];
+  artifactId?: string;
+  work?: { workId: string; messageId: string; blockId: string };
   state?: string;
 };
 
@@ -70,7 +74,8 @@ const json = Response.json;
 const sessions = new Set<string>();
 const files: SessionFileRecord[] = [];
 const memory = agentMemoryFixture({ workspace, space, sessions, files, script });
-const cli = sandbox(workspace, api.url.origin);
+const cli = sandbox(workspace, api.url.origin, script[0].legacyMod);
+let probe: ReturnType<typeof cli.probe> | undefined;
 const works = exercisesWorks ? workFixture(workspace, space, files, api.url.origin) : null;
 const gates = new Map<string, ReturnType<typeof Promise.withResolvers<void>>>();
 function gate(name: string) {
@@ -211,9 +216,27 @@ async function followUp(owner: Turn, step: Step, id: string) {
   finish(resumed);
 }
 
-function envelope(text: string) {
+function envelope(text: string, main?: string) {
   const value = JSON.parse(text);
   const { bot, rolePath, statePath, preferences, bootstrap, outputDir, task } = value;
+  if (main) {
+    assert.match(
+      outputDir,
+      /^bots\/cos\/deliverables\/[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/,
+    );
+    assert.ok(!trace.some(({ envelope }) => envelope.outputDir === outputDir));
+    if (!bot) {
+      assert.deepEqual(value, { delivery: "cli", task, outputDir });
+      assert.ok(probe?.stdout);
+      assert.equal(trace.at(-1)?.sessionId, main);
+      const last = trace.findLast((item) => item.sessionId === main && item.envelope.bot);
+      assert.ok(last);
+      const role = readFileSync(join(workspace, last.envelope.rolePath));
+      assert.equal(createHash("sha256").update(role).digest("hex"), last.envelope.roleVersion);
+      return value;
+    }
+    assert.equal(bot.slug, "cos");
+  }
   assert.match(bot.slug, /^[a-z0-9-]+$/);
   assert.equal(typeof bot.name, "string");
   assert.equal(rolePath, `bots/${bot.slug}/ROLE.md`);
@@ -247,12 +270,14 @@ async function perform(turn: Turn) {
     turn.summary = { finishReason: "failed", text };
     return;
   }
-  const { outputDir, statePath } = record.envelope;
+  const { outputDir } = record.envelope;
   const run = commands(turn);
   await memory.main(turn, run, step);
-  const state = join(workspace, statePath);
-  if (step.readState) record.state = readFileSync(state, "utf8");
-  if (step.writeState !== undefined) writeFileSync(state, step.writeState);
+  if (step.readState || step.writeState !== undefined) {
+    const state = join(workspace, record.envelope.statePath);
+    if (step.readState) record.state = readFileSync(state, "utf8");
+    if (step.writeState !== undefined) writeFileSync(state, step.writeState);
+  }
   if (step.opening) {
     await run(["say", step.opening]);
     await gate("continue").promise;
@@ -286,7 +311,10 @@ async function perform(turn: Turn) {
   if (step.commands || step.readState) saveTrace();
   if (step.mergedTasks) return;
   if (step.hold) await gate("continue").promise;
-  if (step.work) await works!.deliver(step.work, turn, run);
+  if (step.work) {
+    record.work = await works!.deliver(step.work, turn, run);
+    saveTrace();
+  }
   if (step.file) {
     const { name } = step.file;
     assert.match(outputDir, /^bots\/cos\/deliverables\/[a-f0-9-]{36}$/);
@@ -320,7 +348,10 @@ async function perform(turn: Turn) {
       lastTurnId: turn.id,
       lastTurnSequence: turn.sequence,
     });
-    await run(["artifact", path]);
+    const { artifactId } = await run(["artifact", path]);
+    assert.ok(artifactId);
+    record.artifactId = artifactId;
+    saveTrace();
   }
   if (step.delegate || step.worker) {
     const { handoffId, workerId } = step.delegate
@@ -371,7 +402,10 @@ async function continueTask(active: Turn, updates: Turn[]) {
   }
   current.status = "running";
   const run = commands(current);
-  for (const update of updates) await run(["say", stepFor(update).answer!]);
+  for (const update of updates) {
+    for (const args of stepFor(update).invalidCommands ?? []) await run(args, 400);
+    await run(["say", stepFor(update).answer!]);
+  }
   await gate("continue").promise;
   await run(["say", step.answer!]);
   finish(current);
@@ -434,6 +468,8 @@ const upstream = Bun.serve({
       return json({
         items: [
           {
+            id: "cobo-mount",
+            updatedAt: "2026-01-01T00:00:00.000Z",
             spaceId,
             modSpaceId: "platform",
             mountPath: "/mods/cobo",
@@ -445,11 +481,13 @@ const upstream = Bun.serve({
     }
     if (path === `${root}/commands`) {
       assert.ok(!turns.some((turn) => turn.status === "running"), "setup during activity");
-      cli.probe((await req.json()).command);
+      probe = cli.probe((await req.json()).command);
       return json({ taskRunId: "probe" });
     }
-    if (path === "/api/tasks/probe")
-      return json({ run: { id: "probe", spaceId, status: "completed", result: { exitCode: 0 } } });
+    if (path === "/api/tasks/probe") {
+      assert.ok(probe);
+      return json({ run: { id: "probe", spaceId, status: "completed", result: probe } });
+    }
     if (path === `${root}/fs/stat` || path === `${root}/fs/download`) {
       const target = searchParams.get("path")!;
       if (
@@ -539,7 +577,7 @@ const upstream = Bun.serve({
       }
     }
     const handled = await memory.handle(req);
-    if (handled && path === `${root}/prompt` && script[0].mergedTasks) {
+    if (handled && path === `${root}/prompt` && script[0].mergedTasks && script[0].pass !== null) {
       const final = turns.at(-1)!;
       assert.equal(final.status, "completed");
       assert.equal(final.intent, "steer");
@@ -579,7 +617,7 @@ const upstream = Bun.serve({
           ["deepseek-flash", "cohub", "medium", 120000],
         );
       } else {
-        value = envelope(userText);
+        value = envelope(userText, execution ? undefined : sessionId);
         assert.deepEqual([model, thinkingLevel, contextWindow], ["gpt-6.3-astra", "high", 400000]);
       }
       const history = sessionTurns(sessionId);
@@ -597,15 +635,22 @@ const upstream = Bun.serve({
         assert.equal(sessionId, db.select().from(assistants).get()!.mainSessionId);
         assert.equal(Boolean(active), Boolean(step.live));
         assert.equal(intent, "followup");
-        const { task, bot } = value;
-        assert.equal(task, step.task);
-        assert.equal(bot.slug, "cos");
+        assert.deepEqual(content, [{ type: "text", text: userText }]);
+        if (step.live) {
+          const match =
+            /^<system-reminder>The user sent a new message while you were working: ("[^<>\r\n]*") Address it briefly if needed and fold it into your current work as you continue this turn\.<\/system-reminder>$/.exec(
+              value.task,
+            );
+          assert.ok(match);
+          assert.equal(JSON.parse(match[1]), step.task);
+        } else assert.equal(value.task, step.task);
         assert.equal(typeof compactFirst, "boolean");
-        trace.push({ sessionId, compactFirst, envelope: value, results: [] });
+        const promptHash = createHash("sha256").update(userText).digest("hex");
+        trace.push({ sessionId, compactFirst, envelope: value, promptHash, results: [] });
         saveTrace();
         const user = db.select().from(messages).where(eq(messages.id, clientMessageId)).get();
         assert.equal(user?.itemJson.role, "user");
-        assert.deepEqual(user?.itemJson.parts, [{ type: "markdown", text: task }]);
+        assert.deepEqual(user?.itemJson.parts, [{ type: "markdown", text: step.task }]);
       }
       const id = crypto.randomUUID();
       const turn = {
@@ -635,7 +680,9 @@ const upstream = Bun.serve({
 process.env.COHUB_WS_URL = upstream.url.origin;
 const env = {
   NODE_ENV: "test",
-  COBO_DB_PATH: process.argv[4] ?? ":memory:",
+  COBO_DB_PATH:
+    process.argv[4] ??
+    (script.some((step) => step.live) ? join(workspace, "../cobo.sqlite") : ":memory:"),
   COBO_INTEGRATION: "agent",
   COBO_ORIGIN: api.url.origin,
   COHUB_SPACE_ID: "host",

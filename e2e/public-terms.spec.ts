@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { createCoboClient } from "../packages/sdk/src";
-import { agentTest } from "./parity";
+import { agentTest, expectDelta } from "./parity";
 import { isWorkAsset, mountWork, serveWorks } from "./work-origin";
 
 test.use({
@@ -54,7 +54,7 @@ const script = scenario("{{origin}}");
 agentTest(
   "explicit user, CLI, card and memory text round-trips without filtering or rewriting links",
   [opening, script.publish, script.recall],
-  async ({ page, workspace, send, settled, reload, snapshot }) => {
+  async ({ page, workspace, send, settled, reload, snapshot, trace }) => {
     const origin = new URL(page.url()).origin;
     const { url, note, task, answer, spec, recall } = scenario(origin);
     const external: string[] = [];
@@ -100,6 +100,20 @@ agentTest(
       { role: "assistant", parts: [{ type: "markdown" }] },
     ]);
     expect(state.artifacts).toEqual([]);
+    const [, publish] = await trace();
+    expectDelta(publish, task);
+    const message = state.thread[5];
+    const part = message.parts[0];
+    if (part.type !== "interaction" || part.spec.component.kind !== "work")
+      throw new Error("Expected a delivered work");
+    expect(publish.work).toMatchObject({
+      messageId: message.id,
+      blockId: part.blockId,
+      workId: part.spec.component.workId,
+    });
+    expect(await readFile(join(workspace, publish.envelope.outputDir, "index.html"))).toEqual(
+      await readFile(join(workspace, "published.html")),
+    );
     expect(state.memory).toMatchObject([{ text: note }]);
     expect(JSON.stringify(state)).not.toMatch(
       /\[private\]|works\.cohub\.live|assetKey|interaction-json/,

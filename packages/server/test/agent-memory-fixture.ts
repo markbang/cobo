@@ -98,7 +98,7 @@ export type MemoryStep = {
   task: string;
   mergedTasks?: string[];
   tool?: { action: "learn" | "remember" | "forget"; text: string };
-  pass?: { scope: "shared" | "personal"; text: string }[];
+  pass?: { scope: "shared" | "personal"; text: string }[] | null;
   core?: { shared: string[]; personal: string[] };
 };
 
@@ -157,7 +157,7 @@ export function agentMemoryFixture({
     async main(turn: MainTurn, run: RunCli, step: MemoryStep) {
       if (upgraded) assert.equal(turn.sessionId, "old-cos");
       const { core, tool } = step;
-      if (tool?.action !== "forget") expectedPasses.set(step.task, step);
+      if (tool?.action !== "forget" && step.pass !== null) expectedPasses.set(step.task, step);
       const { preferences } = JSON.parse(turn.userText);
       if (core) {
         for (const scope of ["shared", "personal"] as const) {
