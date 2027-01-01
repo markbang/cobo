@@ -9,6 +9,7 @@ import type { Environment, Service, Workspace } from "../service";
 import { botForSession, forBot } from "../team";
 import { automationCommand, authorizeLoopTurn } from "./automation";
 import { collaborationCommand, workerOwner } from "./collaboration";
+import { searchCommand } from "./search";
 import type { CliCall } from "./types";
 import { workbenchCommand } from "./workbench";
 
@@ -25,6 +26,8 @@ const commands = {
   work: workbenchCommand,
   "artifact-list": workbenchCommand,
   memory: workbenchCommand,
+  "memory-search": searchCommand,
+  "history-search": searchCommand,
   notify: workbenchCommand,
   "notification-list": workbenchCommand,
   "notification-read": workbenchCommand,
@@ -94,6 +97,8 @@ async function deliver(workspace: Workspace, call: CliCall) {
   const { db, userId, space } = workspace;
   const { source, action, sessionId, turnId, deliveryKey, payload } = call;
   const command = commands[action as keyof typeof commands];
+  // A search retry must use current permissions and data, even after an edit or forget.
+  if (command === searchCommand) return command(authorized(workspace, call), call);
   // One file event can match several independently configured automation hooks.
   const identity =
     source === "hook"
