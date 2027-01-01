@@ -894,7 +894,7 @@ test("legacy file retries still require write evidence and safe bytes", async ()
   }
 });
 
-test("a refresh keeps the user item busy until verification and blocks concurrent sends to its Bot", async () => {
+test("a refresh preserves both user messages while the same Bot verifies them in flight", async () => {
   const { start, observed } = fixture();
   const { alice, db } = start();
   Object.assign(observed, { fault: "hold", response: `PRIVATE RAW ${question}` });
@@ -903,11 +903,22 @@ test("a refresh keeps the user item busy until verification and blocks concurren
   expect(initial.thread).toMatchObject([{ role: "user", status: "streaming" }]);
   await observed.verifying.promise;
   expect((await alice.workbench()).thread).toEqual(initial.thread);
-  await expect(alice.sendMessage({ text: "Again" }, owner)).rejects.toMatchObject({ status: 409 });
   expect(observed.prompts).toHaveLength(1);
+  observed.verifying = Promise.withResolvers<void>();
+  const followup = await alice.sendMessage({ text: "Again" }, owner);
+  expect(followup.thread).toMatchObject([
+    initial.thread[0],
+    { role: "user", status: "streaming", parts: [{ type: "markdown", text: "Again" }] },
+  ]);
+  await observed.verifying.promise;
+  expect(observed.prompts.map((prompt) => JSON.parse(prompt.content[0].text).task)).toEqual([
+    "怎么排？",
+    "Again",
+  ]);
+  expect((await alice.workbench()).thread).toEqual(followup.thread);
   observed.release.resolve();
-  const final = await finish(alice, initial);
-  expect(final.thread).toEqual([{ ...initial.thread[0], status: "complete" }]);
+  const final = await finish(alice, followup);
+  expect(final.thread).toEqual(followup.thread.map((item) => ({ ...item, status: "complete" })));
   expect(final.decisions).toBeEmpty();
   expect(final.artifacts).toBeEmpty();
   expect(JSON.stringify(db.select().from(messages).all())).not.toMatch(

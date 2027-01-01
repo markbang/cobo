@@ -83,6 +83,8 @@ NODE_ENV=test COBO_AUTH_MODE=dev COBO_DB_PATH=:memory: \
 
 **Agent v3** 使用原生 `agent` / `full_access`，不降级为直聊。主会话（包括交接和 worker 唤醒）默认使用 `gpt-6.3-astra`、`high`、`400000` 上下文。空闲会话符合条件时，提示缓存过期后请求先压缩上下文，取不到 TTL 时按 45 分钟判断。
 
+成员忙时也能继续发消息、回答卡片，不用等交接、后台任务或盯办结束。比如 PM 正在整理验收清单，你可以追发「只列阻塞上线的问题」。如果追发并入当前任务，PM 会先简短确认，再按新要求交付一次。若上一轮刚好结束，这条消息会进入下一轮，无需重发。
+
 模型直接输出的文字是**私密工作笔记**。v3 任务（`"delivery":"cli"`）只有主会话能显式发送消息（`cobo say`）、选项卡（`cobo card`）、文件（`cobo artifact`）和提醒（`cobo notify`）。全队动态通过 SSE 更新。长任务一轮可发多条消息；检查成功但无事可报时，静默结束，不留空白气泡。请求中断只显示错误，不展示私密输出。重试前先核对已有交付。
 
 ### 沙箱 CLI
@@ -113,7 +115,7 @@ cobo notification list
 
 沿用[直聊模式](#直聊模式)的 Logto 登记、构建和运行时密钥，改用 `COBO_INTEGRATION=agent`。`COHUB_SPACE_ID` 设为真实服务宿主，`COBO_PLATFORM_MOD_SPACE_ID` 指向另一个私有 Mod 工作区，两者均不运行用户任务。为用户开放最新 Save 的读取权限，并在各自工作区授予会话、原生提问、命令、任务状态、文件、挂载及所需定时任务和钩子权限。使用 Webhook 时，在服务端配置稳定的 `COBO_WEBHOOK_SECRET`，遵循[签名投递协议](./packages/server/src/webhooks.md)。
 
-**发布前固定回调地址。** CLI 只使用 [`tools/origin.ts`](./packages/cobo-cli/platform-mod/tools/origin.ts) 中的可信发布地址。部署到别处时，部署者须将该文件中的地址改为浏览器和沙箱都可达、与 `COBO_ORIGIN` 完全一致的 HTTPS 源，再单独发布匹配的 Save。不接受运行时指定地址，不跟随重定向。发布 [`platform-mod/`](./packages/cobo-cli/platform-mod/) 内全部内容，包括隐藏目录和兼容工具，**不要**用 `full` 的 CLI 构建产物。沙箱需有 Node.js 26、Bash、`flock` 和位于 `PATH` 的可写目录 `/home/node/.local/bin`。安装脚本写入 `/home/node/.local/bin/cobo`；准备任务时会重复执行安装并检查路径和帮助，已运行的沙箱同样适用。遇到非托管的同名命令请先移走。
+**发布前固定回调地址。** CLI 只使用 [`tools/origin.ts`](./packages/cobo-cli/platform-mod/tools/origin.ts) 中的可信发布地址。部署到别处时，部署者须将该文件中的地址改为浏览器和沙箱都可达、与 `COBO_ORIGIN` 完全一致的 HTTPS 源，再单独发布匹配的 Save。不接受运行时指定地址，不跟随重定向。发布 [`platform-mod/`](./packages/cobo-cli/platform-mod/) 内全部内容，包括隐藏目录和兼容工具，**不要**用 `full` 的 CLI 构建产物。沙箱需有 Node.js 26、Bash、`flock` 和位于 `PATH` 的可写目录 `/home/node/.local/bin`。安装脚本写入 `/home/node/.local/bin/cobo`；空闲时准备任务会重复执行安装并检查路径和帮助。工作期间追发需已挂载正确的 Mod，不重复安装。遇到非托管的同名命令请先移走。
 
 仅 Agent 开放 `POST /api/internal/cli/:action`，使用平台短期 `COHUB_EXECUTION_TOKEN`，不使用浏览器或宿主凭据，也不依赖本地签名密钥。服务端向 Cohub 核实真实用户、比对已就绪的工作区绑定；轮次回调核验所属会话和活跃轮次，钩子另验来源与事件绑定。回调不能新建或初始化工作区，记忆会话不能使用 CLI。
 

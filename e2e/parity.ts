@@ -15,8 +15,9 @@ const privateData =
 type Agent = {
   page: Page;
   workspace: string;
-  advance: (name: "continue" | "finish" | "report") => void;
-  send: (task: string) => Promise<string>;
+  advance: (name: "continue" | "finish" | "report" | "pass") => void;
+  reload: () => Promise<void>;
+  send: (task: string, nextDraft?: string) => Promise<string>;
   snapshot: () => Promise<WorkbenchSnapshot>;
   settled: (id: string, status?: "complete" | "failed") => Promise<WorkbenchSnapshot>;
 };
@@ -45,16 +46,49 @@ export function agentTest(title: string, script: Step[], check: (agent: Agent) =
       const snapshot = () => client.workbench();
       const initial = await snapshot();
       expect(initial.thread).toEqual([]);
+      let reloads = 0;
+      let submissions = 0;
       const refreshes: string[] = [];
       page.on("request", (request) => {
+        if (request.url() === `${origin}/api/messages`) submissions++;
         if (new URL(request.url()).pathname === "/api/workbench") refreshes.push(request.url());
       });
-      async function send(task: string) {
-        await page.getByRole("textbox", { name: "消息" }).fill(task);
-        const sent = page.waitForResponse(`${origin}/api/messages`);
-        await page.getByRole("button", { name: "发送", exact: true }).click();
+      async function assertConsent() {
+        expect(
+          await page.evaluate(
+            (key) => localStorage.getItem(key),
+            `cobo-agent-v2:${initial.viewer.id}`,
+          ),
+        ).toBe("yes");
+      }
+      async function reload() {
+        await assertConsent();
+        reloads++;
+        const connected = page.waitForResponse(`${origin}/api/events`);
+        await page.reload();
+        expect((await connected).headers()["content-type"]).toContain("text/event-stream");
+        await assertConsent();
+      }
+      async function send(task: string, nextDraft?: string) {
+        const field = page.getByRole("textbox", { name: /^(消息|Message)$/ });
+        const submit = page.getByRole("button", { name: /^(发送|Send)$/ });
+        if ((await field.inputValue()) !== task) await field.fill(task);
+        await expect(submit).toBeEnabled();
+        const count = submissions;
+        const sent = page.waitForResponse(`${origin}/api/messages`, { timeout: 5000 });
+        await submit.click();
+        if (nextDraft) {
+          await expect(submit).toBeDisabled();
+          await field.fill(nextDraft);
+          await expect(submit).toBeDisabled();
+          await field.press("Control+Enter");
+          server.stdin.write("accept\n");
+        }
         const response = await sent;
-        expect(response.ok()).toBe(true);
+        expect(response.status()).toBe(200);
+        expect(response.request().headers()["x-cobo-allow-agent"]).toBe(initial.viewer.id);
+        await expect(field).toHaveValue(nextDraft ?? "");
+        expect(submissions).toBe(count + 1);
         const state: WorkbenchSnapshot = await response.json();
         expect(state.agent).toBe(true);
         expect(JSON.stringify(state)).not.toMatch(privateData);
@@ -78,30 +112,49 @@ export function agentTest(title: string, script: Step[], check: (agent: Agent) =
         workspace,
         advance: (name) => server.stdin.write(name + "\n"),
         send,
+        reload,
         snapshot,
         settled,
       });
-      expect(refreshes).toEqual([]);
+      expect(refreshes).toHaveLength(reloads);
       await expect(page.locator("body")).not.toContainText(privateData);
       expect(await page.pageErrors()).toEqual([]);
 
       // Replay every feed update, not just the last rendered state: no private draft or transient bubble.
       const final = await snapshot();
       let cursor = initial.cursor;
+      const accepted: string[] = [];
       for await (const frame of client.watch(initial, AbortSignal.timeout(5000))) {
         expect(frame.cursor).toBe(++cursor);
+        const users = frame.thread.filter((item) => item.role === "user");
+        if (users.length > accepted.length) {
+          const user = users.at(-1)!;
+          expect(user.status).toBe("streaming");
+          expect(final.thread).toContainEqual(
+            expect.objectContaining({ id: user.id, role: "user", parts: user.parts }),
+          );
+          accepted.push(user.id);
+        }
+        expect(users.map((item) => item.id)).toEqual(accepted);
+        expect(frame.thread.map((item) => item.id)).toEqual(
+          final.thread.slice(0, frame.thread.length).map((item) => item.id),
+        );
         expect(JSON.stringify(frame)).not.toMatch(privateData);
         expect(
           frame.bots!.every((bot) => final.bots!.some((member) => member.slug === bot.slug)),
         ).toBe(true);
-        for (const item of frame.thread.filter((item) => item.role === "assistant")) {
-          expect(item.status).toBe("complete");
+        for (const item of frame.thread) {
+          if (item.role === "user" && item.status === "streaming") continue;
+          if (item.role === "assistant") expect(item.status).toBe("complete");
           expect(item.parts.length).toBeGreaterThan(0);
           expect(final.thread).toContainEqual(item);
         }
         if (cursor >= final.cursor) break;
       }
       expect(cursor).toBe(final.cursor);
+      expect(accepted).toEqual(
+        final.thread.filter((item) => item.role === "user").map((item) => item.id),
+      );
     } finally {
       server.kill();
       await rm(dir, { recursive: true, force: true });

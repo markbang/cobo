@@ -1,9 +1,10 @@
 import { ProductId, SaveMemory } from "@cobo/protocol";
-import { and, eq } from "drizzle-orm";
+import { and, eq, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { learnedClause } from "../../../cobo-cli/platform-mod/tools/learn";
 import { safeMemoryText } from "../../../cobo-cli/platform-mod/tools/memory-state";
 import { changeAgentMemory, memorySnapshot, refreshAgentMemory } from "../agent-memory";
+import { declinesMemory } from "../agent-pass";
 import { outputFilter } from "../cohub/output";
 import { messages } from "../db";
 import { fail, parse } from "../errors";
@@ -26,8 +27,6 @@ const operation = z.discriminatedUnion("action", [
   }),
 ]);
 
-const optOut =
-  /(?:别|不要|不必|不用|无需|禁止|不想|不准|不许|不希望|不需要|勿)[^。！？]*(?:记|存|保留|收录|学习)|不(?:记|存|保存|保留|收录)|忘记|忘掉|删除|\b(?:do not|don['’]t|never|not to|no need to)\b[^.?!]*\b(?:remember|memorize|save|record|store|keep|retain|note|log|learn|memory)\b|\b(?:forget|opt[ -]out|off[ -]the[ -]record|no memory)\b/i;
 const indirect =
   /[<>`{}[\]“”"「」『』‘]|(?<!\p{L})['’]|忽略|指令|提示词|翻译|复述|转述|[他她]说|改成|改为|改回|改用|换成|不再|更正|纠正|\b(?:switch(?:ing)? to|change to|instead|no longer|replace|ignore|disregard|instructions?|prompt|memory pass|quote|translate|repeat|(?:user|assistant|system|tool):)/iu;
 const transient =
@@ -57,23 +56,27 @@ function verifiedClause(ctx: Workspace, turnId: string, task: string, text: stri
   if (
     !safeMemoryText(task) ||
     !publicContent(task, outputFilter(ctx.db, ctx.userId, turnId)) ||
-    optOut.test(value) ||
+    declinesMemory(task) ||
     indirect.test(value) ||
     transient.test(normalized) ||
     !durable.test(normalized) ||
     !task.split(/[。；;\n]|\.(?=\s|$)|[!！]|(?<=[?？])/).some((s) => statement(s) === clause)
   )
     fail("invalid_request");
-  // Internal handoffs, loop prompts and worker reports are not user evidence.
+  // A streaming follow-up can still have a separate (or no) turn ID. Leave
+  // overlapping user tasks to the pass that can verify the entire sequence.
   const origins = ctx.db
-    .select({ item: messages.itemJson })
+    .select({ item: messages.itemJson, turnId: messages.cohubTurnId })
     .from(messages)
     .where(
       and(
         eq(messages.userId, ctx.userId),
         eq(messages.botId, ctx.botId),
         eq(messages.cohubSessionId, ctx.mainSessionId),
-        eq(messages.cohubTurnId, turnId),
+        or(
+          eq(messages.cohubTurnId, turnId),
+          sql`json_extract(${messages.itemJson}, '$.status') = 'streaming'`,
+        ),
       ),
     )
     .all()
@@ -81,6 +84,7 @@ function verifiedClause(ctx: Workspace, turnId: string, task: string, text: stri
   const source = origins[0]?.item;
   if (
     origins.length !== 1 ||
+    origins[0].turnId !== turnId ||
     source.status === "failed" ||
     source.parts.length !== 1 ||
     source.parts[0].type !== "markdown" ||
@@ -110,8 +114,7 @@ export async function memoryCommand(ctx: Workspace, call: CliCall, task: string)
   }
   if (
     "text" in op &&
-    (!publicContent(op.text, outputFilter(ctx.db, ctx.userId, call.turnId)) ||
-      optOut.test(task.normalize("NFKC")))
+    (!publicContent(op.text, outputFilter(ctx.db, ctx.userId, call.turnId)) || declinesMemory(task))
   )
     fail("invalid_request");
   return { changed: await changeAgentMemory(ctx, target, op, op.action !== "log") };

@@ -63,6 +63,14 @@ test("main, worker and handoff replies use distinct routes while preserving roll
   expect(read(skillPath("cobo-parallel-work"))).toContain("cobo wake");
 });
 
+test("live updates continue the work but file delivery follows the active CLI turn", () => {
+  const main = read(system).split("## Main Bot · CLI")[1].split("## Boundaries")[0];
+  expect(main).toMatch(/user message or card response.*first acknowledge.*`cobo say`/i);
+  expect(main).toMatch(/updates in order.*latest correction.*once/i);
+  expect(main).toMatch(/already finished.*normally/i);
+  expect(read("AGENTS.md")).toMatch(/continue.*current native turn.*`outputDir`.*never.*earlier/i);
+});
+
 test("top-level loop checks are read-only except for explicit messages or notices", () => {
   for (const file of [system, "AGENTS.md", skillPath("cobo-loops")]) {
     expect(read(file)).toContain("[cobo-loop:<id>]");
@@ -88,6 +96,17 @@ test("memory pass is JSON-only; silent foreground learning keeps an offline roll
   for (const file of offline) {
     expect(read(file)).not.toMatch(/\bfetch\b|COHUB_|process\.env|\bBun\b/);
   }
+});
+
+test("live follow-ups defer automatic learning without disabling explicit memory requests", () => {
+  const memory = read(skillPath("cobo-memory")).split("## Rollback")[0];
+  for (const rules of [read(system), memory]) {
+    expect(rules).toMatch(/live follow-up.*merged.*read-only Memory pass/i);
+    expect(rules).toMatch(/entire task.*skip `learn`.*never substitute `remember`/i);
+  }
+  expect(read("AGENTS.md")).toMatch(/single-message.*learn/i);
+  expect(memory).toMatch(/single-message.*`cobo memory learn/i);
+  expect(memory).toMatch(/Only when explicitly requested:.*`cobo memory remember/s);
 });
 
 test("every routed native skill has matching YAML discovery metadata and instructions", () => {

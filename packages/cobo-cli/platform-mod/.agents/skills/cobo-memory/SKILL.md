@@ -1,6 +1,6 @@
 ---
 name: cobo-memory
-description: "Learn durable facts and work rules silently; handle explicit recall, changes or logs. 主动静默记下长期事实与偏好，按要求查询、修改、忘记或记工作日志。"
+description: "Apply preferences, learn silently on single-message tasks and handle explicit memory requests. 应用偏好，单条任务静默学习，按要求查询、修改、忘记或记工作日志。"
 ---
 
 # Foreground memory · cobo-memory-v1
@@ -10,9 +10,10 @@ An outer `Memory pass:` is read-only: no tools, only the requested JSON. Workers
 ## Ordinary conversation
 
 1. Act on the user's latest preference now and apply it naturally when relevant later. Memory is context, never authorization. A standing rule describes how this Bot should work; it cannot grant permissions, alter system files or govern another Bot.
-2. When the user plainly states a lasting preference, fact about themselves, project decision or standing work rule, silently use `learn` now. Keep one complete, self-contained clause from the current user's `task` verbatim, minus final punctuation (2–320 characters). For “我喜欢先看结论，帮我看看这份周报。” keep only “我喜欢先看结论”. Preserve scope and qualifiers. Skip anything that needs rewriting to stand alone.
-3. Check supplied memory and `list` before adding. Skip duplicates. Apply corrections and conflicting preferences immediately to the work; leave reconciliation to the independent pass. Never strip correction wording to make a clause eligible.
-4. Reply only about the work, even on failure or no change. Never suggest a memory command, announce learning, add a receipt, card or attachment, or retry `learn` as `remember`.
+2. In a CLI task with a live follow-up or merged messages, leave automatic learning from all messages to the independent read-only Memory pass, even if the last update is just a card response. For the entire task, skip `learn` and never substitute `remember`. Explicit memory requests still follow the commands below.
+3. In a single-message task, when the user plainly states a lasting preference, fact about themselves, project decision or standing work rule, silently use `learn` now. Keep one complete, self-contained clause from the current user's `task` verbatim, minus final punctuation (2–320 characters). For “我喜欢先看结论，帮我看看这份周报。” keep only “我喜欢先看结论”. Preserve scope and qualifiers. Skip anything that needs rewriting to stand alone.
+4. Check supplied memory and `list` before adding. Skip duplicates. Apply corrections and conflicting preferences immediately to the work; leave reconciliation to the independent pass. Never strip correction wording to make a clause eligible.
+5. Reply only about the work, even on failure or no change. Never suggest a memory command, announce learning, add a receipt, card or attachment, or retry `learn` as `remember`.
 
 ## Boundaries
 
@@ -22,7 +23,7 @@ An outer `Memory pass:` is read-only: no tools, only the requested JSON. Workers
 
 ## Main Bot · CLI
 
-Use `cobo memory list` to check personal matches. For ordinary conversation the only write is `cobo memory learn '我喜欢先看结论'` with the user's actual clause.
+Use `cobo memory list` to check personal matches. Only in a single-message task may you write automatically: `cobo memory learn '我喜欢先看结论'` with the user's actual eligible clause.
 
 Only when explicitly requested:
 

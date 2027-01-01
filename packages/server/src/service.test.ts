@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import type { WorkbenchSnapshot } from "@cobo/protocol";
 import { createCohubClient } from "@neta-art/cohub";
 import { eq } from "drizzle-orm";
+import * as memory from "./agent-pass";
 import { findUser, registerUser } from "./auth/users";
 import { assistants, bots, messages, workers } from "./db";
 import type { Feed } from "./feed";
@@ -23,7 +24,9 @@ function fixture() {
     async fetch(req) {
       const { pathname } = new URL(req.url);
       requests.push(`${req.method} ${pathname}`);
-      const match = /^\/api\/sessions\/main\/turns\/(wakeup|silent|late|stopped)$/.exec(pathname);
+      const match = /^\/api\/sessions\/main\/turns\/(wakeup|silent|late|stopped|T[012])$/.exec(
+        pathname,
+      );
       if (match && req.headers.get("authorization") === "Bearer browser") {
         const id = match[1];
         observed.resolve();
@@ -35,7 +38,17 @@ function fixture() {
             sessionId: "main",
             userUuid: "alice",
             executionKind: "agent",
+            userText: `source-${id}`,
+            intent: id === "T1" || id === "T2" ? "steer" : "followup",
             status: id === "stopped" ? "failed" : "completed",
+            ...(id === "T0" && {
+              status: "interrupted",
+              summary: { reason: "steer", continuedByTurnId: "T1" },
+            }),
+            ...(id === "T1" && {
+              status: "merged",
+              summary: { reason: "merge", mergedIntoTurnId: "T2" },
+            }),
             assistantText: "never import private notes",
           },
         });
@@ -226,6 +239,61 @@ test("only first workbench access recovers interrupted turns and respects alread
   add("working", "third", "user");
   expect((await open()).at(-1)?.status).toBe("streaming");
 });
+
+test.each([false, true])(
+  "restart binds the whole steer chain once (partly settled: %s)",
+  async (partial) => {
+    const { service, db, binding, execution, browser, release, requests } = fixture();
+    db.insert(assistants).values(binding).run();
+    db.update(bots)
+      .set({ mainSessionId: "pm-main", memorySessionId: "pm-memory" })
+      .where(eq(bots.slug, "pm"))
+      .run();
+    const tasks = ["First request", "Follow-up", "Final change"];
+    tasks.forEach((text, index) => {
+      const id = `question-${index}`;
+      const completed = partial && index === 0;
+      db.insert(messages)
+        .values({
+          id,
+          userId: binding.userId,
+          cohubSessionId: "main",
+          cohubTurnId: completed ? "T2" : `T${index}`,
+          itemJson: {
+            id,
+            role: "user",
+            parts: [{ type: "markdown", text }],
+            status: completed ? "complete" : "streaming",
+            createdAt: 1,
+          },
+          createdAt: 1,
+        })
+        .run();
+    });
+    const pass = spyOn(memory, "afterAgentTurn").mockResolvedValue(undefined);
+    try {
+      await service.run(execution(), ({ feed }) => feed.setMemory([]), existingOnly);
+      const feed = await service.run(browser, ({ feed }) => feed);
+      release();
+      const thread = await settled(feed);
+      expect(thread.map((item) => item.status)).toEqual(Array(3).fill("complete"));
+      expect(
+        db
+          .select()
+          .from(messages)
+          .all()
+          .map((row) => row.cohubTurnId),
+      ).toEqual(["T2", "T2", "T2"]);
+      await service.run(browser, () => {});
+      expect(pass).toHaveBeenCalledTimes(1);
+      expect(pass.mock.calls[0].slice(1, 3)).toEqual(["T2", tasks]);
+      expect(requests.every((request) => request.startsWith("GET"))).toBeTrue();
+      expect(JSON.stringify(thread)).not.toMatch(/private notes|source-T/);
+    } finally {
+      pass.mockRestore();
+    }
+  },
+);
 
 test("only a verified workbench visit resumes an unfinished collaboration after a restart", async () => {
   const { service, db, requests, execution, binding, browser, observed } = fixture();

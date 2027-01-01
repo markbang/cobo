@@ -3,8 +3,10 @@ import { createHmac, randomBytes } from "node:crypto";
 import type { WorkbenchSnapshot } from "@cobo/protocol";
 import { createCoboClient } from "../../sdk/src";
 import { findUser, registerUser } from "./auth/users";
-import { assistants, decisions, hookDeliveries, messages } from "./db";
+import { FakeCohubAdapter, SdkCohubAdapter } from "./cohub";
+import { assistants, decisions, hookDeliveries, messages, workers } from "./db";
 import { createApiRuntime } from "./index";
+import { addAgentCard } from "./thread";
 
 const key = randomBytes(32).toString("hex");
 const readScopes = ["space.view", "file.view"];
@@ -516,6 +518,111 @@ test("cron readback and dynamic hook routing respect enablement, replay and even
   expect((await post("fs-sync", changed, hook)).status).toBe(200);
   expect((await post("fs-sync", { ...changed, eventId: "during-run" }, hook)).status).toBe(200);
   expect(count).toBe(2);
+});
+
+test("agent HTTP accepts overlapping messages and an active card without allowing automation or consent bypass", async () => {
+  const origin = "https://cobo.invalid";
+  const { app, service, close } = createApiRuntime({
+    NODE_ENV: "test",
+    COBO_INTEGRATION: "agent",
+    COBO_DB_PATH: ":memory:",
+    COBO_ORIGIN: origin,
+    COHUB_SPACE_ID: "host",
+    COBO_PLATFORM_MOD_SPACE_ID: "mod",
+    COHUB_BASE_URL: "http://127.0.0.1:1",
+    LOGTO_APP_ID: "fixture",
+    LOGTO_APP_SECRET: randomBytes(32).toString("hex"),
+    LOGTO_COOKIE_SECRET: key,
+  });
+  const { db } = service;
+  const profile = {
+    logtoSub: "alice",
+    cohubUserId: "alice",
+    displayName: "Alice",
+    email: null,
+    avatarUrl: null,
+  };
+  registerUser(db, profile);
+  const owner = { ...findUser(db, profile)!, accessToken: "fixture" };
+  const space = await new FakeCohubAdapter("alice").createSpace({ origin, modSpaceId: "mod" });
+  const upstream = spyOn(SdkCohubAdapter.prototype, "getSpace").mockResolvedValue(space);
+  const release = Promise.withResolvers<void>();
+  cleanups.push(async () => {
+    release.resolve();
+    upstream.mockRestore();
+    await close();
+  });
+  spyOn(service.auth, "readPrincipal").mockResolvedValue(owner);
+  const mainSessionId = await space.createSession("main");
+  db.insert(assistants)
+    .values({
+      userId: owner.userId,
+      cohubSpaceId: space.id,
+      mainSessionId,
+      spaceState: "ready",
+      setupVersion: -1,
+    })
+    .run();
+  const card = await service.run(owner, (ctx) => {
+    addAgentCard(ctx, "earlier", "pick", {
+      version: 1,
+      fallback: "Pick",
+      component: { kind: "decision", title: "Pick", options: [{ id: "go", label: "Go" }] },
+    });
+    return ctx.feed.snapshot().decisions[0];
+  });
+  db.insert(workers)
+    .values({
+      userId: owner.userId,
+      botId: "cos",
+      cohubSpaceId: space.id,
+      ownerSessionId: mainSessionId,
+      id: "worker",
+      sessionId: "worker-session",
+      spawnKey: "spawn",
+      turnId: "worker-turn",
+      status: "running",
+    })
+    .run();
+  const checked: unknown[][] = [];
+  space.prepareAgent = async (...args) => {
+    checked.push(args);
+  };
+  const submitted: string[] = [];
+  space.stream = async function* (input) {
+    const turnId = `queued-${submitted.push(input.task!)}`;
+    await release.promise;
+    input.onAccepted!(turnId);
+    yield { turnId, text: "", done: true };
+  };
+  const post = (path: string, payload: object, consent = owner.userId) =>
+    app.request(`/api/${path}`, {
+      method: "POST",
+      headers: { origin, "content-type": "application/json", "x-cobo-allow-agent": consent },
+      body: JSON.stringify(payload),
+    });
+  const action = {
+    type: "decision.resolve",
+    messageId: card.messageId,
+    blockId: card.blockId,
+    optionId: "go",
+  };
+  const responses = await Promise.all([
+    post("messages", { text: "One" }),
+    post("messages", { text: "Two" }),
+    post("interactions", action),
+  ]);
+  expect(responses.map((response) => response.status)).toEqual([200, 200, 200]);
+  expect(submitted).toEqual(["One"]);
+  expect(checked).toEqual(Array(3).fill([mainSessionId, "mod", true, true]));
+  expect((await responses[2].json()).thread.slice(1)).toMatchObject(
+    ["One", "Two", "Go"].map((text) => ({ role: "user", status: "streaming", parts: [{ text }] })),
+  );
+  expect((await post("messages", { text: "Unconsented" }, "other")).status).toBe(403);
+  expect((await post("interactions", action)).status).toBe(409);
+  expect((await post("loops", { title: "Check", trigger: { kind: "webhook" } })).status).toBe(409);
+  expect(db.select().from(messages).all()).toHaveLength(4);
+  release.resolve();
 });
 
 test("settled turn fetches canonical text, runs one memory pass and never recurses", async () => {

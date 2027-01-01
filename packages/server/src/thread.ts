@@ -8,8 +8,8 @@ import {
   type MessagePart,
 } from "@cobo/protocol";
 import { and, eq } from "drizzle-orm";
-import { coreMemory, memorySnapshot } from "./agent-memory";
-import { afterAgentTurn } from "./agent-pass";
+import { coreMemory } from "./agent-memory";
+import { trackSubmission } from "./agent-submissions";
 import { readViewer } from "./auth";
 import type { Prompt } from "./cohub";
 import { outputFilter } from "./cohub/output";
@@ -255,7 +255,7 @@ export function send(ctx: Workspace, input: string | InteractionAction) {
     const agent = ctx.feed.integration === "agent";
     const reply = agent ? user : addMessage(ctx, "assistant", []);
     const task = agent
-      ? { ...agentTask(ctx, text, coreMemory(ctx)), privateNotes: true }
+      ? { ...agentTask(ctx, text, coreMemory(ctx)), privateNotes: true, liveFollowup: true }
       : ctx.feed.integration === "direct"
         ? { text, chatSystem: chatSystem(ctx) }
         : { text: ctx.offline ? text : botPrompt(ctx, `[cobo-user] ${JSON.stringify(text)}`) };
@@ -337,37 +337,32 @@ export function importReply(ctx: Workspace, turnId: string, text: string) {
 
 // The user item owns the turn lifecycle. Only explicit deliveries create assistant items.
 async function runAgent(ctx: Workspace, user: ThreadItem, prompt: Prompt) {
-  const before = memorySnapshot(ctx);
+  const submission = trackSubmission(ctx, user.id, prompt.task!);
   let turnId: string | undefined;
   let complete = false;
   try {
+    // Only serialize native acceptance, never the HTTP response or model execution.
+    if (submission.previous) await submission.previous;
+    ctx.signal.throwIfAborted();
     const source = ctx.space.stream({
       ...prompt,
+      isUserTurn: submission.isUserTurn,
       onAccepted(id) {
-        if (!id || turnId) fail("conflict");
-        // A CLI callback may commit before the prompt response reaches us.
-        const existing = ctx.db
-          .select()
-          .from(messages)
-          .where(and(eq(messages.userId, ctx.userId), eq(messages.cohubTurnId, id)))
-          .all();
-        if (
-          existing.some(
-            (row) =>
-              row.botId !== ctx.botId ||
-              row.cohubSessionId !== ctx.mainSessionId ||
-              row.itemJson.role !== "assistant" ||
-              row.itemJson.status !== "complete",
-          )
-        )
-          fail("conflict");
+        if (turnId) fail("conflict");
+        submission.verify(id);
         write(ctx, user, id);
         turnId = id;
+        submission.accepted();
       },
     });
     for await (const reply of source) {
       if (!turnId || reply.turnId !== turnId) fail("unavailable");
       if (reply.done) {
+        if (reply.mergedIntoTurnId !== undefined) {
+          if (reply.mergedIntoTurnId === turnId) fail("unavailable");
+          submission.verify(reply.mergedIntoTurnId, true);
+          turnId = reply.mergedIntoTurnId;
+        }
         complete = true;
         break;
       }
@@ -375,15 +370,13 @@ async function runAgent(ctx: Workspace, user: ThreadItem, prompt: Prompt) {
   } catch {
     complete = false;
   }
-  // Shutdown stops the observer, not the accepted native turn. Startup resumes its binding.
-  if (ctx.signal.aborted && turnId && !complete) return;
-  write(ctx, { ...user, status: complete ? "complete" : "failed" }, turnId);
-  ctx.feed.publish();
-  if (!complete || !turnId) return;
   try {
-    await afterAgentTurn(ctx, turnId, prompt.task!, before);
-  } catch {
-    if (!ctx.signal.aborted) console.error("cobo.agent_memory_pass_failed");
+    // Shutdown stops the observer, not the accepted native turn. Startup resumes its binding.
+    if (ctx.signal.aborted && turnId && !complete) return;
+    write(ctx, { ...user, status: complete ? "complete" : "failed" }, turnId);
+    ctx.feed.publish();
+  } finally {
+    await submission.finish(complete ? turnId : undefined);
   }
 }
 

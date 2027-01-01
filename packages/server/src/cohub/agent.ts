@@ -1,5 +1,7 @@
+import { ProductId } from "@cobo/protocol";
 import type { CohubClient } from "@neta-art/cohub";
 import { fail } from "../errors";
+import { verifyNative } from "./native";
 
 type Space = ReturnType<CohubClient["space"]>;
 
@@ -45,11 +47,22 @@ export async function prepareAgent(
   sessionId: string,
   modSpaceId: string,
   busy: boolean,
+  allowFollowup = false,
 ) {
-  const { session } = await space.session(sessionId).get();
+  const target = space.session(sessionId);
+  const { session } = await target.get();
   if (session.id !== sessionId || session.spaceId !== space.id || session.userUuid !== user)
     fail("forbidden");
-  if (session.activeTurn || session.archivedAt) fail("conflict");
+  if (session.archivedAt || (session.activeTurn && !allowFollowup)) fail("conflict");
+  if (allowFollowup && (session.activeTurn || busy)) {
+    if (!(await mounted(space, modSpaceId))) fail("conflict");
+    if (session.activeTurn) {
+      const { id } = session.activeTurn;
+      if (!ProductId.safeParse(id).success) fail("forbidden");
+      verifyNative(await target.turns.get(id), space, user, sessionId, id);
+    }
+    return;
+  }
   if (!(await mounted(space, modSpaceId))) {
     if (busy) fail("conflict");
     // Reject an old callback package before mounting anything in the user's workspace.
