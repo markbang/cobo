@@ -171,10 +171,12 @@ async function followUp(owner: Turn, step: Step, id: string) {
     assert.ok(task.includes(step.delegate.goal));
     assert.ok(task.includes("PRIVATE_CONTEXT"));
     const target = db.select().from(bots).where(eq(bots.slug, bot.slug)).get()!;
-    if (target.mainSessionId !== child.sessionId) {
-      assert.ok(step.lateReport);
+    if (step.lateReport) {
+      assert.notEqual(target.mainSessionId, child.sessionId);
+      await run(["bot", "list"], 403);
       await run(["say", "PRIVATE_STALE_DELEGATE"], 403);
     } else {
+      assert.equal(target.mainSessionId, child.sessionId);
       const team = await run(["bot", "list"]);
       assert.equal(team.botId, step.delegate.to);
       assert.ok(
