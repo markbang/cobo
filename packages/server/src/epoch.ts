@@ -38,19 +38,21 @@ function busy(ctx: Workspace, allowFollowup: boolean) {
   if (!allowFollowup && active.some((item) => item.botId === ctx.botId)) fail("conflict");
   return (
     !!active.length ||
-    (allowFollowup &&
-      (state.bots?.some((bot) => bot.status === "working") ||
-        !!ctx.db
-          .select({ id: workers.id })
-          .from(workers)
-          .where(
-            and(
-              eq(workers.userId, ctx.userId),
-              eq(workers.cohubSpaceId, ctx.space.id),
-              inArray(workers.status, ["running", "reported"]),
-            ),
-          )
-          .get()))
+    state.handoffs?.some(({ status }) => status === "running") ||
+    state.loops.some(
+      ({ lastRun }) => lastRun?.status === "received" || lastRun?.status === "submitted",
+    ) ||
+    !!ctx.db
+      .select({ id: workers.id })
+      .from(workers)
+      .where(
+        and(
+          eq(workers.userId, ctx.userId),
+          eq(workers.cohubSpaceId, ctx.space.id),
+          inArray(workers.status, ["running", "reported"]),
+        ),
+      )
+      .get()
   );
 }
 
@@ -73,7 +75,7 @@ export async function prepareMain(ctx: Workspace, allowFollowup: boolean): Promi
     if (!(error instanceof MainSessionFault)) throw error;
     return rotateMain(ctx);
   }
-  await prepareWorkspace(ctx, active && allowFollowup);
+  await prepareWorkspace(ctx, active);
   return ctx;
 }
 

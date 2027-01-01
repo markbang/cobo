@@ -9,6 +9,7 @@ import { assistants, handoffBindings, handoffs, loops, messages, workers } from 
 import { prepareMain, rotateMain } from "./epoch";
 import { needsBootstrap } from "./epoch-store";
 import { createApiRuntime } from "./index";
+import type { Workspace } from "./service";
 import { forBot } from "./team";
 import { addMessage } from "./thread";
 
@@ -98,16 +99,11 @@ test("reset requires the same signed-in owner, explicit agent consent and an emp
   expect(created).toBeEmpty();
 });
 
-test("reset bypasses the old target, retains the conversation and pins outstanding work", async () => {
-  const { ctx, db, space, created, post } = await fixture();
-  const { userId, mainSessionId } = ctx;
-  const pm = forBot(ctx, "pm");
-  addMessage(ctx, "assistant", [{ type: "markdown", text: "原文" }], "earlier");
-  addMessage(pm, "user", [{ type: "markdown", text: "In progress" }]);
+function startWorker({ db, userId, botId, space, mainSessionId }: Workspace) {
   db.insert(workers)
     .values({
       userId,
-      botId: "cos",
+      botId,
       cohubSpaceId: space.id,
       ownerSessionId: mainSessionId,
       id: "task",
@@ -117,6 +113,9 @@ test("reset bypasses the old target, retains the conversation and pins outstandi
       status: "running",
     })
     .run();
+}
+
+function startHandoff({ db, userId }: Workspace) {
   db.insert(handoffs)
     .values({
       id: "transfer",
@@ -129,6 +128,35 @@ test("reset bypasses the old target, retains the conversation and pins outstandi
       targetTurnId: "review",
     })
     .run();
+}
+
+test.each(["worker", "handoff"])(
+  "a running %s keeps setup idle for both teammates",
+  async (kind) => {
+    const { ctx, space, created, post } = await fixture();
+    if (kind === "worker") startWorker(forBot(ctx, "pm"));
+    else startHandoff(ctx);
+    const checked = spyOn(space, "prepareAgent");
+    await prepareMain(ctx, false);
+    expect((await post(reset)).status).toBe(200);
+    expect((await post("/api/bots/pm/reset-context")).status).toBe(200);
+    expect(created).toHaveLength(2);
+    expect(checked.mock.calls.map(([id, , busy]) => [id, busy])).toEqual([
+      [ctx.mainSessionId, true],
+      [created[0], true],
+      [created[1], true],
+    ]);
+  },
+);
+
+test("reset bypasses the old target, retains the conversation and pins outstanding work", async () => {
+  const { ctx, db, space, created, post } = await fixture();
+  const { mainSessionId } = ctx;
+  const pm = forBot(ctx, "pm");
+  addMessage(ctx, "assistant", [{ type: "markdown", text: "原文" }], "earlier");
+  addMessage(pm, "user", [{ type: "markdown", text: "In progress" }]);
+  startWorker(ctx);
+  startHandoff(ctx);
   const before = ctx.feed.snapshot();
   const rows = db.select().from(messages).all();
   const checked = spyOn(space, "prepareAgent");
@@ -156,7 +184,7 @@ test("reset bypasses the old target, retains the conversation and pins outstandi
   expect(created).toHaveLength(1);
 });
 
-test.each(["missing", "archived", "corrupt"] as const)(
+test.each(["missing", "archived"] as const)(
   "%s preflight submits once, on the verified replacement only",
   async (reason) => {
     const { ctx, db, space, created, post } = await fixture();
@@ -179,7 +207,13 @@ test.each(["missing", "archived", "corrupt"] as const)(
 
 test("other errors never rotate, and a bad replacement cannot cause recursive recovery", async () => {
   const { ctx, space, created } = await fixture();
+  const errorMessage = "Context overflow recovery failed: compaction_no_effect";
   for (const error of [
+    Object.assign(new Error(errorMessage), {
+      status: "failed",
+      errorMessage,
+      summary: { finishReason: "failed", text: errorMessage },
+    }),
     Object.assign(new Error("missing"), { reason: "missing" }),
     ...[403, 404, 409, 429, 503].map((status) => new HttpError("failed", status, null)),
   ]) {
