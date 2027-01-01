@@ -59,13 +59,13 @@ export function sandbox(workspace: string, origin: string, legacyMod = false) {
           ".agents/skills/cobo-delivery/SKILL.md",
         ]) {
           const marker = `cobo-delivery-${version}`;
-          assert.ok(command.includes(`${marker} /mods/cobo/${file}`));
+          assert.ok(command.includes(`command -p grep -Fq ${marker} /mods/cobo/${file}`));
           assert.ok(readFileSync(join(mod, file), "utf8").includes(marker));
         }
       }
-      assert.match(command, /\/bin\/bash \/mods\/cobo\/\.cohub\/setup\.sh/);
+      assert.ok(command.includes("/bin/bash /mods/cobo/.cohub/setup.sh >/dev/null && "));
       assert.match(command, /command -v cobo/);
-      assert.match(command, /cobo --help/);
+      assert.ok(command.includes("cobo --help >/dev/null && "));
       const options = { cwd: workspace, env, encoding: "utf8" } as const;
       execFileSync("/bin/bash", [join(mod, ".cohub/setup.sh")], options);
       const system = join(workspace, ".agents/SYSTEM.md");
@@ -75,13 +75,14 @@ export function sandbox(workspace: string, origin: string, legacyMod = false) {
       const resolved = execFileSync("/bin/bash", ["-c", "command -v cobo"], options).trim();
       assert.equal(resolved, join(bin, "cobo"));
       assert.match(execFileSync(resolved, ["--help"], options), /cobo say/);
-      const detect = `if test ! -L /mods/cobo/AGENTS.md && /usr/bin/grep -Fq ${delta} /mods/cobo/AGENTS.md; then echo ${delta}; fi`;
+      const detect = `if test ! -L /mods/cobo/AGENTS.md && command -p grep -Fq ${delta} /mods/cobo/AGENTS.md; then echo ${delta}; fi`;
       assert.ok(command.endsWith(detect));
       const stdout = execFileSync(
         "/bin/bash",
         ["-c", detect.replaceAll("/mods/cobo/AGENTS.md", '"$1"'), "probe", guide],
         options,
       );
+      assert.equal(stdout, legacyMod ? "" : `${delta}\n`);
       return { exitCode: 0, stdout };
     },
     async run(token: string, args: string[], denied?: Denial) {
