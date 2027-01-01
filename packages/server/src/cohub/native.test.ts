@@ -106,8 +106,19 @@ async function fixture() {
         case "GET /api/sessions/main":
           return Response.json({ session: state.session });
         case "GET /api/sessions/main/turns":
-        case "GET /api/sessions/main/turns/index":
-          return Response.json({ session: state.session, turns: state.history });
+        case "GET /api/sessions/main/turns/index": {
+          const params = new URL(url).searchParams;
+          const limit = Number(params.get("limit")) || state.history.length;
+          const turns =
+            pathname.endsWith("/turns") && params.get("direction") === "older"
+              ? state.history.slice(-limit)
+              : state.history.slice(0, limit);
+          return Response.json({
+            session: state.session,
+            turns,
+            hasMore: turns.length < state.history.length,
+          });
+        }
         case "GET /api/models":
           return Response.json({
             cohub: [{ id: "custom", provider: "cohub", model: { promptCache: { short: 7200 } } }],
@@ -601,6 +612,7 @@ test("reset checks original scheduled prompts, including a tick queued behind a 
     userContent: [{ type: "text", text }],
     userText: text.replace(/\s+/g, " "),
   };
+  state.history = [state.readback];
   await expect(check()).rejects.toThrow("conflict");
   const assignment = `[cobo-handoff] Review\n${text}`;
   Object.assign(state.active, {
@@ -608,11 +620,27 @@ test("reset checks original scheduled prompts, including a tick queued behind a 
     userContent: [{ type: "text", text: assignment }],
   });
   state.session.activeTurn = { id: "active" };
-  state.history = [{ ...turn }];
-  state.readback.status = "queued";
+  const history = Array.from({ length: 50 }, (_, i) => ({
+    ...previous,
+    id: `old-${i}`,
+    sequence: i + 2,
+  }));
+  state.history = [
+    { ...state.active, sequence: 1 },
+    ...history,
+    { ...state.readback, sequence: 52, status: "queued" },
+  ];
   await expect(check()).rejects.toThrow("conflict");
-  state.readback.status = "completed";
+  expect(requests).not.toContain(`${readSession}/turns/new`);
+  state.history.at(-1)!.status = "completed";
   await check();
+  expect(requests.slice(-3)).toEqual([
+    readSession,
+    `${readSession}/turns`,
+    `${readSession}/turns/active`,
+  ]);
+  Object.assign(state.active, { userText: text, userContent: [{ type: "text", text }] });
+  await expect(check()).rejects.toThrow("conflict");
   expect(requests.every((request) => request.startsWith("GET "))).toBeTrue();
 });
 
@@ -642,6 +670,9 @@ test("reset never treats a failed probe or unknown active turn as idle", async (
     { status: "unknown" },
   ]) {
     state.readback = { ...original, ...patch };
+    state.history = [];
+    await expect(check()).rejects.toThrow();
+    state.history = [state.readback];
     await expect(check()).rejects.toThrow();
   }
 });

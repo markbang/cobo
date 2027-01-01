@@ -59,19 +59,20 @@ export async function checkScheduledTurns(
   sessionId: string,
   prompts: ReadonlySet<string>,
 ) {
-  const pending = new Set<string>();
+  const pending = new Map<string, SessionTurnResponse | undefined>();
   const target = space.session(sessionId);
   try {
     const { session } = await getMainSession(space, user, sessionId);
     verifyMain(session, space, user, sessionId);
-    if (session.activeTurn) pending.add(session.activeTurn.id);
-    // A scheduled prompt can already be queued behind an unrelated active turn.
-    const index = await target.turns.index({ limit: 50 });
-    verifyMain(index.session, space, user, sessionId);
-    if (index.session.activeTurn) pending.add(index.session.activeTurn.id);
-    for (const turn of index.turns) {
+    if (session.activeTurn) pending.set(session.activeTurn.id, undefined);
+    // The index starts at the oldest turn. Read the tail for checks queued behind other work.
+    const page = await target.turns.listPaginated({ limit: 50, direction: "older" });
+    verifyMain(page.session, space, user, sessionId);
+    if (page.session.activeTurn) pending.set(page.session.activeTurn.id, undefined);
+    for (const turn of page.turns) {
       if (turn.sessionId !== sessionId) fail("forbidden");
-      if (!SETTLED_TURN_STATUSES.some((status) => status === turn.status)) pending.add(turn.id);
+      if (pending.has(turn.id) || !SETTLED_TURN_STATUSES.some((status) => status === turn.status))
+        pending.set(turn.id, { session: page.session, turn });
     }
   } catch (error) {
     if (
@@ -81,9 +82,9 @@ export async function checkScheduledTurns(
       return;
     throw error;
   }
-  for (const id of pending) {
+  for (const [id, listed] of pending) {
     if (!ProductId.safeParse(id).success) fail("forbidden");
-    const result = await target.turns.get(id);
+    const result = listed ?? (await target.turns.get(id));
     verifyNative(result, space, user, sessionId, id);
     const { turn } = result;
     if (SETTLED_TURN_STATUSES.some((status) => status === turn.status)) continue;
