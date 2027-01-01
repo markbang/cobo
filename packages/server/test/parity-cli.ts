@@ -77,13 +77,13 @@ export function sandbox(workspace: string, origin: string, legacyMod = false) {
       assert.match(execFileSync(resolved, ["--help"], options), /cobo say/);
       const detect = `if test ! -L /mods/cobo/AGENTS.md && command -p grep -Fq ${delta} /mods/cobo/AGENTS.md; then echo ${delta}; fi`;
       assert.ok(command.endsWith(detect));
-      const stdout = execFileSync(
+      const output = execFileSync(
         "/bin/bash",
         ["-c", detect.replaceAll("/mods/cobo/AGENTS.md", '"$1"'), "probe", guide],
         options,
       );
-      assert.equal(stdout, legacyMod ? "" : `${delta}\n`);
-      return { exitCode: 0, stdout };
+      assert.equal(output, legacyMod ? "" : `${delta}\n`);
+      return { ok: true, output, exitCode: 0, truncated: false, outputTruncated: false };
     },
     async run(token: string, args: string[], denied?: Denial) {
       const child = Bun.spawn([join(bin, "cobo"), ...args], {
