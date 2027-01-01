@@ -27,22 +27,34 @@ export function agentTest(title: string, script: Step[], check: (agent: Agent) =
     const dir = await mkdtemp(join(tmpdir(), "cobo-natural-"));
     const workspace = join(dir, "space");
     await mkdir(workspace);
+    const session = { name: "fixture", value: crypto.randomUUID(), httpOnly: true };
+    const cookie = script.some((step) => step.file)
+      ? `${session.name}=${session.value}`
+      : undefined;
     const server = spawn(
       "bun",
       ["packages/server/test/natural-fixture.ts", workspace, JSON.stringify(script)],
       {
         stdio: ["pipe", "pipe", "inherit"],
-        env: { PATH: process.env.PATH, HOME: process.env.HOME },
+        env: { PATH: process.env.PATH, HOME: process.env.HOME, FIXTURE_SESSION: cookie },
       },
     );
     try {
       const [origin] = await once(createInterface({ input: server.stdout }), "line");
       expect(origin).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+      if (cookie) await page.context().addCookies([{ ...session, url: origin }]);
       const events = page.waitForResponse(`${origin}/api/events`);
       page.once("dialog", (dialog) => dialog.accept());
       await page.goto(origin);
       expect((await events).headers()["content-type"]).toContain("text/event-stream");
-      const client = createCoboClient({ origin });
+      const client = createCoboClient({
+        origin,
+        fetch: (url, init) => {
+          const headers = new Headers(init.headers);
+          if (cookie) headers.set("cookie", cookie);
+          return fetch(url, { ...init, headers });
+        },
+      });
       const snapshot = () => client.workbench();
       const initial = await snapshot();
       expect(initial.thread).toEqual([]);

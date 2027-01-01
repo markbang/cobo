@@ -11,6 +11,32 @@ const hints: Record<number, string> = {
   429: "Wait before retrying.",
 };
 
+const contentHints = new Map([
+  ["internal_id", "Remove internal IDs, including those in links."],
+  ["infrastructure", "Remove infrastructure details and commands. Describe the result instead."],
+  ["local_path", "Remove local paths. Use cobo artifact to attach a file privately."],
+  ["credential", "Remove credentials, tokens and secrets, including those in links."],
+  ["unsafe_content", "Rewrite the message or card using only user-facing content."],
+]);
+
+async function failureHint(action: string, response: Response) {
+  if (response.status === 400 && (action === "say" || action === "card")) {
+    const reply: unknown = await response.json().catch(() => null);
+    if (
+      reply &&
+      typeof reply === "object" &&
+      "error" in reply &&
+      reply.error === "invalid_request" &&
+      "reason" in reply &&
+      typeof reply.reason === "string"
+    ) {
+      const hint = contentHints.get(reply.reason);
+      if (hint) return `${reply.reason}: ${hint}`;
+    }
+  }
+  return hints[response.status] ?? "Check service availability.";
+}
+
 async function run(args: string[]) {
   const usage = help(args);
   if (usage) return usage;
@@ -24,7 +50,7 @@ async function run(args: string[]) {
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
       body,
       redirect: "manual",
-      signal: AbortSignal.timeout(90_000),
+      signal: AbortSignal.timeout(action === "artifact" ? 300_000 : 90_000),
     }).catch(() => undefined);
   let response = await send();
   if (!response || [502, 503, 504].includes(response.status)) {
@@ -32,12 +58,8 @@ async function run(args: string[]) {
     response = await send();
   }
   if (!response) throw new CliError("callback_failed");
-  if (!response.ok) {
-    const { status } = response;
-    throw new CliError(
-      `callback_http_${status}: ${hints[status] ?? "Check service availability."}`,
-    );
-  }
+  if (!response.ok)
+    throw new CliError(`callback_http_${response.status}: ${await failureHint(action, response)}`);
   const reply: unknown = await response.json().catch(() => null);
   if (
     !reply ||

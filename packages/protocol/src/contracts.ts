@@ -312,6 +312,11 @@ export const ArtifactRef = z.strictObject({
   botId: BotId.optional(),
   name: title.regex(/^[^/\\]+$/),
   mime: title,
+  size: z
+    .int()
+    .nonnegative()
+    .max(128 * 1024 * 1024)
+    .optional(),
 });
 export type ArtifactRef = z.infer<typeof ArtifactRef>;
 

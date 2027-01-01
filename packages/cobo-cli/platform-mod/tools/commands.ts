@@ -27,8 +27,9 @@ const usage = {
   tell: "<slug> [TEXT] [--context TEXT]  Delegate a goal; returns handoffId.",
   report: "<handoffId> [TEXT] [--artifact ID]...  Report back to the delegating Bot.",
   steer: "<handoffId> [TEXT]  Correct a running delegation.",
-  artifact:
-    "<path>  Publish a verified file under this turn's outputDir (workspace-relative path).",
+  artifact: `<path>  Attach a verified file as a private download for the owner (max 128 MiB).
+    Use a workspace-relative path under this turn's outputDir.
+    Packages: .apk .zip .tar.gz .tgz .dmg .exe .msi .deb .AppImage; also documents, images, text and code.`,
   "artifact list": " List existing files.",
   "memory list": `${scope}  List memories (default scope: personal).`,
   "memory learn":

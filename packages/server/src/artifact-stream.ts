@@ -2,12 +2,19 @@ import { createHash } from "node:crypto";
 import { open, unlink, type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { none } from "stream-chain/core";
+import { jsonParser, type TokenSource } from "stream-json/core/parser.js";
+import { stringer } from "stream-json/core/stringer.js";
 import { publicContent } from "./cli/content";
+import { textMimes } from "./cohub/delivery";
 import { outputFilter } from "./cohub/output";
 import { fail } from "./errors";
 import type { Workspace } from "./service";
 
 const maxBytes = 128 * 1024 * 1024;
+const jsonChunkSize = 16 * 1024;
+const windowSize = 128 * 1024;
+const overlap = 16 * 1024;
 let active = 0;
 
 function reserve() {
@@ -19,16 +26,22 @@ async function ingest(
   ctx: Workspace,
   path: string,
   signal: AbortSignal,
-  file?: FileHandle,
-  limit = maxBytes,
-  chunks?: Buffer[],
+  {
+    file,
+    limit = maxBytes,
+    inspect,
+  }: {
+    file?: FileHandle;
+    limit?: number;
+    inspect?: (chunk: Uint8Array) => void;
+  } = {},
 ) {
-  const deadline = AbortSignal.any([signal, AbortSignal.timeout(60_000)]);
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(120_000)]);
   deadline.throwIfAborted();
   const source = await ctx.space.openFile(path, deadline);
   if (!source) fail("not_found");
   const hash = createHash("sha256");
-  const prefix = Buffer.alloc(12);
+  const prefix = Buffer.alloc(32);
   let size = 0;
   await source.pipeTo(
     new WritableStream<Uint8Array>({
@@ -36,7 +49,7 @@ async function ingest(
         if (size + chunk.byteLength > limit) fail("invalid_request");
         if (size < prefix.length) prefix.set(chunk.subarray(0, prefix.length - size), size);
         hash.update(chunk);
-        chunks?.push(Buffer.from(chunk));
+        inspect?.(chunk);
         if (file) {
           let offset = 0;
           while (offset < chunk.byteLength) {
@@ -57,33 +70,163 @@ async function ingest(
     { signal: deadline },
   );
   deadline.throwIfAborted();
-  return { hash: hash.digest("hex"), size, prefix };
+  return { hash: hash.digest("hex"), size, prefix: prefix.subarray(0, size) };
 }
 
-export async function artifactHash(ctx: Workspace, path: string, turnId?: string) {
-  reserve();
-  try {
-    if (ctx.feed.integration !== "agent") return (await ingest(ctx, path, ctx.signal)).hash;
-    const chunks: Buffer[] = [];
-    const { hash } = await ingest(ctx, path, ctx.signal, undefined, 2 * 1024 * 1024, chunks);
-    const clean = outputFilter(ctx.db, ctx.userId, turnId);
-    let text: string;
-    try {
-      text = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks));
-      if (/\.json$/i.test(path) && !publicContent(JSON.stringify(JSON.parse(text)), clean))
-        fail("invalid_request");
-    } catch {
-      fail("invalid_request");
+export function imageMatches(mime: string, prefix: Buffer) {
+  const signature = prefix.toString("latin1", 0, 12);
+  switch (mime) {
+    case "image/png":
+      return signature.startsWith("\x89PNG\r\n\x1a\n");
+    case "image/jpeg":
+      return signature.startsWith("\xff\xd8\xff");
+    case "image/gif":
+      return /^GIF8[79]a/.test(signature);
+    case "image/webp":
+      return signature.startsWith("RIFF") && signature.slice(8) === "WEBP";
+    default:
+      return false;
+  }
+}
+
+function binaryMatches(mime: string, prefix: Buffer, trailer?: Buffer) {
+  const signature = prefix.toString("latin1");
+  switch (mime) {
+    case "application/zip":
+      return signature.startsWith("PK\x05\x06") || signature.startsWith("PK\x03\x04");
+    case "application/vnd.android.package-archive":
+    case "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
+    case "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":
+    case "application/vnd.openxmlformats-officedocument.presentationml.presentation":
+      return signature.startsWith("PK\x03\x04");
+    case "application/gzip":
+      return signature.startsWith("\x1f\x8b\x08");
+    case "application/x-apple-diskimage":
+      return trailer?.toString("latin1", 0, 4) === "koly";
+    case "application/vnd.microsoft.portable-executable":
+      return signature.startsWith("MZ");
+    case "application/x-msi":
+    case "application/msword":
+    case "application/vnd.ms-excel":
+    case "application/vnd.ms-powerpoint":
+      return signature.startsWith("\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1");
+    case "application/vnd.debian.binary-package":
+      return signature.startsWith("!<arch>\ndebian-binary");
+    case "application/x-appimage":
+      return (
+        signature.startsWith("\x7fELF") &&
+        signature.startsWith("AI", 8) &&
+        (prefix[10] === 1 || prefix[10] === 2)
+      );
+    case "application/pdf":
+      return signature.startsWith("%PDF-");
+    default:
+      return imageMatches(mime, prefix);
+  }
+}
+
+async function inspectBinary(ctx: Workspace, path: string, mime: string) {
+  // UDIF stores its signature in the last 512 bytes, not the header.
+  const trailer = mime === "application/x-apple-diskimage" ? Buffer.alloc(512) : undefined;
+  const { hash, size, prefix } = await ingest(ctx, path, ctx.signal, {
+    inspect(chunk) {
+      if (!trailer) return;
+      const tail = chunk.subarray(-trailer.length);
+      trailer.copyWithin(0, tail.length);
+      trailer.set(tail, trailer.length - tail.length);
+    },
+  });
+  if (!binaryMatches(mime, prefix, trailer)) fail("invalid_request");
+  return { hash, size };
+}
+
+function privacyTail(text: string) {
+  // Keep context across reads, even for a command split by a long whitespace run.
+  // Prefer a word boundary to avoid cutting a URL or a surrogate pair in half.
+  const compact = text.replace(/\s+/gu, " ");
+  const at = compact.length - overlap;
+  if (at <= 0) return compact;
+  const space = compact.lastIndexOf(" ", at);
+  if (space >= 0 && at - space <= overlap) return compact.slice(space);
+  return compact.slice(at - (compact.codePointAt(at - 1)! > 0xffff ? 1 : 0));
+}
+
+function normalizedJson() {
+  // Stream keys and scalar values too. The parser's Flushable type omits its EOF sentinel.
+  const parse = jsonParser({ packValues: false }) as (
+    chunk: string | typeof none,
+  ) => ReturnType<TokenSource>;
+  const stringify = stringer();
+  return (chunk: string | typeof none) => {
+    const tokens = parse(chunk);
+    if (tokens === none) return "";
+    let result = "";
+    for (const token of tokens.values) {
+      const part = stringify(token);
+      if (part !== none) result += part;
     }
-    if (!text.trim() || !publicContent(text, clean)) fail("invalid_request");
+    return result;
+  };
+}
+
+async function inspectText(ctx: Workspace, path: string, mime: string, turnId: string) {
+  const clean = outputFilter(ctx.db, ctx.userId, turnId);
+  const json = mime === "application/json" ? normalizedJson() : undefined;
+  const chunkSize = json ? jsonChunkSize : windowSize;
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let raw = "";
+  let normalized = "";
+  let hasContent = false;
+
+  function validate(text: string) {
+    if (!publicContent(text, clean)) fail("invalid_request");
     if (
-      /\.html$/i.test(path) &&
+      mime === "text/html" &&
       /<\s*(?:script|iframe|object|embed|base)\b|[\s/]on\w+\s*=|javascript\s*:|\bsrcdoc\s*=/i.test(
         text,
       )
     )
       fail("invalid_request");
-    return hash;
+    if (text.trim()) hasContent = true;
+    return privacyTail(text);
+  }
+
+  const { hash, size } = await ingest(ctx, path, ctx.signal, {
+    inspect(chunk) {
+      for (let i = 0; i < chunk.length; i += chunkSize) {
+        try {
+          const text = decoder.decode(chunk.subarray(i, i + chunkSize), { stream: true });
+          raw += text;
+          if (json) normalized += json(text);
+        } catch {
+          fail("invalid_request");
+        }
+        if (raw.length >= windowSize) raw = validate(raw);
+        if (normalized.length >= windowSize) normalized = validate(normalized);
+      }
+    },
+  });
+  try {
+    const tail = decoder.decode();
+    raw += tail;
+    if (json) normalized += json(tail) + json(none);
+  } catch {
+    fail("invalid_request");
+  }
+  validate(raw);
+  if (json) validate(normalized);
+  if (!hasContent) fail("invalid_request");
+  return { hash, size };
+}
+
+export async function inspectArtifact(ctx: Workspace, path: string, mime: string, turnId: string) {
+  reserve();
+  try {
+    if (ctx.feed.integration !== "agent")
+      return { hash: (await ingest(ctx, path, ctx.signal)).hash };
+    return textMimes.has(mime)
+      ? await inspectText(ctx, path, mime, turnId)
+      : await inspectBinary(ctx, path, mime);
   } finally {
     active--;
   }
@@ -133,7 +276,7 @@ function body(file: FileHandle, size: number, signal: AbortSignal, release: () =
 
 export async function verifiedArtifact(
   ctx: Workspace,
-  row: { path: string; hash: string | null },
+  row: { path: string; hash: string | null; size: number | null },
   request: Request,
   limit: number | undefined,
   headers: (prefix: Buffer) => Headers,
@@ -153,8 +296,9 @@ export async function verifiedArtifact(
     file = await open(path, "wx+", 0o600);
     await unlink(path);
     const signal = AbortSignal.any([ctx.signal, request.signal, AbortSignal.timeout(300_000)]);
-    const result = await ingest(ctx, row.path, signal, file, limit);
-    if (result.hash !== row.hash) fail("conflict");
+    const result = await ingest(ctx, row.path, signal, { file, limit });
+    if (result.hash !== row.hash || (row.size !== null && row.size !== result.size))
+      fail("conflict");
     const values = headers(result.prefix);
     values.set("Content-Length", String(result.size));
     if (request.method === "HEAD" || !result.size) {

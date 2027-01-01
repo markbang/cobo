@@ -87,6 +87,12 @@ NODE_ENV=test COBO_AUTH_MODE=dev COBO_DB_PATH=:memory: \
 
 模型直接输出的文字是**私密工作笔记**。v3 任务（`"delivery":"cli"`）只有主会话能显式发送消息（`cobo say`）、选项卡（`cobo card`）、文件（`cobo artifact`）和提醒（`cobo notify`）。全队动态通过 SSE 更新。长任务一轮可发多条消息；检查成功但无事可报时，静默结束，不留空白气泡。请求中断只显示错误，不展示私密输出。重试前先核对已有交付。
 
+### 私有附件与外链
+
+「把这个公开项目打包发我试试」已经授权下载公开源码、本地构建并私发给你。授予任务执行权限后，这几步无需再点确认卡。只有没有合理默认选项，或需要批准有风险的操作时，成员才会请你拍板。这句话不授权转发给别人、对外发布、推送远端、花钱或删除你的数据。构建成功不代表已安装或通过真机测试。
+
+电脑、手机都可以直接点工作台附件下载原件，仅限本人访问。支持的文本和代码最多可预览 2 MiB（HTML 只在沙箱内静态显示），PNG、JPEG、WebP、GIF 最多可预览 12 MiB。超出预览上限的文件、安装包、压缩包和 PDF 只提供下载。消息和卡片 Markdown 中的 HTTP(S) 外链可单独打开，包括带普通 UUID 的链接。链接中不得包含内部标识、凭据或私有路径。
+
 ### 沙箱 CLI
 
 在用户沙箱运行 `command -v cobo`、`cobo --help` 或 `cobo spawn --help`。以下是已授权主会话中的独立操作示例。文本或 JSON 用引号包成单个参数，也可通过 UTF-8 标准输入传入。将 `<id>` 等占位符换成实际返回值。检查退出状态和 JSON 结果；命令失败不能改用模型直接回复。
@@ -106,7 +112,7 @@ cobo notification list
 ```
 
 - [交互卡](./packages/cobo-cli/platform-mod/.agents/skills/cobo-decision/SKILL.md)必填 Markdown `fallback`。`decision`、`comparison`、`multi` 和 `brief` 进入待拍板列表；`options` 仅提供快捷回复。用 `cobo preferences get` 查看设置，`cobo notification read <id>` 标记提醒已读。
-- [交付物](./packages/cobo-cli/platform-mod/.agents/skills/cobo-delivery/SKILL.md)：仅在需要独立文件时，在本轮 `outputDir` 下直接新建并回读文件。文件名由 1–80 个汉字、英文字母、数字、短横或下划线组成，再加 `.md`、`.csv`、`.html`、`.json` 或 `.txt`。将实际工作区相对路径传给 `cobo artifact <outputDir>/checks.csv`。服务端核对路径及非空 UTF-8 内容（≤2 MiB）后挂卡并返回 `artifactId`。预览和下载会重验哈希，HTML 只在沙箱静态预览。原地复核仅适用于符合条件的旧版失败记录，不适用于 v3 私密轮次。
+- [交付物](./packages/cobo-cli/platform-mod/.agents/skills/cobo-delivery/SKILL.md)：v3 在当前轮次的 `outputDir` 下逐个核验直接写入的新文件，只用 `cobo artifact '<outputDir>/试用版 1.2.apk'` 登记（替换为实际工作区相对路径）。退出码须为 0 且返回 `artifactId`。不得改用公开上传或让用户执行命令取件。每件最多 **128 MiB**，支持 APK、ZIP、tar.gz、桌面安装包、Office 文档、图片和 UTF-8 文本等。预览或下载会在发送首字节前重验 SHA-256。原地复核仅适用于符合条件的旧版失败记录，不适用于 v3 私密轮次。
 - [交接](./packages/cobo-cli/platform-mod/.agents/skills/cobo-team/SKILL.md)：先查分工和反职责。`cobo tell pm '评审首版范围' --context '两位工程师，一周'` 唤起 PM。目标和回报可见，背景不公开。拿到 `handoffId` 表示已接手，不代表完成。发起方可用 `cobo steer <handoffId> '重点看重试'` 纠偏在途任务。只有接手的指定轮次能 `cobo report <handoffId> '建议推迟导出'` 一次，每份本轮登记的文件可附一个 `--artifact <artifactId>`。发起方被唤醒核对结果，按需用 `cobo say` 汇报。只允许交接一层，**每个发起轮次最多 8 次交接**，已占位但派发失败也计入。不可派给自己，原样重试复用原名额。受托、回报汇总和 worker 唤醒轮次不可再派活或开 worker。
 - [并行任务](./packages/cobo-cli/platform-mod/.agents/skills/cobo-parallel-work/SKILL.md)：将独立子任务拆到私有会话，例如 `cobo spawn --model deepseek-flash '核对日期'` 和 `cobo spawn --model gpt-6.3-astra --thinking-level high --context-window 400000 '核对合计'`。选用已开放的模型，可指定 `--provider`，只影响当次 worker。用 `cobo worker list`、`cobo worker get <workerId>` 查看，用 `cobo worker steer <workerId> '只核对三月'` 纠偏。worker 不进团队列表，只能用一次 `cobo wake '结果或阻塞原因'` 回报给绑定的主会话。未回报不算成功。
 - [盯办](./packages/cobo-cli/platform-mod/.agents/skills/cobo-loops/SKILL.md)：先确认负责人、触发条件和提醒标准。在「盯办 → 新建盯办」或所属成员的主会话里选择定时、文件变更（记忆或交付物）或签名 Webhook。例如 `cobo loop create '{"title":"检查待拍板事项","trigger":{"kind":"schedule","cron":"0 9 * * 1-5","timezone":"Asia/Shanghai"}}'`。用 `cobo loop list` 查看，`cobo loop run <id>` 试跑，`disable` 暂停，`enable` 恢复。`cobo loop webhook <id>` 不返回密钥，请在工作台点「获取地址和密钥」。查看最近一次运行结果，不要把提交当完成。连续失败 3 次会暂停该盯办并通知所有者，排查后再启用。例行检查不会把私密文字转成公开摘要。
@@ -120,8 +126,8 @@ cobo notification list
 仅 Agent 开放 `POST /api/internal/cli/:action`，使用平台短期 `COHUB_EXECUTION_TOKEN`，不使用浏览器或宿主凭据，也不依赖本地签名密钥。服务端向 Cohub 核实真实用户、比对已就绪的工作区绑定；轮次回调核验所属会话和活跃轮次，钩子另验来源与事件绑定。回调不能新建或初始化工作区，记忆会话不能使用 CLI。
 
 1. **每次切换前**，暂停盯办和外部发送端，停止接收新任务，等在途对话、交接、worker、记忆整理和回调全部结束。停掉单进程，对 SQLite 做包含 WAL 状态的一致性备份。保留原域名、Logto 应用、密钥和本地 `COBO_DB_PATH`（默认 `cobo-direct.sqlite`，不用 NFS 或 `full` 库）。
-2. **从 `direct` 或旧 Agent 原址升级**：先发布兼容 v2/v3 的 Save，核对已挂载的文件与其一致，再启动新版本。启动时自动迁移，包括 `0003`（旧版请求摘要）和只新增表及索引的 [`0004_workers`](./packages/server/src/db/migrations/0004_workers.sql)。重新打开工作台可继续初始化，复用已有绑定，只补缺失项。
-3. **从 v3 退回 v2**：完成第 1 步后，在**同一份最新数据库**上恢复 `558b592` Agent 服务和兼容 v2 的 Mod。保留 `workers` 表及全部主会话、记忆会话绑定，不拆绑定、不回退迁移、不混跑版本、不用旧快照覆盖新数据。v2 期间保持 v3 盯办暂停。
+2. **从 `direct` 或旧 Agent 原址升级**：先发布兼容 v2/v3 的 Save，核对已挂载的文件与其一致，再启动新版本。启动时自动迁移，包括 `0003`（旧版请求摘要）、[`0004_workers`](./packages/server/src/db/migrations/0004_workers.sql) 和 [`0005_artifact_size`](./packages/server/src/db/migrations/0005_artifact_size.sql)（可空列 `artifacts.size`，单位为字节）。旧文件可以没有大小信息。重新打开工作台可继续初始化，复用已有绑定，只补缺失项。
+3. **从 v3 退回 v2**：完成第 1 步后，在**同一份最新数据库**上恢复 `558b592` Agent 服务和兼容 v2 的 Mod。保留 `workers` 表、`artifacts.size` 列及全部主会话、记忆会话绑定，不拆绑定、不回退迁移、不混跑版本、不用旧快照覆盖新数据。v2 期间保持 v3 盯办暂停。**仅 v2 文件交付**：限一个非空 UTF-8 文件（≤2 MiB），文件名由 1–80 个汉字、英文字母、数字、短横或下划线组成，再加 `.md`、`.csv`、`.html`、`.json` 或 `.txt`。使用离线检查，不走 v3 登记。
 4. **恢复接流前核验**：检查原址访问、登录、用户与消息数量、历史对话与绑定、记忆、文件下载和一次新回复。v3 还要在隔离测试工作区验证 `PATH`、显式投递、静默结束和一次交接，再恢复盯办。
 
 `direct` 仍是手动只读选项，不是自动降级。[离线解绑与恢复指南](./packages/server/scripts/memory-rollback.md)仅适用于更早的 **v2 ↔ `d141164`** 切换，本次发布不使用。

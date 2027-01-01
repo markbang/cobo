@@ -9,7 +9,7 @@ test("public product names survive both prose and Markdown at every boundary", (
   const db = openDatabase(":memory:");
   try {
     const clean = outputFilter(db, "fixture");
-    const input = "# Cohub\n\n介绍Cohub的功能。Use Cohub for planning.";
+    const input = "# Cohub\n\n介绍Cohub的功能。Use Cohub for planning. The Cohub app and Cobo app.";
     expect(clean(input)).toBe(input);
     for (let i = 1; i < input.length; i++)
       expect(input.startsWith(clean(input.slice(0, i), true))).toBeTrue();
@@ -42,8 +42,13 @@ test("public memory IDs bypass only generic UUID masking, never known workspace 
     const productId = crypto.randomUUID();
     expect(clean(productId, "product-id")).toBe(productId);
     expect(clean(productId)).toBe("[private]");
-    for (const id of [cohubSpaceId, mainSessionId, memorySessionId, cohubTurnId])
+    for (const id of [cohubSpaceId, mainSessionId, memorySessionId, cohubTurnId]) {
       expect(clean(id, "product-id")).toBe("[private]");
+      const link = `Look: [ref](https://example.org/?id=${id})`;
+      for (let i = 1; i <= link.length; i++)
+        expect(clean(link.slice(0, i), true)).not.toContain(id);
+      expect(clean(link)).not.toContain(id);
+    }
     const data = JSON.stringify({
       shared: ["Books"],
       personal: ["Music"],
@@ -51,6 +56,44 @@ test("public memory IDs bypass only generic UUID masking, never known workspace 
       bot: "PM",
     });
     expect(clean(data)).toBe(data);
+  } finally {
+    db.$client.close();
+  }
+});
+
+test("UUIDs survive only inside external HTTP links, including encoded paths, queries and fragments", () => {
+  const db = openDatabase(":memory:");
+  try {
+    const clean = outputFilter(db, "fixture");
+    const id = crypto.randomUUID();
+    for (const url of [
+      `https://example.org/r/${id}?tab=doc#files`,
+      `http://docs.example.org/search?q=${id}&lang=zh`,
+      `HTTPS://example.org:8443/hello%20world/#${id}`,
+      `https://example.org/#/r/${id}`,
+    ]) {
+      const input = `查看[说明](${url}) 或 ${url}。`;
+      expect(clean(input)).toBe(input);
+      expect(clean(`${input} ${id}`)).toBe(`${input} [private]`);
+      for (let i = 1; i <= input.length; i++)
+        expect(input.startsWith(clean(input.slice(0, i), true))).toBeTrue();
+    }
+    for (const input of [
+      `/${id}`,
+      `ftp://example.org/${id}`,
+      `thinghttps://example.org/${id}`,
+      `https:///${id}`,
+      `http://127.0.0.1/${id}`,
+      `http://localhost:8080/${id}`,
+      `https://edge.cohub.live/${id}`,
+      `https://example.org/api/internal/cli/${id}`,
+      `https://bad:port/${id}`,
+      `https://example.org/?token=${id}`,
+      `javascript:https://example.org/${id}`,
+      `[${id}](https://example.org/)`,
+      `[details](https://example.org/)${id}`,
+    ])
+      expect(clean(input), input).not.toContain(id);
   } finally {
     db.$client.close();
   }
@@ -144,6 +187,12 @@ test("private references stay hidden at every character boundary", () => {
       "cohub\nturn",
       "Cohub Mod",
       "cohub spaces",
+      "cohub publish",
+      "cohub apps",
+      "Cohub CLI",
+      "Cobo 空间",
+      "cobo artifact",
+      "cobo say",
       "cohub-session-id: private-value",
       "Cohub Space / Session / Turn / Mod",
       "Cohub Session ID: private-value",

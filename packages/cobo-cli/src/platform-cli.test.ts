@@ -153,14 +153,16 @@ test("setup leaves unrelated commands and symlinks alone", () => {
 });
 
 test("a quoted message and a stdin card use only the pinned route and return JSON receipts", async () => {
-  const message = "中文 ' `echo test` $HOME\n**Markdown**";
+  const link =
+    "https://example.org/builds/d235b989-34c1-4d8b-bf52-0feabcd78696?platform=android#v1";
+  const message = "中文 ' `echo test` $HOME\n**Markdown** " + link;
   await submit(["say", message], "say", { text: message });
   await submit(["say"], "say", { text: message }, `${message}\n`);
   expect(calls.at(-1)?.deliveryKey).not.toBe(calls.at(-2)?.deliveryKey);
   await submit(["say", "--", "--help"], "say", { text: "--help" });
   const spec = {
     version: 1,
-    fallback: "Ship? Yes",
+    fallback: `[Ship?](${link}) Yes`,
     component: { kind: "decision", title: "Ship?", options: [{ id: "yes", label: "Yes" }] },
   };
   await submit(["card", "-"], "card", { spec }, JSON.stringify(spec));
@@ -168,6 +170,17 @@ test("a quoted message and a stdin card use only the pinned route and return JSO
   const path = "bots/pm/deliverables/ed27decf-47fa-40f1-bc68-500777777777/周报.csv";
   await submit(["artifact", path], "artifact", { path });
   await submit(["artifact", "list"], "artifact-list", {});
+});
+
+test("artifact help describes private delivery and package registration sends only the path", async () => {
+  const help = await cli(["artifact", "--help"], "", { COHUB_EXECUTION_TOKEN: "" });
+  expect(help.code).toBe(0);
+  expect(help.out).toMatch(/private.*owner/i);
+  expect(help.out).toContain("128 MiB");
+  for (const suffix of [".apk", ".zip", ".tar.gz", ".dmg", ".exe", ".AppImage"])
+    expect(help.out).toContain(suffix);
+  const path = "bots/pm/deliverables/ed27decf-47fa-40f1-bc68-500777777777/试用包 1.2.3.APK";
+  await submit(["artifact", path], "artifact", { path });
 });
 
 test("workbench JSON and scoped memory commands map to distinct operations", async () => {
@@ -339,6 +352,55 @@ test("invalid arguments, unsafe evidence and worker target overrides fail before
     expect(result.err).not.toContain("fixture");
   }
   expect(calls).toHaveLength(count);
+});
+
+test("say and card give fixed content hints without echoing rejected data or retrying", async () => {
+  const count = calls.length;
+  const hints = [
+    ["internal_id", "Remove internal IDs"],
+    ["infrastructure", "Remove infrastructure"],
+    ["local_path", "cobo artifact"],
+    ["credential", "Remove credentials"],
+    ["unsafe_content", "Rewrite"],
+  ];
+  for (const [index, [reason, hint]] of hints.entries()) {
+    responses.push(
+      Response.json(
+        { error: "invalid_request", reason, detail: "private-response" },
+        { status: 400 },
+      ),
+    );
+    const args = index % 2 ? ["card", '{"fallback":"private-input"}'] : ["say", "private-input"];
+    const { code, out, err } = await cli(args);
+    expect(code).toBe(1);
+    expect(out).toBe("");
+    expect(JSON.parse(err).error).toContain(`callback_http_400: ${reason}:`);
+    expect(err).toContain(hint);
+    expect(err).not.toMatch(/private-input|private-response|fixture/);
+  }
+  expect(calls).toHaveLength(count + hints.length);
+});
+
+test("unknown and unrelated 400 responses retain the generic input hint", async () => {
+  const invalid = (reason: unknown) =>
+    Response.json({ error: "invalid_request", reason }, { status: 400 });
+  for (const response of [
+    invalid("private-response"),
+    invalid("constructor"),
+    invalid(["credential"]),
+    Response.json({ error: "private-response", reason: "local_path" }, { status: 400 }),
+    new Response("private-response", { status: 400 }),
+  ]) {
+    responses.push(response);
+    const result = await cli(["say", "private-input"]);
+    expect(result.code).toBe(1);
+    expect(result.err).toContain("callback_http_400: Check the input");
+    expect(result.err).not.toContain("private-");
+  }
+  responses.push(invalid("local_path"));
+  expect((await cli(["artifact", "private-input"])).err).toContain(
+    "callback_http_400: Check the input",
+  );
 });
 
 test("a transient gateway failure reuses one key; denial, redirects and malformed responses never claim success", async () => {

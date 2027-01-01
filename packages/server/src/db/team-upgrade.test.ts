@@ -106,6 +106,7 @@ function legacyState(path: string, dir: string) {
         ...row,
         ...(attributed.includes(table) && { bot_id: "cos" }),
         ...(table === "messages" && { agent_prompt_hash: null }),
+        ...(table === "artifacts" && { size: null }),
       })),
     }));
   } finally {

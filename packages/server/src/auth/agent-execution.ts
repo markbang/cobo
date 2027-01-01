@@ -123,6 +123,37 @@ async function verifiedPrompt(client: CohubClient, grant: ExecutionGrant) {
   }
 }
 
+async function privateDownload(url: string, init: RequestInit) {
+  const response = await fetch(url, { ...init, redirect: "manual" });
+  if (response.status < 300 || response.status >= 400) return response;
+  await response.body?.cancel();
+  const target = URL.parse(response.headers.get("location") ?? "");
+  if (
+    response.status !== 302 ||
+    target?.origin !== "https://sessions.cohub.live" ||
+    target.username ||
+    target.password ||
+    target.hash ||
+    !target.search ||
+    !/^\/[^/]+\/spaces\/.+/.test(target.pathname)
+  )
+    fail("unavailable");
+
+  // Start a fresh request: only the signed URL and cancellation signal belong on this hop.
+  const file = await fetch(target.href, {
+    method: "GET",
+    credentials: "omit",
+    referrerPolicy: "no-referrer",
+    redirect: "error",
+    signal: init.signal,
+  });
+  if (file.status !== 200 || !file.body) {
+    await file.body?.cancel();
+    fail("unavailable");
+  }
+  return new Response(file.body);
+}
+
 export async function readAgentExecution(
   db: CoboDatabase,
   req: Request,
@@ -141,18 +172,32 @@ export async function readAgentExecution(
 
   const endpoint = COHUB_ENVIRONMENTS[env.ENV === "dev" ? "dev" : "prod"];
   const baseUrl = env.COHUB_BASE_URL?.trim() || endpoint.apiBaseUrl;
+  const download = `${COHUB_ENVIRONMENTS.prod.apiBaseUrl}/api/spaces/${grant.spaceId}/fs/download`;
+  let accepted = false;
   const client = createCohubClient({
     baseUrl,
     getAccessToken: (options) => (options?.forceRefresh ? null : token),
-    fetch: ((url, init) =>
-      fetch(url, {
+    fetch: ((url, init) => {
+      const options = {
         ...init,
-        credentials: "omit",
-        redirect: "error",
+        credentials: "omit" as const,
         signal: init?.signal ?? AbortSignal.timeout(15_000),
-      })) as typeof fetch,
+      };
+      if (
+        accepted &&
+        typeof url === "string" &&
+        url.startsWith(download) &&
+        /^\?path=[^&#]+$/.test(url.slice(download.length)) &&
+        (init?.method ?? "GET") === "GET" &&
+        new Headers(init?.headers).get("authorization") === `Bearer ${token}`
+      )
+        return privateDownload(url, options).catch(() => {
+          options.signal.throwIfAborted();
+          fail("unavailable");
+        });
+      return fetch(url, { ...options, redirect: "error" });
+    }) as typeof fetch,
   });
-  let accepted = false;
   try {
     const me = await client.user.getMe();
     if (me?.uuid !== grant.actorUserId) return null;

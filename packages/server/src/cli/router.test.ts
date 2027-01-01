@@ -1,7 +1,7 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { findUser, registerUser } from "../auth/users";
-import { assistants, decisions, hookDeliveries, loops, messages, workers } from "../db";
+import { assistants, decisions, handoffs, hookDeliveries, loops, messages, workers } from "../db";
 import { createApiRuntime } from "../index";
 import { loopPrompt } from "../loops";
 import { agentTask } from "../team";
@@ -303,6 +303,160 @@ test("delivery is serialized, action and payload bound, and shared immediately w
   const receipts = JSON.stringify(db.select().from(hookDeliveries).all());
   expect(receipts).not.toContain(key);
   expect(receipts).not.toMatch(/Ship today|Changed action|current-turn|Ask me about|private notes/);
+});
+
+test("agent say and card preserve external UUID links in storage and SSE", async () => {
+  const { db, post, feed } = await fixture();
+  const url = `https://example.org/r/${crypto.randomUUID()}?ref=${crypto.randomUUID()}#${crypto.randomUUID()}`;
+  const text = `介绍 Cohub 的功能：[详情](${url}) 或 ${url}`;
+  const spec = {
+    version: 1,
+    fallback: `[Details](${url})`,
+    component: { kind: "options", title: "When?", options: [{ id: "now", label: "Now" }] },
+  };
+  const cursor = feed.snapshot().cursor;
+  expect((await post("say", { text }, crypto.randomUUID())).status).toBe(200);
+  expect((await post("card", { spec }, crypto.randomUUID())).status).toBe(200);
+  const parts = [[{ type: "markdown", text }], [{ type: "interaction", spec }]];
+  expect(
+    db
+      .select()
+      .from(messages)
+      .all()
+      .map(({ itemJson }) => itemJson.parts),
+  ).toMatchObject(parts);
+  const response = feed.subscribe(
+    new Request(env.COBO_ORIGIN, { headers: { "last-event-id": String(cursor) } }),
+    () => true,
+  );
+  const stream = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+  try {
+    expect((await stream.read()).value).toContain("connected");
+    for (const index of [0, 1]) {
+      const data = (await stream.read()).value!.split("data: ")[1];
+      expect(JSON.parse(data).snapshot.thread[index].parts).toMatchObject(parts[index]);
+    }
+  } finally {
+    await stream.cancel();
+  }
+});
+
+test("only rejected chat content returns a fixed hint, without saving or echoing the input", async () => {
+  const { db, post, feed, owner } = await fixture();
+  const userId = owner.userId;
+  const transfer = {
+    id: crypto.randomUUID(),
+    sourceTurnId: crypto.randomUUID(),
+    targetTurnId: crypto.randomUUID(),
+    reportTurnId: crypto.randomUUID(),
+  };
+  db.insert(handoffs)
+    .values({
+      ...transfer,
+      userId,
+      fromBotId: "cos",
+      toBotId: "pm",
+      deliveryKey: "key",
+      goal: "Review",
+    })
+    .run();
+  const worker = {
+    id: crypto.randomUUID(),
+    sessionId: crypto.randomUUID(),
+    turnId: crypto.randomUUID(),
+    wakeTurnId: crypto.randomUUID(),
+  };
+  db.insert(workers)
+    .values({
+      ...worker,
+      userId,
+      botId: "cos",
+      ownerSessionId: "main-alice",
+      cohubSpaceId: "personal-alice",
+      spawnKey: "job",
+      status: "running",
+    })
+    .run();
+  const origin = { cohubSessionId: crypto.randomUUID(), cohubTurnId: crypto.randomUUID() };
+  db.insert(decisions)
+    .values({
+      ...origin,
+      userId,
+      id: "origin",
+      blockId: "block",
+      messageId: "message",
+      kind: "decision",
+      title: "Review?",
+      optionsJson: [{ id: "yes", label: "Yes" }],
+    })
+    .run();
+  const hidden = [...Object.values(transfer), ...Object.values(worker), ...Object.values(origin)];
+  const base = "https://example.org/";
+  const cases = {
+    internal_id: [
+      crypto.randomUUID(),
+      ...["personal-alice", "main-alice", "memory-alice", "current-turn", ...hidden].map(
+        (id) => `${base}?q=ref-${id}`,
+      ),
+      `${base}#${worker.id.toUpperCase()}`,
+      `${base}${transfer.targetTurnId.replaceAll("-", "%252D")}`,
+      `${base}${worker.turnId.replaceAll("-", "－")}`,
+      `${base}${origin.cohubTurnId.replaceAll("-", "")}`,
+    ],
+    infrastructure: [
+      "cohub publish",
+      "cohub public upload",
+      `${base}?cmd=cohub+public+upload`,
+      "Ｃｏｈｕｂ　ＣＬＩ",
+      "cobo artifact",
+      "Cobo 空间",
+      "cohub -s test",
+      "https://api.cohub.live/",
+      `${base}api%2Finternal%2Fcli/say`,
+    ],
+    local_path: [
+      "/workspace/out/file.zip",
+      ".agents/bot.json",
+      `${base}?path=%2Fworkspace%2Ffile`,
+      "file:///tmp/demo",
+    ],
+    credential: [
+      "Bearer fixture-value",
+      `${base}?token=fixture-value`,
+      `${base}?api%5Fkey%3Dfixture-value`,
+      "https://demo:fixture@example.org/",
+    ],
+    unsafe_content: ["<interaction-json>", "File is ready."],
+  };
+  for (const [reason, inputs] of Object.entries(cases)) {
+    for (const text of inputs) {
+      const spec = {
+        version: 1,
+        fallback: "Review",
+        component: { kind: "options", title: "When?", options: [{ id: "now", label: text }] },
+      };
+      for (const [action, payload] of [
+        ["say", { text }],
+        ["card", { spec }],
+      ] as const) {
+        const response = await post(action, payload, crypto.randomUUID());
+        expect(response.status, `${action} ${text}`).toBe(400);
+        expect(await response.json(), `${action} ${text}`).toEqual({
+          error: "invalid_request",
+          reason,
+        });
+      }
+    }
+  }
+  for (const [action, payload] of [
+    ["card", { spec: null }],
+    ["notify", { title: "cohub publish" }],
+  ] as const) {
+    const response = await post(action, payload, crypto.randomUUID());
+    expect(await response.json()).toEqual({ error: "invalid_request" });
+  }
+  expect(db.select().from(messages).all()).toBeEmpty();
+  expect(feed.snapshot().thread).toBeEmpty();
 });
 
 test("a lost receipt after a committed card cannot create a second card on retry", async () => {

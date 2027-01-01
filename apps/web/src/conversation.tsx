@@ -6,7 +6,7 @@ import { PreviewResized } from "./artifact";
 import { actionError, useAction, useCobo } from "./connection";
 import { Handoff } from "./handoff";
 import { Interaction } from "./interactions";
-import { Prose } from "./prose";
+import { InlineText, Prose } from "./prose";
 import { timeline, type Member } from "./team-model";
 
 function isFile(item: ThreadItem) {
@@ -65,7 +65,11 @@ function Message({
       <article className="user">
         <div className="bubble">
           {item.parts.map((part, index) =>
-            part.type === "markdown" ? <p key={index}>{part.text}</p> : null,
+            part.type === "markdown" ? (
+              <p key={index}>
+                <InlineText text={part.text} />
+              </p>
+            ) : null,
           )}
         </div>
         {item.status === "failed" && (

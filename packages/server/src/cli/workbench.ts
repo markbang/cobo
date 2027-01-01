@@ -17,12 +17,12 @@ import { agentText, assertInlineReply } from "../cohub/inline";
 import { outputFilter } from "../cohub/output";
 import { artifacts, notifications } from "../db";
 import { deliveryId } from "../delivery";
-import { fail, parse } from "../errors";
+import { fail, InvalidCliContent, parse, type ContentReason } from "../errors";
 import { notify } from "../feed";
 import type { Workspace } from "../service";
 import { createBot, updateBot } from "../team";
 import { addAgentCard, addMessage } from "../thread";
-import { publicContent } from "./content";
+import { contentRejection, publicContent } from "./content";
 import { memoryCommand } from "./memory";
 import type { CliCall } from "./types";
 
@@ -60,14 +60,6 @@ function source(ctx: Workspace, prompt: string) {
   )
     return;
   return result.data;
-}
-
-function checkReply(text: string, task: string) {
-  try {
-    assertInlineReply([{ type: "markdown", text }], task);
-  } catch {
-    fail("invalid_request");
-  }
 }
 
 async function deliver(ctx: Workspace, call: CliCall, outputDir: string) {
@@ -116,9 +108,21 @@ export async function workbenchCommand(ctx: Workspace, call: CliCall): Promise<o
   )
     fail("forbidden");
   const clean = outputFilter(db, userId, turnId);
+  function reject(reason: ContentReason): never {
+    if (call.action === "say" || call.action === "card") throw new InvalidCliContent(reason);
+    fail("invalid_request");
+  }
+  function checkReply(text: string, task: string) {
+    try {
+      assertInlineReply([{ type: "markdown", text }], task);
+    } catch {
+      reject("unsafe_content");
+    }
+  }
   function check(value: unknown, reply = false) {
     if (typeof value === "string") {
-      if (!publicContent(value, clean)) fail("invalid_request");
+      const reason = contentRejection(value, clean);
+      if (reason) reject(reason);
       if (reply) checkReply(value, "");
     } else if (value && typeof value === "object") {
       for (const field of Object.values(value)) check(field, reply);
@@ -135,7 +139,7 @@ export async function workbenchCommand(ctx: Workspace, call: CliCall): Promise<o
     }
     case "card": {
       const { spec } = parse(card, payload);
-      if (spec.component.kind === "artifact") fail("invalid_request");
+      if (spec.component.kind === "artifact") reject("unsafe_content");
       check(spec, true);
       const blockId = crypto.randomUUID();
       addAgentCard(ctx, turnId, blockId, spec);

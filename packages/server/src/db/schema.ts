@@ -282,8 +282,16 @@ export const artifacts = sqliteTable(
     hash: text("hash"),
     visibility: text("visibility").notNull().default("private"),
     createdAt: createdAt(),
+    size: integer("size"),
   },
-  (t) => [botReference(t.userId, t.botId), index("artifacts_owner").on(t.userId, t.botId)],
+  (t) => [
+    botReference(t.userId, t.botId),
+    index("artifacts_owner").on(t.userId, t.botId),
+    check(
+      "artifacts_size",
+      sql`${t.size} is null or (typeof(${t.size}) = 'integer' and ${t.size} between 0 and 134217728)`,
+    ),
+  ],
 );
 
 export const hookDeliveries = sqliteTable(

@@ -1,8 +1,42 @@
 import { expect, test } from "bun:test";
 import { htmlPreview } from "./artifact-html";
-import { readPreview } from "./artifact-preview";
+import { canPreview, fileLabel, readPreview } from "./artifact-preview";
 
 const preferences = { locale: "en", theme: "dark" } as const;
+
+test("only supported media and text within preview limits offer preview, including legacy rows", () => {
+  const file = { id: "a", name: "release.md", mime: "text/markdown" };
+  expect(canPreview(file)).toBe(true);
+  expect(fileLabel(file)).toBe("Markdown");
+  for (const mime of [
+    "application/json",
+    "text/html",
+    "text/markdown",
+    "text/typescript",
+    "image/png",
+    "image/webp",
+  ]) {
+    const limit = (mime.startsWith("image/") ? 12 : 2) * 1024 * 1024;
+    expect(canPreview({ ...file, mime, size: limit })).toBe(true);
+    expect(canPreview({ ...file, mime, size: limit + 1 })).toBe(false);
+  }
+  for (const mime of ["application/pdf", "application/zip", "image/svg+xml", "text/xml"]) {
+    expect(canPreview({ ...file, mime })).toBe(false);
+  }
+});
+
+test("private downloads show the filename suffix and readable byte size instead of long MIME labels", () => {
+  const app = {
+    id: "app",
+    name: "体验版 v1.2.APK",
+    mime: "application/vnd.android.package-archive",
+    size: 31.5 * 1024 * 1024,
+  };
+  expect(canPreview(app)).toBe(false);
+  expect(fileLabel(app)).toBe("APK · 31.5 MiB");
+  expect(fileLabel({ ...app, name: "source.tar.gz", size: 1024 })).toBe("TAR.GZ · 1 KiB");
+  expect(fileLabel({ ...app, name: "empty.txt", mime: "text/plain", size: 0 })).toBe("TXT · 0 B");
+});
 
 test("the static HTML preview preserves typography but never document controls or resources", () => {
   const preview = htmlPreview(

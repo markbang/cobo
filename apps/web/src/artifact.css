@@ -25,10 +25,25 @@
   font-size: 0.875rem;
   border-radius: var(--radius);
 }
+.artifact > .artifact-download,
 .artifact > button[aria-haspopup] {
   text-align: start;
   gap: 12px;
   padding: 10px 8px 10px 16px;
+}
+.artifact-download {
+  grid-column: 1 / -1;
+}
+.artifact-download > span:last-child {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  padding-inline: 12px;
+  min-block-size: 40px;
+  color: var(--on-accent);
+  background: var(--accent);
+  border-radius: 8px;
 }
 .artifact > .artifact-toggle {
   inline-size: 5.6em;
@@ -54,16 +69,17 @@
   flex: none;
   min-block-size: 44px;
 }
-.artifact > a {
+.artifact > a:not(.artifact-download) {
   inline-size: 44px;
   margin-inline-end: 4px;
   color: var(--muted);
   border-radius: 8px;
 }
 @media (max-width: 640px) {
+  .artifact > .artifact-download,
   .artifact > button[aria-haspopup] {
     gap: 8px;
-    padding-inline: 12px 4px;
+    padding-inline: 12px 8px;
   }
   .artifact-info {
     font-size: 0.875rem;
@@ -73,6 +89,9 @@
   .artifact > button:hover,
   .artifact > a:hover {
     background: var(--line);
+  }
+  .artifact-download:hover .muted {
+    color: var(--ink);
   }
   .artifact dialog a:hover {
     text-decoration: underline;
