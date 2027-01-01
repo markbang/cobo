@@ -16,7 +16,7 @@ export function Deliverables() {
       {!items.length && (
         <p className="empty">
           <FolderOpen />
-          {t("还没有交付物。", "No deliverables yet.")}
+          {t("暂无交付物", "No deliverables yet")}
         </p>
       )}
       {items.map((item) => (
@@ -40,13 +40,12 @@ export function Deliverables() {
             <Work card={item.work} />
           ) : item.origin ? (
             <Artifact
-              inlineOnly
               file={item.file}
               messageId={item.origin.messageId}
               blockId={item.origin.blockId}
             />
           ) : (
-            <p>
+            <p role="alert">
               <bdi>{item.file.name}</bdi> · {t("暂时无法打开", "Currently unavailable")}
             </p>
           )}

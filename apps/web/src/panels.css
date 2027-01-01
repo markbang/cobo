@@ -87,21 +87,6 @@
   flex-wrap: wrap;
   gap: 6px 12px;
 }
-.panel-file .artifact {
-  grid-template-columns: minmax(0, 1fr) auto;
-}
-.panel-file .artifact > button {
-  padding: 10px 12px;
-  gap: 10px;
-  text-align: start;
-}
-.panel-file .artifact > button[aria-expanded="true"] > svg:last-child {
-  rotate: 180deg;
-}
-.panel-file .artifact-inline {
-  block-size: min(22rem, 42dvh);
-  margin: 4px 12px 12px;
-}
 .panel-notes:not([hidden]) {
   display: flex;
   flex-direction: column;

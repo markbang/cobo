@@ -1,14 +1,13 @@
 import type { ArtifactOpen, ArtifactRef } from "@cobo/protocol";
-import { Drawer } from "@cobo/ui";
+import { Button, Drawer } from "@cobo/ui";
 import {
-  ChevronDown,
+  ChevronRight,
   Download,
-  File,
   FileCode,
-  FileImage,
   FileText,
   LoaderCircle,
   PanelsTopLeft,
+  Paperclip,
 } from "lucide-react";
 import {
   Component,
@@ -20,9 +19,9 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { ArtifactDocument } from "./artifact-document";
 import { canPreview, fileLabel, readPreview, type Preview } from "./artifact-preview";
 import { useCobo } from "./connection";
-import { Prose } from "./prose";
 import "./artifact.css";
 
 export const PreviewResized = createContext<() => void>(() => {});
@@ -31,24 +30,12 @@ function fileIcon(mime: string) {
   const type = mime.toLowerCase();
   if (type === "text/html") return PanelsTopLeft;
   if (type === "text/markdown" || type === "text/x-markdown") return FileText;
-  return type.startsWith("image/") ? FileImage : FileCode;
+  return FileCode;
 }
 
 function Unavailable() {
-  const { t, snapshot } = useCobo();
-  return (
-    <p className="muted" role="status">
-      {snapshot!.agent
-        ? t(
-            "文件可能已更改或无法读取。请让成员重新交付。",
-            "The file may have changed or become unavailable. Ask the teammate for a fresh copy.",
-          )
-        : t(
-            "无法预览，请下载原文件查看。",
-            "Preview unavailable. Download the original to view it.",
-          )}
-    </p>
-  );
+  const { t } = useCobo();
+  return <p role="alert">{t("无法预览", "Preview unavailable")}</p>;
 }
 
 class PreviewBoundary extends Component<{ children: ReactNode }> {
@@ -64,26 +51,34 @@ class PreviewBoundary extends Component<{ children: ReactNode }> {
 function Picture({ blob, name }: { blob: Blob; name: string }) {
   const image = useRef<HTMLImageElement>(null);
   const [failed, setFailed] = useState(false);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (failed) return;
     const url = URL.createObjectURL(blob);
     image.current!.src = url;
     return () => URL.revokeObjectURL(url);
   }, [blob, failed]);
   if (failed) return <Unavailable />;
-  return <img ref={image} alt={name} onError={() => setFailed(true)} />;
+  return (
+    <img
+      ref={image}
+      alt={name}
+      onLoad={({ currentTarget }) => {
+        const ratio = currentTarget.naturalWidth / currentTarget.naturalHeight;
+        currentTarget.style.setProperty("--image-ratio", String(ratio));
+      }}
+      onError={() => setFailed(true)}
+    />
+  );
 }
 
-function usePreview(input: ArtifactOpen, active: boolean) {
+function usePreview(input: ArtifactOpen, active: boolean, attempt: number) {
   const { api, locale, snapshot } = useCobo();
   const { theme } = snapshot!.viewer.preferences;
   const { messageId, blockId, artifactId } = input;
   const [preview, setPreview] = useState<Preview | null>();
   useEffect(() => {
-    if (!active) {
-      setPreview(undefined);
-      return;
-    }
+    setPreview(undefined);
+    if (!active) return;
     const controller = new AbortController();
     const { signal } = controller;
     async function load() {
@@ -100,11 +95,19 @@ function usePreview(input: ArtifactOpen, active: boolean) {
     }
     void load();
     return () => controller.abort();
-  }, [active, api, messageId, blockId, artifactId, locale, theme]);
+  }, [active, attempt, api, messageId, blockId, artifactId, locale, theme]);
   return preview;
 }
 
-function Contents({ preview, name }: { preview: Preview | null | undefined; name: string }) {
+function Contents({
+  preview,
+  name,
+  excerpt = false,
+}: {
+  preview: Preview | null | undefined;
+  name: string;
+  excerpt?: boolean;
+}) {
   const { t } = useCobo();
   if (preview === undefined)
     return (
@@ -115,27 +118,14 @@ function Contents({ preview, name }: { preview: Preview | null | undefined; name
       />
     );
   if (!preview) return <Unavailable />;
-  switch (preview.kind) {
-    case "markdown":
-      return <Prose text={preview.text} preview />;
-    case "code":
-      return (
-        <pre>
-          <code>{preview.text}</code>
-        </pre>
-      );
-    case "image":
-      return <Picture blob={preview.blob} name={name} />;
-    case "html":
-      return <iframe title={name} sandbox="" referrerPolicy="no-referrer" srcDoc={preview.text} />;
-  }
+  if (preview.kind === "image") return <Picture blob={preview.blob} name={name} />;
+  return <ArtifactDocument preview={preview} name={name} excerpt={excerpt} />;
 }
 
 export function Artifact({
   file,
   messageId,
   blockId,
-  inlineOnly = false,
 }: {
   file: ArtifactRef;
   messageId: string;
@@ -143,94 +133,85 @@ export function Artifact({
   inlineOnly?: boolean;
 }) {
   const { api, t } = useCobo();
-  const [open, setOpen] = useState(false);
-  const [expanded, setExpanded] = useState(false);
-  const resized = useContext(PreviewResized);
-  const card = useRef<HTMLDivElement>(null);
-  const wasExpanded = useRef(false);
-  useLayoutEffect(() => {
-    if (expanded === wasExpanded.current) return;
-    wasExpanded.current = expanded;
-    if (expanded) card.current?.scrollIntoView({ block: "nearest" });
-    resized();
-  }, [expanded, resized]);
   const input: ArtifactOpen = { type: "artifact.open", messageId, blockId, artifactId: file.id };
   const href = api.artifactUrl(input);
-  const previewable = canPreview(file);
-  const content = usePreview(input, previewable && (open || expanded));
-  const Icon = previewable ? fileIcon(file.mime) : File;
+  if (canPreview(file)) return <PreviewCard key={href} file={file} input={input} href={href} />;
+
   const label = fileLabel(file);
-  const info = (
-    <>
-      <Icon size={23} aria-hidden="true" />
-      <span className="artifact-info">
-        <bdi>{file.name}</bdi>
-        <span className="muted">{label}</span>
-      </span>
-    </>
+  return (
+    <a
+      className="artifact artifact-download"
+      href={href}
+      download
+      aria-label={`${t("下载", "Download")} ${file.name}`}
+      aria-description={label}
+    >
+      <Paperclip size={18} aria-hidden="true" />
+      <bdi>{file.name}</bdi>
+      <span className="muted">{label}</span>
+      <Download size={17} aria-hidden="true" />
+    </a>
   );
-  const download = t("下载", "Download");
-  if (!previewable)
-    return (
-      <div className="artifact">
-        <a
-          className="artifact-download"
-          href={href}
-          download
-          aria-label={`${download} ${file.name}`}
-          aria-description={label}
-        >
-          {info}
-          <span>
-            <Download size={17} aria-hidden="true" />
-            {download}
-          </span>
-        </a>
-      </div>
+}
+
+function PreviewCard({
+  file,
+  input,
+  href,
+}: {
+  file: ArtifactRef;
+  input: ArtifactOpen;
+  href: string;
+}) {
+  const { t } = useCobo();
+  const [open, setOpen] = useState(false);
+  const [visible, setVisible] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const resized = useContext(PreviewResized);
+  const card = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const observer = new IntersectionObserver((entries) =>
+      setVisible(entries.at(-1)!.isIntersecting),
     );
+    observer.observe(card.current!);
+    return () => observer.disconnect();
+  }, []);
+  useLayoutEffect(() => {
+    if (open) resized();
+  }, [open, resized]);
+  const content = usePreview(input, visible || open, attempt);
+  const image = file.mime.toLowerCase().startsWith("image/");
+  const Icon = fileIcon(file.mime);
   const preview = t("预览", "Preview");
-  const toggle = expanded ? t("收起", "Hide") : preview;
-  const contents = (
-    <PreviewBoundary key={href}>
-      <Contents preview={content} name={file.name} />
-    </PreviewBoundary>
-  );
+  const download = t("下载", "Download");
   return (
     <div ref={card} className="artifact">
+      <section
+        className={image ? "artifact-picture" : "artifact-document"}
+        aria-label={`${preview} ${file.name}`}
+      >
+        <div className="artifact-excerpt">
+          {(visible || open) && (
+            <PreviewBoundary key={attempt}>
+              <Contents preview={content} name={file.name} excerpt />
+            </PreviewBoundary>
+          )}
+        </div>
+        {!image && (
+          <div className="artifact-title">
+            <Icon size={18} aria-hidden="true" />
+            <bdi>{file.name}</bdi>
+            <ChevronRight size={16} aria-hidden="true" />
+          </div>
+        )}
+      </section>
       <button
         type="button"
-        aria-haspopup={inlineOnly ? undefined : "dialog"}
-        aria-expanded={inlineOnly ? expanded : undefined}
-        aria-label={`${inlineOnly ? toggle : t("打开", "Open")} ${file.name}`}
-        onClick={() => (inlineOnly ? setExpanded(!expanded) : setOpen(true))}
-      >
-        {info}
-        {inlineOnly && <ChevronDown size={17} aria-hidden="true" />}
-      </button>
-      {!inlineOnly && (
-        <button
-          type="button"
-          className="artifact-toggle"
-          aria-expanded={expanded}
-          aria-label={`${toggle} ${file.name}`}
-          onClick={() => setExpanded(!expanded)}
-        >
-          {toggle}
-          <ChevronDown size={15} aria-hidden="true" />
-        </button>
-      )}
-      <a href={href} download aria-label={`${download} ${file.name}`} title={download}>
-        <Download size={18} aria-hidden="true" />
-      </a>
-      {expanded && (
-        <section
-          className="artifact-contents artifact-inline"
-          aria-label={`${preview} ${file.name}`}
-          tabIndex={0}
-        >
-          {contents}
-        </section>
-      )}
+        className="artifact-open"
+        aria-haspopup="dialog"
+        aria-label={`${t("打开", "Open")} ${file.name}`}
+        onClick={() => setOpen(true)}
+      />
       {open && (
         <Drawer
           open
@@ -238,15 +219,21 @@ export function Artifact({
           closeLabel={t("关闭", "Close")}
           onClose={() => setOpen(false)}
         >
-          <div className="row">
-            <span className="muted">{label}</span>
-            <a href={href} download>
-              <Download size={16} aria-hidden="true" />
-              {download}
+          <div className="row artifact-toolbar">
+            <span className="muted">{fileLabel(file)}</span>
+            <a href={href} download aria-label={download} title={download}>
+              <Download size={18} aria-hidden="true" />
             </a>
           </div>
           <section className="artifact-contents" aria-label={preview} tabIndex={0}>
-            {contents}
+            <PreviewBoundary key={attempt}>
+              <Contents preview={content} name={file.name} />
+            </PreviewBoundary>
+            {content === null && (
+              <Button type="button" tone="soft" onClick={() => setAttempt(attempt + 1)}>
+                {t("重试", "Retry")}
+              </Button>
+            )}
           </section>
         </Drawer>
       )}
