@@ -122,6 +122,7 @@ function History({
   const [history, setHistory] = useState(() => positions.has(bot.slug));
   // A delayed scroll event can arrive after the content has already grown.
   const followedTop = useRef<number | null>(null);
+  const lastBottom = useRef(0);
   const cardOpen = useRef(false);
   const syncPosition = useCallback((source: "scroll" | "layout" | "card" | "jump") => {
     const el = viewport.current;
@@ -131,9 +132,15 @@ function History({
     const expanded = source === "card" && !paused && !cardOpen.current;
     if (source === "card") cardOpen.current = paused;
     const stayed = el.scrollTop === followedTop.current;
-    const nearBottom = el.scrollHeight - el.clientHeight - el.scrollTop < 40;
+    const bottom = el.scrollHeight - el.clientHeight;
+    const nearBottom = bottom - el.scrollTop < 40;
     const follow = source === "jump" || nearBottom || (stayed && !expanded);
-    if (follow && !paused && source !== "scroll") el.scrollTop = el.scrollHeight;
+    if (!paused && source !== "scroll") {
+      // Closing a preview resumes follow, but only a changed layout needs a scroll.
+      if (follow && (source === "jump" || bottom !== lastBottom.current))
+        el.scrollTop = el.scrollHeight;
+      lastBottom.current = bottom;
+    }
     followedTop.current = follow ? el.scrollTop : null;
     setHistory(!follow);
   }, []);
