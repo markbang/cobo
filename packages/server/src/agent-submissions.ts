@@ -93,10 +93,8 @@ export function trackSubmission(ctx: Workspace, messageId: string, task?: string
     const tasks = users.map(({ itemJson: item }, index) => {
       const raw = group[index]?.task;
       if (raw !== undefined) return raw;
-      // Never reconstruct a redacted task after restart.
       const [part] = item.parts;
-      if (item.parts.length === 1 && part.type === "markdown" && !part.text.includes("[private]"))
-        return part.text;
+      if (item.parts.length === 1 && part.type === "markdown") return part.text;
     });
     if (!tasks.every((text) => text !== undefined)) return;
     try {

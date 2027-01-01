@@ -7,7 +7,6 @@ import {
 } from "@cobo/protocol";
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { readViewer, type Auth } from "./auth";
-import { outputFilter } from "./cohub/output";
 import {
   artifacts,
   decisions,
@@ -252,18 +251,15 @@ export class Feed {
   }
 
   setMemory(entries: MemoryEntry[], unavailable: string[] = []) {
+    if (!WorkbenchSnapshot.shape.memory.safeParse(entries).success) fail("unavailable");
     this.memoryLoaded = true;
-    const clean = outputFilter(this.db, this.userId);
-    const visible = entries
-      .filter((entry) => clean(entry.id, "product-id") === entry.id)
-      .map((entry) => ({ ...entry, text: clean(entry.text).slice(0, 8192) }));
     if (
-      JSON.stringify(visible) === JSON.stringify(this.memory) &&
+      JSON.stringify(entries) === JSON.stringify(this.memory) &&
       JSON.stringify(unavailable) === JSON.stringify(this.memoryUnavailable)
     )
       return;
     this.memoryUnavailable = unavailable;
-    this.memory = visible;
+    this.memory = entries;
     this.publish();
   }
 

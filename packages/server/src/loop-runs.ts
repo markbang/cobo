@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { InteractionParser, type LoopRun } from "@cobo/protocol";
 import { and, eq, lte, or, sql } from "drizzle-orm";
 import { readViewer } from "./auth";
+import { publicContent } from "./cli/content";
 import type { SettledTurn } from "./cohub";
 import { hookDeliveries, loops, messages, type CoboDatabase } from "./db";
 import { delivered, deliveryId, deliverOnce } from "./delivery";
@@ -12,7 +13,6 @@ import { recordAgentRun } from "./loop-safety";
 import { findLoop, loopPrompt, stopFailedSchedules } from "./loops";
 import type { Workspace } from "./service";
 import { forBot } from "./team";
-import { protect } from "./thread";
 
 type Loop = typeof loops.$inferSelect;
 type Run = NonNullable<Loop["runJson"]>;
@@ -52,22 +52,20 @@ function canonicalPrompt(loop: Loop, prompt: string, agent: boolean) {
   );
 }
 
-function digest(ctx: Workspace, turnId: string, text: string) {
+function digest(ctx: Workspace, loop: Loop, text: string) {
   const parser = new InteractionParser(readViewer(ctx.db, ctx.userId).preferences.locale);
   const visible = [...parser.push(text), ...parser.finish()]
     .map((part) => (part.type === "markdown" ? part.text : part.spec.fallback))
     .join("");
   if (
+    !publicContent(visible) ||
+    visible.includes(`[cobo-loop:${loop.id}]`) ||
     visible.includes("Internal automation, not a user message.") ||
     visible.includes(submittedSuffix)
   )
     return null;
-  const summary = protect(ctx, turnId, visible)
-    .replace(/\[cobo-loop:[\w-]+\]/g, "")
-    .replace(/\b[a-f\d]{64}\b/gi, "[private]")
-    .replace(/\s+/g, " ")
-    .trim();
-  return summary.slice(0, 256).trimEnd() || null;
+  const summary = visible.trim().slice(0, 256);
+  return (summary.isWellFormed() ? summary : summary.slice(0, -1)).trimEnd() || null;
 }
 
 function complete(ctx: Workspace, loop: Loop, run: Run) {
@@ -133,7 +131,7 @@ export function settleLoop(ctx: Workspace, turnId: string, turn: SettledTurn) {
   if (!loop) return;
   const agent = ctx.feed.integration === "agent";
   if (turn.failed) return () => complete(ctx, loop, { status: "failed", turnId, summary: null });
-  const summary = agent ? null : digest(ctx, turnId, turn.text);
+  const summary = agent ? null : digest(ctx, loop, turn.text);
   return () => complete(ctx, loop, { status: "completed", turnId, summary });
 }
 

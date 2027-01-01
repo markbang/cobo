@@ -2,8 +2,8 @@ import { randomBytes } from "node:crypto";
 import { ArtifactOpen, type MessagePart } from "@cobo/protocol";
 import { and, eq, inArray, type SQL } from "drizzle-orm";
 import { imageMatches, inspectArtifact, verifiedArtifact } from "./artifact-stream";
+import { publicContent } from "./cli/content";
 import { deliveryMime } from "./cohub/delivery";
-import { outputFilter } from "./cohub/output";
 import { artifacts, messages } from "./db";
 import { fail, parse } from "./errors";
 import type { Workspace } from "./service";
@@ -44,7 +44,6 @@ export function registerAgentArtifact(
   attach: (card: MessagePart) => void,
 ) {
   const name = path.split("/").at(-1)!;
-  if (outputFilter(ctx.db, ctx.userId, turnId)(name) !== name) fail("invalid_request");
   return registerArtifact(ctx, turnId, path, deliveryMime(name), attach);
 }
 
@@ -57,8 +56,9 @@ export async function registerArtifact(
 ) {
   if (forBot(ctx, ctx.botId).mainSessionId !== ctx.mainSessionId) fail("forbidden");
   const title = path.split("/").at(-1)!;
-  if (!isDeliverablePath(path, ctx.botId) || title.length > 256) fail("invalid_request");
-  const metadata = await inspectArtifact(ctx, path, mime, turnId);
+  if (!isDeliverablePath(path, ctx.botId) || title.length > 256 || !publicContent(title))
+    fail("invalid_request");
+  const metadata = await inspectArtifact(ctx, path, mime);
   const id = randomBytes(16).toString("base64url");
   return () => {
     if (ctx.feed.integration === "agent" && registration(ctx, turnId, eq(artifacts.path, path)))

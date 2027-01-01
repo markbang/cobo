@@ -3,12 +3,17 @@ import { createHash } from "node:crypto";
 import {
   appendFileSync,
   chmodSync,
+  linkSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
+  renameSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -34,7 +39,7 @@ function localSandbox(temp: string) {
   const pathOf = (path: string) => join(root, path);
   const read = (path: string) => readFileSync(pathOf(path), "utf8");
   const env = { PATH: process.env.PATH, WORKSPACE_DIR: root, MOUNT: mount, COBO_ORIGIN: origin };
-  const event = { corrupt: "", enabled: true, id: "" };
+  const event = { corrupt: "", enabled: true, id: "", commands: 0, exitCode: 0 };
 
   async function run(command: string, fields: Record<string, string> = {}) {
     const local = command
@@ -72,8 +77,9 @@ function localSandbox(temp: string) {
   }
 
   function file(path: string) {
-    const stat = statSync(pathOf(path), { throwIfNoEntry: false });
+    const stat = lstatSync(pathOf(path), { throwIfNoEntry: false });
     if (!stat) return null;
+    if (stat.isSymbolicLink()) return { kind: "symlink", path, target: readlinkSync(pathOf(path)) };
     return { path, encoding: "utf-8", size: stat.size, mtimeMs: stat.mtimeMs, content: read(path) };
   }
 
@@ -104,10 +110,18 @@ function localSandbox(temp: string) {
       case "GET /api/sessions/memory":
         return Response.json({ session: { id: pathname.split("/").at(-1), spaceId } });
       case "POST /api/spaces/space/commands":
+        event.commands++;
         await run(body.command);
         return Response.json({ taskRunId: "command" });
       case "GET /api/tasks/command":
-        return Response.json({ run: { id: "command", status: "completed", spaceId } });
+        return Response.json({
+          run: {
+            id: "command",
+            status: "completed",
+            spaceId,
+            result: { exitCode: event.exitCode },
+          },
+        });
       case "GET /api/spaces/space/fs/file": {
         const entry = file(searchParams.get("path")!);
         return entry
@@ -118,6 +132,7 @@ function localSandbox(temp: string) {
         const { path, content, expected } = body;
         expect(path).not.toStartWith(".cohub/cobo/");
         const current = file(path);
+        if (current && "kind" in current) throw new Error("Unexpected write through a symlink");
         expect(expected).toEqual(
           current ? { size: current.size, mtimeMs: current.mtimeMs } : undefined,
         );
@@ -246,6 +261,47 @@ test("M0 upgrade requires a matching fs-sync receipt from the packaged read-only
     expect(read("goals/trip.md")).toBe("京都");
     expect(JSON.parse(read("memory/entries.json"))).toEqual([]);
     expect(readdirSync(join(root, "deliverables"))).toEqual([]);
+
+    const system = ".agents/SYSTEM.md";
+    const expected = readFileSync(join(import.meta.dir, "../../../cobo-cli/platform-mod", system));
+    const installed = join(root, system);
+    expect(readFileSync(installed)).toEqual(expected);
+    const commands = event.commands;
+    await prepare();
+    expect(event.commands).toBe(commands);
+    rmSync(installed);
+    event.exitCode = 1;
+    await expect(prepare()).rejects.toThrow("Cannot verify .agents/SYSTEM.md");
+    expect(lstatSync(installed, { throwIfNoEntry: false })).toBeUndefined();
+    event.exitCode = 0;
+    await prepare();
+    expect(readFileSync(installed)).toEqual(expected);
+    expect(JSON.parse(read(challenge)).nonce).toBe(nonce);
+
+    const body = "Old managed instructions\n";
+    const old = `<!-- Managed by Cobo: system-v1 sha256=${Bun.SHA256.hash(body, "hex")} -->\n${body}`;
+    writeFileSync(installed, old);
+    const linked = join(temp, "linked");
+    linkSync(installed, linked);
+    await expect(prepare()).rejects.toThrow("Cannot verify .agents/SYSTEM.md");
+    expect(readFileSync(linked, "utf8")).toBe(old);
+    rmSync(linked);
+    await prepare();
+    expect(readFileSync(installed)).toEqual(expected);
+
+    rmSync(installed);
+    symlinkSync("../AGENTS.md", installed);
+    await expect(prepare()).rejects.toThrow("symbolic link");
+    expect(read("AGENTS.md")).toBe("Personal instructions");
+    rmSync(installed);
+    const outside = join(temp, "outside");
+    renameSync(dirname(installed), outside);
+    symlinkSync(outside, dirname(installed));
+    await expect(prepare()).rejects.toThrow("Cannot verify .agents/SYSTEM.md");
+    expect(readdirSync(outside)).not.toContain("SYSTEM.md");
+    writeFileSync(join(outside, "SYSTEM.md"), old);
+    await expect(prepare()).rejects.toThrow("Cannot verify .agents/SYSTEM.md");
+    expect(readFileSync(join(outside, "SYSTEM.md"), "utf8")).toBe(old);
   } finally {
     client.dispose();
     db.$client.close();

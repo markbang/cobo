@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
-import { cpSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, lstatSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import type { ContentReason } from "../src/errors";
 
-export type Denial = boolean | { reason: ContentReason; value: string };
+export type Denial = 400 | 403;
 
 export function sandbox(workspace: string, origin: string) {
   assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
@@ -64,11 +63,15 @@ export function sandbox(workspace: string, origin: string) {
       assert.match(command, /cobo --help/);
       const options = { cwd: workspace, env, encoding: "utf8" } as const;
       execFileSync("/bin/bash", [join(mod, ".cohub/setup.sh")], options);
+      const system = join(workspace, ".agents/SYSTEM.md");
+      assert.ok(lstatSync(dirname(system)).isDirectory());
+      assert.ok(lstatSync(system).isFile());
+      assert.deepEqual(readFileSync(system), readFileSync(join(mod, ".agents/SYSTEM.md")));
       const resolved = execFileSync("/bin/bash", ["-c", "command -v cobo"], options).trim();
       assert.equal(resolved, join(bin, "cobo"));
       assert.match(execFileSync(resolved, ["--help"], options), /cobo say/);
     },
-    async run(token: string, args: string[], denied: Denial = false) {
+    async run(token: string, args: string[], denied?: Denial) {
       const child = Bun.spawn([join(bin, "cobo"), ...args], {
         cwd: workspace,
         env: { ...env, COHUB_EXECUTION_TOKEN: token },
@@ -84,15 +87,9 @@ export function sandbox(workspace: string, origin: string) {
       if (denied) {
         assert.notEqual(code, 0);
         assert.equal(stdout, "");
+        assert.ok(!stderr.includes(token) && !stderr.includes(args[1]));
         const { error } = JSON.parse(stderr);
-        if (denied === true) assert.match(error, /callback_http_403/);
-        else {
-          assert.ok(!stderr.includes(denied.value) && !stderr.includes(token));
-          assert.match(
-            error,
-            new RegExp(`^callback_http_400: ${denied.reason}: (Remove|Rewrite) .+`),
-          );
-        }
+        assert.equal(error, `callback_http_${denied}`);
         return;
       }
       assert.equal(code, 0, `cobo ${args[0]}: ${stderr}`);

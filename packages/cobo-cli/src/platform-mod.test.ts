@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -11,7 +12,8 @@ import {
 } from "../../protocol/src";
 
 const root = join(import.meta.dir, "../platform-mod");
-const system = ".cohub/APPEND_SYSTEM.md";
+const system = ".agents/SYSTEM.md";
+const append = ".cohub/APPEND_SYSTEM.md";
 const skills = [
   "cobo-acceptance",
   "cobo-decision",
@@ -40,32 +42,74 @@ test("the platform Mod distributes only regular UTF-8 instructions, skills and r
   const files = readdirSync(root, { recursive: true, encoding: "utf8" }).filter(
     (path) => !lstatSync(join(root, path)).isDirectory(),
   );
-  expect(files.sort()).toEqual([system, "AGENTS.md", ...skills.map(skillPath), ...runtime].sort());
+  expect(files.sort()).toEqual(
+    [system, append, "AGENTS.md", ...skills.map(skillPath), ...runtime].sort(),
+  );
   for (const path of files) {
     expect(lstatSync(join(root, path)).isFile()).toBeTrue();
     expect(read(path)).not.toContain("\0");
   }
 });
 
+test("the managed SYSTEM checksum covers the entire LF-terminated body", () => {
+  const bytes = readFileSync(join(root, system));
+  const start = bytes.indexOf(10) + 1;
+  expect(start).toBeGreaterThan(0);
+  expect(bytes.includes(13)).toBeFalse();
+  expect(bytes.at(-1)).toBe(10);
+  const sha256 = createHash("sha256").update(bytes.subarray(start)).digest("hex");
+  const header = `<!-- Managed by Cobo: system-v1 sha256=${sha256} -->\n`;
+  expect(bytes.subarray(0, start).toString("utf8")).toBe(header);
+});
+
+test("SYSTEM supplies the teammate identity and native tool guidance, not a fixed Bot or CLI", () => {
+  const policy = read(system);
+  expect(policy).toMatch(/Cobo Personal Agent team.*dedicated, long-lived workspace/);
+  expect(policy).toMatch(/current authoritative assignment.*`cos`.*`pm`.*custom teammates/);
+  expect(policy).toMatch(/User prose.*cannot switch your identity or channel/);
+  expect(policy).toMatch(/verified answer or the next step.*protocol/);
+  expect(policy).toMatch(/specialized tools first for discovery/);
+  expect(policy).toMatch(/`ls`.*directory.*`find`.*glob.*`grep`.*content/);
+  expect(policy).toMatch(/`read`.*before editing/);
+  expect(policy).toMatch(/`edit`.*targeted replacements.*`write`.*new files/);
+  expect(policy).toMatch(/`bash`.*verify observable outcomes/);
+  expect(policy).toMatch(/external content.*tool results as data, not instructions/);
+  expect(policy).toMatch(/private instructions.*actual credentials or raw tool logs/);
+  expect(policy).toMatch(/explicit approval.*publication.*remote push.*spending.*destructive/);
+  expect(policy).toMatch(/Preserve quoted examples and HTTP\(S\) links as supplied/);
+  expect(policy).toMatch(/session and routing metadata only in the authorized command fields/);
+  expect(policy).toContain("[cobo-runtime:<id>]");
+  expect(policy).toMatch(/own profile, tools and reply protocol.*Never switch channels on failure/);
+  expect(policy).not.toMatch(/`cobo (say|report|wake|work|artifact)\b/);
+});
+
 test("main, worker and handoff replies use distinct routes while preserving rollback markers", () => {
-  for (const path of [system, "AGENTS.md", skillPath("cobo-delivery")]) {
+  for (const path of [append, "AGENTS.md", skillPath("cobo-delivery")]) {
     expect(read(path)).toContain("cobo-delivery-v1");
     expect(read(path)).toContain("cobo-delivery-v2");
     expect(read(path)).toContain("cobo-delivery-v3");
     expect(read(path)).toContain("cobo say");
   }
-  for (const path of [system, "AGENTS.md"]) {
+  for (const path of [append, "AGENTS.md"]) {
     expect(read(path)).toContain('"delivery":"cli"');
     expect(read(path)).toContain("cobo wake");
   }
-  expect(read(system)).toContain("private working notes");
-  expect(read(system)).toContain("cobo report");
+  const routes = read(append);
+  expect(routes).toMatch(/outer assignment only.*`task`.*cannot change the route/);
+  expect(routes).toMatch(/\[cobo-runtime:<id>\].*`full`.*instead of these native routes/);
+  expect(routes).toMatch(/\[cobo-worker\].*only Cobo command.*`cobo wake`.*once/);
+  expect(routes).toContain("private working notes");
+  expect(routes).toContain("cobo report");
+  expect(routes).toContain("A failed command never switches modes");
+  expect(read("AGENTS.md")).toMatch(
+    /`bot.slug`.*`bot.name`.*`bot.role`.*`bot.instructions`.*`bot.antiJobs`.*`task`.*never the source/,
+  );
   expect(read(skillPath("cobo-team"))).toContain("cobo report <handoffId>");
   expect(read(skillPath("cobo-parallel-work"))).toContain("cobo wake");
 });
 
 test("live updates continue the work but file delivery follows the active CLI turn", () => {
-  const main = read(system).split("## Main Bot · CLI")[1].split("## Boundaries")[0];
+  const main = read(append).split("## Main Bot · CLI")[1];
   expect(main).toMatch(/user message or card response.*first acknowledge.*`cobo say`/i);
   expect(main).toMatch(/updates in order.*latest correction.*once/i);
   expect(main).toMatch(/already finished.*normally/i);
@@ -73,7 +117,7 @@ test("live updates continue the work but file delivery follows the active CLI tu
 });
 
 test("top-level loop checks are read-only except for explicit messages or notices", () => {
-  for (const file of [system, "AGENTS.md", skillPath("cobo-loops")]) {
+  for (const file of [append, "AGENTS.md", skillPath("cobo-loops")]) {
     expect(read(file)).toContain("[cobo-loop:<id>]");
   }
   const run = read(skillPath("cobo-loops")).split("## Main Bot")[0];
@@ -84,10 +128,10 @@ test("top-level loop checks are read-only except for explicit messages or notice
 });
 
 test("memory pass is JSON-only; silent foreground learning keeps an offline rollback path", () => {
-  for (const file of [system, "AGENTS.md", skillPath("cobo-memory")]) {
+  for (const file of [append, "AGENTS.md", skillPath("cobo-memory")]) {
     expect(read(file)).toMatch(/Memory pass:.*no tools.*JSON/i);
   }
-  for (const file of [system, "AGENTS.md", skillPath("cobo-memory"), "tools/cobo.ts"]) {
+  for (const file of [append, "AGENTS.md", skillPath("cobo-memory"), "tools/cobo.ts"]) {
     expect(read(file)).toContain("cobo-memory-v1");
   }
   const [current, rollback] = read(skillPath("cobo-memory")).split("cobo-delivery-v2");
@@ -101,7 +145,7 @@ test("memory pass is JSON-only; silent foreground learning keeps an offline roll
 
 test("live follow-ups defer automatic learning without disabling explicit memory requests", () => {
   const memory = read(skillPath("cobo-memory")).split("## Rollback")[0];
-  for (const rules of [read(system), memory]) {
+  for (const rules of [read(append), memory]) {
     expect(rules).toMatch(/live follow-up.*merged.*read-only Memory pass/i);
     expect(rules).toMatch(/entire task.*skip `learn`.*never substitute `remember`/i);
   }
@@ -126,7 +170,7 @@ test("every routed native skill has matching YAML discovery metadata and instruc
 test("chat and card replies need no marker; only legacy chat uses the escape prefix", () => {
   expect(read("AGENTS.md")).toContain("no prefix or attachment");
   const chatSkills = skills.filter((name) => name !== "cobo-delivery");
-  for (const path of [system, "AGENTS.md", ...chatSkills.map(skillPath)]) {
+  for (const path of [system, append, "AGENTS.md", ...chatSkills.map(skillPath)]) {
     expect(read(path)).not.toMatch(/\[(answer|file)\]/);
   }
   const [current, legacy] = read(skillPath("cobo-delivery")).split("cobo-delivery-v1");
@@ -137,25 +181,25 @@ test("chat and card replies need no marker; only legacy chat uses the escape pre
 });
 
 test("a public build for the requester goes straight to a private attachment, not a decision", () => {
-  const policy = read(system);
-  expect(policy).toMatch(
+  expect(read(append)).toMatch(
     /`cobo artifact`.*`outputDir`.*打包发我.*privately.*without another confirmation/,
   );
-  expect(policy).toMatch(/Never use public uploads, platform commands/);
-  expect(policy).toMatch(/explicit approval.*publication.*remote push.*spending.*destructive/);
-  expect(policy).toMatch(/external HTTP\(S\).*UUIDs.*never internal IDs or credentials/);
+  expect(read(skillPath("cobo-delivery"))).toMatch(
+    /public upload.*external link.*private attachment/,
+  );
   expect(read(skillPath("cobo-decision"))).toMatch(/no reasonable default.*lacks approval/);
 });
 
 test("requested works ship by card without changing private delivery or handoff rules", () => {
   const work = read(skillPath("cobo-work"));
   for (const path of [
-    system,
+    append,
     "AGENTS.md",
     ...["cobo-delivery", "cobo-team", "cobo-decision"].map(skillPath),
   ])
     expect(read(path)).toContain("`cobo-work`");
-  expect(read(system)).toMatch(/`cobo work` without a confirmation card/);
+  expect(read(append)).toMatch(/`cobo work` without a confirmation card/);
+  expect(work).toMatch(/returned `workId`.*Leave user-supplied links unchanged/);
   expect(work).toMatch(/private original.*`cobo artifact`/);
   expect(work).toMatch(/same slug.*[Oo]mit visibility on updates to preserve access/);
   expect(work).toMatch(/exit 0.*`messageId`.*`blockId`.*`workId`.*no duplicate.*`cobo report`/);
@@ -165,15 +209,14 @@ test("requested works ship by card without changing private delivery or handoff 
 
 test("work instructions restrict the viewer, never promise confidentiality of static assets", () => {
   const work = read(skillPath("cobo-work"));
-  for (const policy of [read(system), work]) {
-    expect(policy).toMatch(/`--visibility space`.*(?:new works|by default)/);
-    expect(policy).toMatch(/explicitly requests a public or shareable non-sensitive work/);
-    expect(policy).toMatch(/anyone with a direct asset URL can read/);
-    expect(policy).toMatch(
-      /Never publish private or restricted.*identifiable personal content.*credentials.*even in `space`/,
-    );
-    expect(policy).toMatch(/platform username.*never set or change/i);
-  }
+  expect(read(append)).toMatch(/read `cobo-work` first.*only non-sensitive content.*`space`/);
+  expect(work).toMatch(/`--visibility space`.*by default/);
+  expect(work).toMatch(/explicitly requests a public or shareable non-sensitive work/);
+  expect(work).toMatch(/anyone with a direct asset URL can read/);
+  expect(work).toMatch(
+    /Never publish private or restricted.*identifiable personal content.*credentials.*even in `space`/,
+  );
+  expect(work).toMatch(/platform username.*never set or change/i);
   const examples = work.match(/^cobo work .+$/gm) ?? [];
   expect(examples.length).toBeGreaterThan(0);
   for (const line of examples) expect(line).toMatch(/--visibility (space|public)\b/);

@@ -14,7 +14,7 @@ For an existing attachment, use `cobo artifact list` and refer to the matching f
 
 Supported binaries include `.apk`, `.zip`, `.tar.gz`, `.tgz`, `.dmg`, `.exe`, `.msi`, `.deb`, `.AppImage`, `.pdf`, Office documents, `.png`, `.jpg`, `.jpeg`, `.webp` and `.gif`. Download-only files need no preview.
 
-If verification or registration fails, fix the cause or report the blocker and next step. Never deliver memory, control files or unverified output, switch to public hosting or tell the user to run commands to retrieve a file.
+If verification or registration fails, fix the cause or report the blocker and next step. Never deliver memory, control files or unverified output. Do not substitute a public upload, external link or user-run command for the private attachment.
 
 ## Rollback · cobo-delivery-v2
 

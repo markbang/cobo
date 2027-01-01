@@ -11,8 +11,8 @@ import { and, eq } from "drizzle-orm";
 import { coreMemory } from "./agent-memory";
 import { trackSubmission } from "./agent-submissions";
 import { readViewer } from "./auth";
+import { publicContent } from "./cli/content";
 import type { Prompt } from "./cohub";
-import { outputFilter } from "./cohub/output";
 import { decisions, messages } from "./db";
 import { readMessage, storeMessage } from "./db/message";
 import { fail } from "./errors";
@@ -143,6 +143,11 @@ export function registerDecision(ctx: Workspace, turnId: string, blockId: string
   saveDecision(ctx, item.id, turnId, blockId, choice);
 }
 
+function validFields(value: unknown): boolean {
+  if (typeof value === "string") return publicContent(value);
+  return !value || typeof value !== "object" || Object.values(value).every(validFields);
+}
+
 export function addAgentCard(
   ctx: Workspace,
   turnId: string,
@@ -151,12 +156,7 @@ export function addAgentCard(
 ): void {
   if (ctx.feed.integration !== "agent" || !turnId) fail("forbidden");
   const { component } = spec;
-  const raw = JSON.stringify(spec);
-  if (
-    component.kind === "artifact" ||
-    component.kind === "work" ||
-    protect(ctx, turnId, raw) !== raw
-  )
+  if (component.kind === "artifact" || component.kind === "work" || !validFields(spec))
     fail("invalid_request");
   ctx.db.transaction(() => {
     if (decisionFor(ctx, turnId, blockId)) fail("conflict");
@@ -258,11 +258,10 @@ function select(ctx: Workspace, action: InteractionAction) {
 
 export function send(ctx: Workspace, input: string | InteractionAction) {
   const simulate = ctx.offline && ctx.simulate;
-  if (simulate && typeof input === "string" && /\[cobo-|<\/?interaction-json/i.test(input))
-    fail("invalid_request");
   const { prompt, reply } = ctx.db.transaction(() => {
     const text = typeof input === "string" ? input : select(ctx, input);
-    const user = addMessage(ctx, "user", [{ type: "markdown", text: protect(ctx, "", text) }]);
+    if (!publicContent(text)) fail("invalid_request");
+    const user = addMessage(ctx, "user", [{ type: "markdown", text }]);
     const agent = ctx.feed.integration === "agent";
     const reply = agent ? user : addMessage(ctx, "assistant", []);
     const task = agent
@@ -300,19 +299,22 @@ function write(ctx: Workspace, item: ThreadItem, turnId?: string) {
     .run();
 }
 
+function markdown(part: MessagePart): MessagePart {
+  const text = part.type === "interaction" ? part.spec.fallback : part.text;
+  if (!publicContent(text)) fail("invalid_request");
+  return { type: "markdown", text };
+}
+
 function present(ctx: Workspace, turnId: string, parts: MessagePart[]) {
-  const clean = outputFilter(ctx.db, ctx.userId, turnId);
   return parts.map((part): MessagePart => {
-    if (part.type !== "interaction") return { ...part, text: clean(part.text) };
-    // Check decoded fields too; JSON escapes can hide private paths until parsing.
-    const spec = JSON.stringify(part.spec);
     if (
+      part.type === "markdown" ||
       part.spec.component.kind === "artifact" ||
       part.spec.component.kind === "work" ||
       decisionFor(ctx, turnId, part.blockId) ||
-      clean(spec) !== spec
+      !validFields(part.spec)
     )
-      return { type: "markdown", text: clean(part.spec.fallback) };
+      return markdown(part);
     return part;
   });
 }
@@ -327,10 +329,6 @@ function finish(ctx: Workspace, item: ThreadItem, turnId: string) {
   return parts;
 }
 
-export function protect(ctx: Workspace, turnId: string, text: string) {
-  return outputFilter(ctx.db, ctx.userId, turnId)(text);
-}
-
 function parser(ctx: Workspace) {
   return new InteractionParser(readViewer(ctx.db, ctx.userId).preferences.locale);
 }
@@ -338,9 +336,11 @@ function parser(ctx: Workspace) {
 export function importReply(ctx: Workspace, turnId: string, text: string) {
   if (ctx.feed.integration === "agent") fail("forbidden");
   const parse = parser(ctx);
-  const parts = appendParts(parse.push(protect(ctx, turnId, text)), parse.finish());
-  const item = addMessage(ctx, "assistant", parts, turnId);
-  finish(ctx, item, turnId);
+  const parts = appendParts(parse.push(text), parse.finish());
+  ctx.db.transaction(() => {
+    const item = addMessage(ctx, "assistant", parts, turnId);
+    finish(ctx, item, turnId);
+  });
 }
 
 // A verified CLI callback can arrive before the native prompt returns its turn ID.
@@ -406,17 +406,13 @@ async function stream(ctx: Workspace, item: ThreadItem, prompt: Prompt) {
   let parse = parser(ctx);
   let previous = "";
   let turnId: string | undefined;
-  let filter: ReturnType<typeof outputFilter> | undefined;
   let draft: MessagePart[] = [];
   function append(parts: MessagePart[]) {
     const id = turnId;
     if (!parts.length || !id) return;
     draft = appendParts(draft, parts);
     // Until the final reply is committed a rewrite can invalidate any earlier block.
-    const visible = parts.map((part): MessagePart => ({
-      type: "markdown",
-      text: filter!(part.type === "interaction" ? part.spec.fallback : part.text),
-    }));
+    const visible = parts.map(markdown);
     const next = { ...item, parts: appendParts(item.parts, visible) };
     write(ctx, next, id);
     if (!item.parts.length) ctx.feed.publish();
@@ -446,8 +442,7 @@ async function stream(ctx: Workspace, item: ThreadItem, prompt: Prompt) {
     for await (const reply of source) {
       if (!reply.turnId || (turnId && turnId !== reply.turnId)) fail("unavailable");
       turnId = reply.turnId;
-      filter ??= outputFilter(ctx.db, ctx.userId, turnId);
-      const text = filter(reply.text, !reply.done);
+      const { text } = reply;
       if (!text.startsWith(previous)) {
         parse = parser(ctx);
         previous = "";
@@ -468,7 +463,8 @@ async function stream(ctx: Workspace, item: ThreadItem, prompt: Prompt) {
   } catch {
     // Preserve the partial reply in direct and full modes.
   }
-  append(parse.finish());
+  const tail = parse.finish();
+  if (validFields(tail)) append(tail);
   write(ctx, { ...item, status: "failed" }, turnId);
   ctx.feed.publish();
 }

@@ -127,6 +127,10 @@ function offlineSdk(foreign?: "mount" | "session" | "setup") {
           observed.setups++;
           return Response.json({ taskRunId: "setup" });
         }
+        if (body.command.includes("test ! -e .agents/SYSTEM.md")) {
+          expect(body.command).toContain("test ! -L .agents && test ! -L .agents/SYSTEM.md");
+          return Response.json({ taskRunId: "task" });
+        }
         expect(body.command).toContain("/mods/cobo/bin/cobo probe");
         expect(body.command).toContain("00-turn-settled.yml");
         expect(body.command).not.toContain("offline");

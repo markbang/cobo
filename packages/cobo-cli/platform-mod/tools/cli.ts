@@ -2,41 +2,6 @@ import { randomUUID } from "node:crypto";
 import { CliError, command, help } from "./commands.ts";
 import { origin } from "./origin.ts";
 
-const hints: Record<number, string> = {
-  400: "Check the input and the command's --help.",
-  401: "A current execution is required.",
-  403: "Only the main chat can deliver or manage the workspace. Workers can only wake their owner.",
-  404: "Check the target ID.",
-  409: "Check the current state before retrying.",
-  429: "Wait before retrying.",
-};
-
-const contentHints = new Map([
-  ["internal_id", "Remove internal IDs, including those in links."],
-  ["infrastructure", "Remove infrastructure details and commands. Describe the result instead."],
-  ["local_path", "Remove local paths. Use cobo artifact to attach a file privately."],
-  ["credential", "Remove credentials, tokens and secrets, including those in links."],
-  ["unsafe_content", "Rewrite the message or card using only user-facing content."],
-]);
-
-async function failureHint(action: string, response: Response) {
-  if (response.status === 400 && (action === "say" || action === "card")) {
-    const reply: unknown = await response.json().catch(() => null);
-    if (
-      reply &&
-      typeof reply === "object" &&
-      "error" in reply &&
-      reply.error === "invalid_request" &&
-      "reason" in reply &&
-      typeof reply.reason === "string"
-    ) {
-      const hint = contentHints.get(reply.reason);
-      if (hint) return `${reply.reason}: ${hint}`;
-    }
-  }
-  return hints[response.status] ?? "Check service availability.";
-}
-
 async function run(args: string[]) {
   const usage = help(args);
   if (usage) return usage;
@@ -58,8 +23,7 @@ async function run(args: string[]) {
     response = await send();
   }
   if (!response) throw new CliError("callback_failed");
-  if (!response.ok)
-    throw new CliError(`callback_http_${response.status}: ${await failureHint(action, response)}`);
+  if (!response.ok) throw new CliError(`callback_http_${response.status}`);
   const reply: unknown = await response.json().catch(() => null);
   if (
     !reply ||

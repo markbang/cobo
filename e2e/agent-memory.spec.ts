@@ -16,7 +16,7 @@ const first = "我喜欢先看结论";
 const second = "我习惯上午开会";
 const fresh = "我偏好下午写作";
 const personal = "复盘先列风险";
-type Step = MemoryStep & { answer: string; expectedAnswer?: string };
+type Step = MemoryStep & { answer: string };
 const edits: Step[] = [
   {
     task: `团队共享：请记住：${first}。团队共享：${second}。`,
@@ -79,7 +79,7 @@ async function start(script: Step[], legacy = false) {
 const privateData =
   /PRIVATE_|Memory pass:|(?:space|session|turn|worker)Id|old-cos|old-pm|personal-alice|cobo\.json|COHUB_|\.cohub|\.agents|\/workspace\/|\/mods\//i;
 
-async function send(page: Page, { task, answer, expectedAnswer = answer, tool }: Step) {
+async function send(page: Page, { task, answer, tool }: Step) {
   const origin = new URL(page.url()).origin;
   await page.getByRole("textbox", { name: "消息" }).fill(task);
   const sent = page.waitForResponse(`${origin}/api/messages`);
@@ -104,7 +104,7 @@ async function send(page: Page, { task, answer, expectedAnswer = answer, tool }:
     role: "assistant",
     botId: "cos",
     status: "complete",
-    parts: [{ type: "markdown", text: expectedAnswer }],
+    parts: [{ type: "markdown", text: answer }],
   };
   let cursor = initial.cursor;
   let delivered = false;
@@ -137,9 +137,7 @@ async function send(page: Page, { task, answer, expectedAnswer = answer, tool }:
   }
   expect({ delivered, completed }).toEqual({ delivered: true, completed: true });
   const messages = page.locator(".messages");
-  await expect(messages.locator("article.assistant").last().locator(".prose")).toHaveText(
-    expectedAnswer,
-  );
+  await expect(messages.locator("article.assistant").last().locator(".prose")).toHaveText(answer);
   await expect(messages).not.toContainText(privateData);
   await expect(messages.getByRole("link", { name: /^下载 / })).toHaveCount(0);
 }
@@ -157,8 +155,7 @@ test("a scheduling question gets one CLI reply while a silent pass saves the rou
   const suggestion = "周三下午有团队复盘，建议改约周四。";
   const followUp: Step = {
     task: `${clientHours}。周三下午适合约客户吗？`,
-    answer: `记住了。${suggestion}`,
-    expectedAnswer: suggestion,
+    answer: suggestion,
     tool: { action: "learn", text: clientHours },
     core: { shared: [], personal: [routine] },
   };

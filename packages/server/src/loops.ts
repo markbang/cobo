@@ -1,7 +1,6 @@
 import type { CreateLoop, HookTriggerSpec, WebhookConfig } from "@cobo/protocol";
 import { and, eq, sql } from "drizzle-orm";
-import { safeMemoryText } from "../../cobo-cli/platform-mod/tools/memory-state";
-import { outputFilter } from "./cohub/output";
+import { publicContent } from "./cli/content";
 import { loops } from "./db";
 import { fail } from "./errors";
 import { changePaths } from "./loop-paths";
@@ -113,24 +112,12 @@ function verifyBinding(ctx: Workspace) {
   if (forBot(ctx, ctx.botId).mainSessionId !== ctx.mainSessionId) fail("forbidden");
 }
 
-export async function createLoop(
-  ctx: Workspace,
-  { title, trigger, botId }: CreateLoop,
-  turnId?: string,
-) {
+export async function createLoop(ctx: Workspace, { title, trigger, botId }: CreateLoop) {
   verifyBinding(ctx);
   if (botId !== undefined && botId !== ctx.botId) fail("forbidden");
   const { space, db, userId } = ctx;
   const agent = ctx.feed.integration === "agent";
-  if (agent) {
-    const clean = outputFilter(db, userId, turnId);
-    if (
-      clean(title) !== title ||
-      !safeMemoryText(title) ||
-      /<\/?interaction-json|\bMod\b|[a-f0-9]{64}/i.test(title)
-    )
-      fail("invalid_request");
-  }
+  if (!publicContent(title)) fail("invalid_request");
   const id = crypto.randomUUID();
   let jobId: string | undefined;
   const schedule = trigger.kind === "schedule" ? trigger : undefined;

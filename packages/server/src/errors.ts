@@ -21,19 +21,6 @@ class Failure extends Error {
   }
 }
 
-export type ContentReason =
-  | "internal_id"
-  | "infrastructure"
-  | "local_path"
-  | "credential"
-  | "unsafe_content";
-
-export class InvalidCliContent extends Failure {
-  constructor(readonly reason: ContentReason) {
-    super("invalid_request");
-  }
-}
-
 type RequiredSetting =
   | "COBO_ORIGIN"
   | "LOGTO_APP_ID"
@@ -62,7 +49,7 @@ export function errorResponse(error: Error) {
     if (error.status === 429) code = "rate_limited";
   }
   return Response.json(
-    error instanceof InvalidCliContent ? { error: code, reason: error.reason } : { error: code },
+    { error: code },
     { status: statuses[code], headers: { "cache-control": "no-store" } },
   );
 }

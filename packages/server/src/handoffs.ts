@@ -6,23 +6,26 @@ import { readViewer } from "./auth";
 import { publicContent } from "./cli/content";
 import { observeNative, ownerReportTask, submitMain } from "./cli/native";
 import type { SettledTurn } from "./cohub";
-import { normalizeWorkLinks, outputFilter } from "./cohub/output";
 import { handoffs } from "./db";
 import { bindReceipt, deliveryId, deliverOnce, turnDelivered } from "./delivery";
 import { fail, parse } from "./errors";
 import { notify } from "./feed";
 import type { Workspace } from "./service";
 import { botForSession, botPrompt, forBot } from "./team";
-import { importReply, protect } from "./thread";
+import { importReply } from "./thread";
 
 export const tell = z.strictObject({
   toBotId: BotId,
-  goal: BotHandoff.shape.goal,
-  context: z.string().trim().min(1).max(8000).optional(),
+  goal: BotHandoff.shape.goal.refine(publicContent),
+  context: z
+    .string()
+    .max(8000)
+    .refine((text) => !!text.trim() && publicContent(text))
+    .optional(),
 });
 export const report = z.strictObject({
   handoffId: ProductId,
-  report: BotHandoff.shape.report.unwrap(),
+  report: BotHandoff.shape.report.unwrap().refine(publicContent),
   artifactIds: BotHandoff.shape.artifactIds.default([]),
 });
 
@@ -32,16 +35,10 @@ type Handoff = typeof handoffs.$inferSelect;
 const owned = (ctx: Workspace, id: string) =>
   and(eq(handoffs.userId, ctx.userId), eq(handoffs.id, id));
 
-function validateHandoffText(ctx: Workspace, turnId: string, raw: string) {
+function checkSource(ctx: Workspace, turnId: string) {
   const current = botForSession(ctx, ctx.mainSessionId);
   if (current.botId !== ctx.botId || current.mainSessionId !== ctx.mainSessionId || !turnId.trim())
     fail("forbidden");
-  const text = normalizeWorkLinks(raw, ctx.origin);
-  if (ctx.feed.integration === "agent") {
-    if (!publicContent(text, outputFilter(ctx.db, ctx.userId, turnId))) fail("invalid_request");
-  } else if (protect(ctx, turnId, text) !== text || /<\/?interaction-json/i.test(text))
-    fail("invalid_request");
-  return text;
 }
 
 function bindRoute(from: Workspace, to: Workspace, id: string, existing: boolean) {
@@ -158,9 +155,9 @@ export async function tellBot(
   input: z.input<typeof tell>,
 ) {
   const data = parse(tell, input);
-  const { toBotId } = data;
+  const { toBotId, goal } = data;
   const { db, userId, botId: fromBotId } = ctx;
-  const goal = validateHandoffText(ctx, turnId, data.goal);
+  checkSource(ctx, turnId);
   const parent = internalTurn(ctx, turnId);
   const depth = (parent?.depth ?? 0) + 1;
   if (
@@ -239,11 +236,11 @@ export async function reportBot(
   input: z.input<typeof report>,
 ) {
   const data = parse(report, input);
-  const { handoffId, artifactIds } = data;
+  const { handoffId, artifactIds, report: summary } = data;
   const { db, botId } = ctx;
   const row = db.select().from(handoffs).where(owned(ctx, handoffId)).get();
   if (!row || row.toBotId !== botId || row.targetTurnId !== turnId) fail("forbidden");
-  const summary = validateHandoffText(ctx, turnId, data.report);
+  checkSource(ctx, turnId);
   const sender = forBot(ctx, row.fromBotId);
   bindRoute(sender, ctx, handoffId, true);
   if (artifactIds.some((id) => !isTurnArtifact(ctx, turnId, id))) fail("forbidden");
@@ -335,10 +332,12 @@ export function settleHandoff(ctx: Workspace, turnId: string, turn: SettledTurn 
         failedHandoff(ctx, row, synthesis);
       return;
     }
-    const { text } = turn;
+    const { text, prompt } = turn;
     if (
-      /\[cobo-|"(?:context|handoffId)"\s*:/i.test(text) ||
-      !protect(ctx, turnId, text).replaceAll("[private]", "").trim()
+      !text.trim() ||
+      !text.isWellFormed() ||
+      text.includes("\0") ||
+      (prompt && text.includes(prompt))
     ) {
       if (synthesis) failedHandoff(ctx, row, true);
       return;

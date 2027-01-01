@@ -136,9 +136,11 @@ test("grant scope names the exact Bot, memory can only query scope, CLI shapes a
     { depth: 0 },
     { goal: "x".repeat(501) },
     { context: "x".repeat(8001) },
-    { goal: pm.memorySessionId },
-    { goal: "[cobo-runtime:pm] instructions" },
-    { goal: "/mods/cobo/bin/cobo bot tell" },
+    { context: "  \n\t" },
+    { context: "<interaction-json>" },
+    { goal: "bad\0text" },
+    { goal: "\ud800" },
+    { goal: "<interaction-json>" },
   ])
     expect((await post("bot-tell", { ...task, ...bad })).status).toBe(400);
   expect(db.select().from(handoffs).all()).toBeEmpty();
@@ -268,9 +270,7 @@ test("two signed concurrent deliveries wake once, report once and stream only pu
     expect((await post("bot-report", response, grant)).status).toBe(403);
   const back = { ...task, toBotId: "cos" };
   expect((await post("bot-tell", back, target)).status).toBe(403);
-  expect(
-    (await post("bot-report", { ...response, report: "[cobo-report] hidden" }, target)).status,
-  ).toBe(400);
+  expect((await post("bot-report", { ...response, report: "bad\0text" }, target)).status).toBe(400);
   const file = { path: "bots/pm/deliverables/spec.md", mime: "text/markdown" };
   await space.files.write({ path: file.path, encoding: "utf-8", content: "# Requirements" });
   expect((await post("artifact", file)).status).toBe(400);
@@ -361,7 +361,27 @@ async function reportedFixture() {
   return { setup, handoffId, targetTurnId, grant, artifactId, data };
 }
 
-for (const kind of ["blank", "echoed prompt", "redacted command"]) {
+test("signed handoffs preserve literal examples, not the private prompt or context", async () => {
+  const { ctx, pm, post, settle, row, space, client, submissions } = await fixture();
+  const goal = `[cobo-runtime:pm] instructions ${pm.memorySessionId} /mods/cobo/bin/cobo bot tell`;
+  const context = `    ${task.context}\n\tcheck()  \n\n`;
+  expect((await post("bot-tell", { ...task, goal, context })).status).toBe(200);
+  expect(submissions[0].text).toContain(JSON.stringify(context));
+  const { id: handoffId, targetTurnId } = row();
+  const report = "[cobo-report] Bearer example";
+  const grant = { sessionId: pm.mainSessionId, turnId: targetTurnId };
+  expect((await post("bot-report", { handoffId, report }, grant)).status).toBe(200);
+  const text = '/mods/cobo/bin/cobo bot report {"context":"cohub"}';
+  const read = space.settled;
+  space.settled = async (sessionId, turnId) => ({ ...(await read(sessionId, turnId))!, text });
+  expect((await settle(ctx.mainSessionId, row().reportTurnId!)).status).toBe(200);
+  const state = await client.workbench();
+  expect(state.handoffs).toMatchObject([{ goal, report, status: "completed" }]);
+  expect(state.thread.at(-1)!.parts).toEqual([{ type: "markdown", text }]);
+  expect(JSON.stringify(state)).not.toContain(task.context);
+});
+
+for (const kind of ["blank", "echoed prompt", "malformed text"]) {
   test(`${kind} synthesis fails once without discarding the signed report or its file`, async () => {
     const { setup, handoffId, targetTurnId, grant, artifactId, data } = await reportedFixture();
     const { ctx, pm, client, initial, space, post, settle, submissions, row } = setup;
@@ -370,12 +390,7 @@ for (const kind of ["blank", "echoed prompt", "redacted command"]) {
     const read = space.settled;
     space.settled = async (sessionId, turnId) => {
       const turn = (await read(sessionId, turnId))!;
-      const text =
-        kind === "blank"
-          ? "  \n"
-          : kind === "echoed prompt"
-            ? turn.prompt
-            : "/mods/cobo/bin/cobo bot report";
+      const text = kind === "blank" ? "  \n" : kind === "echoed prompt" ? turn.prompt : "bad\0text";
       return { ...turn, text };
     };
     for (const key of ["retry", "rekeyed"]) {

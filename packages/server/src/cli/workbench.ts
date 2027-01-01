@@ -4,7 +4,6 @@ import {
   InteractionSpec,
   NotificationItem,
   ProductId,
-  SendMessage,
   UpdateBot,
   UpdatePreferences,
 } from "@cobo/protocol";
@@ -13,22 +12,25 @@ import { z } from "zod";
 import { registerAgentArtifact, registeredArtifactId } from "../artifacts";
 import { readViewer, updatePreferences } from "../auth/users";
 import { deliveryMime } from "../cohub/delivery";
-import { agentText, assertInlineReply } from "../cohub/inline";
-import { normalizeWorkLinks, outputFilter } from "../cohub/output";
 import { artifacts, notifications } from "../db";
 import { deliveryId } from "../delivery";
-import { fail, InvalidCliContent, parse, type ContentReason } from "../errors";
+import { fail, parse } from "../errors";
 import { notify } from "../feed";
 import type { Workspace } from "../service";
 import { createBot, updateBot } from "../team";
 import { addAgentCard, addMessage } from "../thread";
-import { contentRejection, publicContent } from "./content";
+import { publicContent } from "./content";
 import { memoryCommand } from "./memory";
 import type { CliCall } from "./types";
 import { deliverWork } from "./work";
 
 const empty = z.strictObject({});
-const say = SendMessage.pick({ text: true });
+const say = z.strictObject({
+  text: z
+    .string()
+    .max(32000)
+    .refine((text) => !!text.trim() && publicContent(text)),
+});
 const card = z.strictObject({ spec: InteractionSpec });
 const editBot = z.strictObject({ slug: BotId, patch: UpdateBot });
 const notice = NotificationItem.pick({ title: true }).extend({
@@ -63,11 +65,11 @@ function source(ctx: Workspace, prompt: string) {
   return result.data;
 }
 
-function normalizeCardLinks(parsed: object, origin: string) {
-  for (const [key, field] of Object.entries(parsed)) {
-    if (typeof field === "string")
-      Object.assign(parsed, { [key]: normalizeWorkLinks(field, origin) });
-    else if (field && typeof field === "object") normalizeCardLinks(field, origin);
+function check(value: unknown) {
+  if (typeof value === "string") {
+    if (!publicContent(value)) fail("invalid_request");
+  } else if (value && typeof value === "object") {
+    for (const field of Object.values(value)) check(field);
   }
 }
 
@@ -75,7 +77,7 @@ async function deliver(ctx: Workspace, call: CliCall, outputDir: string) {
   const { path } = parse(file, call.payload);
   if (!path.startsWith(`${outputDir}/`)) fail("invalid_request");
   const name = path.slice(outputDir.length + 1);
-  if (!publicContent(name, outputFilter(ctx.db, ctx.userId, call.turnId))) fail("invalid_request");
+  if (!publicContent(name)) fail("invalid_request");
   let mime: string;
   try {
     mime = deliveryMime(name);
@@ -116,42 +118,17 @@ export async function workbenchCommand(ctx: Workspace, call: CliCall): Promise<o
     !turnId
   )
     fail("forbidden");
-  const clean = outputFilter(db, userId, turnId);
-  function reject(reason: ContentReason): never {
-    if (call.action === "say" || call.action === "card") throw new InvalidCliContent(reason);
-    fail("invalid_request");
-  }
-  function checkReply(text: string, task: string) {
-    try {
-      assertInlineReply([{ type: "markdown", text }], task);
-    } catch {
-      reject("unsafe_content");
-    }
-  }
-  function check(value: unknown, reply = false) {
-    if (typeof value === "string") {
-      const reason = contentRejection(value, clean);
-      if (reason) reject(reason);
-      if (reply) checkReply(value, "");
-    } else if (value && typeof value === "object") {
-      for (const field of Object.values(value)) check(field, reply);
-    }
-  }
   switch (call.action) {
     case "say": {
-      const task = source(ctx, call.prompt)?.task ?? "";
-      const text = normalizeWorkLinks(agentText(parse(say, payload).text, false, task), ctx.origin);
-      check(text);
-      checkReply(text, task);
+      const { text } = parse(say, payload);
       const message = addMessage(ctx, "assistant", [{ type: "markdown", text }], turnId);
       return { messageId: message.id };
     }
     case "card": {
       const { spec } = parse(card, payload);
       if (spec.component.kind === "artifact" || spec.component.kind === "work")
-        reject("unsafe_content");
-      normalizeCardLinks(spec, ctx.origin);
-      check(spec, true);
+        fail("invalid_request");
+      check(spec);
       const blockId = crypto.randomUUID();
       addAgentCard(ctx, turnId, blockId, spec);
       return { blockId };
@@ -168,10 +145,6 @@ export async function workbenchCommand(ctx: Workspace, call: CliCall): Promise<o
       };
     case "bot-list": {
       parse(empty, payload);
-      const profileText = (value: string) =>
-        publicContent(value, clean)
-          ? value.replace(/\b(?:https?|ftp):\/\/\S+/gi, "[link]")
-          : "[private]";
       const bots = feed
         .snapshot()
         .bots!.map(
@@ -187,10 +160,10 @@ export async function workbenchCommand(ctx: Workspace, call: CliCall): Promise<o
             pendingCount,
           }) => ({
             slug,
-            name: profileText(name),
-            role: profileText(role),
-            instructions: profileText(instructions),
-            antiJobs: profileText(antiJobs),
+            name,
+            role,
+            instructions,
+            antiJobs,
             avatar,
             isPrimary,
             status,
@@ -219,7 +192,7 @@ export async function workbenchCommand(ctx: Workspace, call: CliCall): Promise<o
     case "work": {
       const prompt = source(ctx, call.prompt);
       if (!prompt) fail("forbidden");
-      return deliverWork(ctx, call, prompt, clean);
+      return deliverWork(ctx, call, prompt);
     }
     case "artifact-list":
       parse(empty, payload);
@@ -229,7 +202,6 @@ export async function workbenchCommand(ctx: Workspace, call: CliCall): Promise<o
     case "notify": {
       const input = parse(notice, payload);
       check(input);
-      checkReply(input.title, "");
       const eventId = deliveryId("notify", [botId, turnId, call.deliveryKey]);
       db.transaction(() => notify(db, { userId, botId, eventId, ...input }));
       return { ok: true };

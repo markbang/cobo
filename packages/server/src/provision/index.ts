@@ -1,3 +1,4 @@
+import { lstat } from "node:fs/promises";
 import { HttpError } from "@neta-art/cohub";
 import { eq } from "drizzle-orm";
 import type { AssistantSpace, CohubAdapter, CronJob, CronSpec, FakeCohubAdapter } from "../cohub";
@@ -47,6 +48,39 @@ export async function ensureCoboModMounted(space: AssistantSpace, modSpaceId: st
     throw new Error("Cobo mount verification failed");
 }
 
+const systemPath = ".agents/SYSTEM.md";
+const systemSource = new URL(`../../../cobo-cli/platform-mod/${systemPath}`, import.meta.url);
+
+function managedSystem(text: string) {
+  const start = text.indexOf("\n") + 1;
+  const hash = Bun.SHA256.hash(text.slice(start), "hex");
+  return text.slice(0, start) === `<!-- Managed by Cobo: system-v1 sha256=${hash} -->\n`;
+}
+
+async function syncSystem(files: AssistantSpace["files"]) {
+  if (!(await lstat(systemSource)).isFile()) throw new Error(`Invalid Cobo source: ${systemPath}`);
+  const bytes = await Bun.file(systemSource).bytes();
+  const source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  if (!managedSystem(source) || source.includes("\r") || !source.endsWith("\n"))
+    throw new Error(`Invalid managed Cobo source: ${systemPath}`);
+
+  const result = await updateSpaceText(files, systemPath, (current) => {
+    if (
+      current &&
+      (current.size !== Buffer.byteLength(current.content) || !managedSystem(current.content))
+    ) {
+      console.error("cobo.system_prompt_conflict", "full");
+      throw new Error(`Move the custom or edited ${systemPath} before installing Cobo`);
+    }
+    return source;
+  });
+  if (result.status === "conflict") throw new Error(`Concurrent edits to ${systemPath}`);
+  if (result.status === "unchanged") return;
+  const installed = await files.read(systemPath);
+  if (installed?.content !== source || installed.size !== bytes.length)
+    throw new Error(`Cobo ${systemPath} readback failed`);
+}
+
 const instructions = `You are a member of the user's Cobo team. Reply in the user's language.
 Read your assigned bots/<slug>/AGENTS.md for your role and anti-jobs. Keep internal details private.
 Use shared memory/entries.json for common preferences and your own bots/<slug>/ subtree
@@ -71,6 +105,7 @@ export async function provisionAssistant(adapter: CohubAdapter, options: Provisi
   if (!binding) await saveBinding?.({ spaceId });
   await ensureCoboModMounted(space, modSpaceId);
   await space.setup();
+  await syncSystem(space.files);
   const mainSessionId = binding?.mainSessionId || (await space.createSession("main"));
   if (binding?.mainSessionId) await space.checkSession(mainSessionId);
   else await saveBinding?.({ ...binding, spaceId, mainSessionId });
@@ -222,7 +257,10 @@ export async function provisionAssistantSpace(
     row.mainSessionId !== row.memorySessionId
   ) {
     const space = await adapter.getSpace(row.cohubSpaceId);
-    if (!options.execution) await ensureTeam(db, userId, space);
+    if (!options.execution) {
+      await syncSystem(space.files);
+      await ensureTeam(db, userId, space);
+    }
     return {
       space,
       spaceId: space.id,

@@ -1,7 +1,6 @@
 import { WorkCard, workLabel, workPath, workSlug } from "@cobo/protocol";
 import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
-import { normalizedContent, type outputFilter } from "../cohub/output";
 import { messages, workers } from "../db";
 import { readWork } from "../db/message";
 import { fail, parse } from "../errors";
@@ -12,7 +11,7 @@ import { addMessage, isAcceptingPrompt } from "../thread";
 import { publicContent } from "./content";
 import type { CliCall } from "./types";
 
-const label = z.string().min(1).max(8192);
+const label = z.string().min(1).max(8192).refine(publicContent);
 const work = z.strictObject({
   slug: workSlug,
   targetType: z.enum(["file", "directory", "port"]),
@@ -23,7 +22,6 @@ const work = z.strictObject({
   hideHeader: z.boolean().optional(),
 });
 
-type Clean = ReturnType<typeof outputFilter>;
 type Source = { task: string; outputDir: string };
 
 // The grant proves a live main turn. Bind it to a Cobo request or its assigned continuation.
@@ -95,23 +93,11 @@ function ownsWork({ db, userId, botId }: Workspace, workId: string) {
   return candidates.some((row) => readWork(row)?.spec.component.workId === workId);
 }
 
-function checkedLabel(text: string, limit: number, clean: Clean) {
-  const value = workLabel(text, limit);
-  if (
-    !publicContent(text, clean) ||
-    /\/\/|https?:/i.test(normalizedContent(text)) ||
-    !normalizedContent(value).trim() ||
-    !publicContent(value, clean)
-  )
-    fail("invalid_request");
-  return value;
-}
-
-function validPath(path: string, outputDir: string, clean: Clean) {
+function validPath(path: string, outputDir: string) {
   if (!path.startsWith(`${outputDir}/`)) return false;
   const relative = path.slice(outputDir.length + 1);
   return (
-    publicContent(relative, clean) &&
+    publicContent(relative) &&
     relative
       .split("/")
       .every(
@@ -123,23 +109,23 @@ function validPath(path: string, outputDir: string, clean: Clean) {
   );
 }
 
-export async function deliverWork(ctx: Workspace, call: CliCall, prompt: Source, clean: Clean) {
+export async function deliverWork(ctx: Workspace, call: CliCall, prompt: Source) {
   checkOrigin(ctx, call, prompt);
   const input = parse(work, call.payload);
   const { targetType, targetRef, title, subtitle } = input;
   const validTarget =
     targetType === "port"
       ? targetRef === "3000" || targetRef === "5173"
-      : validPath(targetRef, prompt.outputDir, clean);
-  if (!validTarget || !publicContent(input.slug, clean)) fail("invalid_request");
-  input.title = checkedLabel(title, 120, clean);
-  if (subtitle !== undefined) input.subtitle = checkedLabel(subtitle, 240, clean);
+      : validPath(targetRef, prompt.outputDir);
+  if (!validTarget) fail("invalid_request");
+  input.title = parse(WorkCard.shape.title, workLabel(title, 120));
+  if (subtitle !== undefined)
+    input.subtitle = parse(WorkCard.shape.subtitle, workLabel(subtitle, 240));
   if (!ctx.space.publishWork) fail("unavailable");
   const result = WorkCard.safeParse(await ctx.space.publishWork(input, (id) => ownsWork(ctx, id)));
   if (!result.success) fail("unavailable");
   const component = result.data;
   if (
-    clean(component.workId, "product-id") !== component.workId ||
     component.title !== input.title ||
     component.subtitle !== input.subtitle ||
     (input.visibility !== undefined && component.visibility !== input.visibility)

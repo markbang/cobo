@@ -81,7 +81,7 @@ test("profile edits and locale updates refresh only managed sections, even after
   expect(() => botForSession(ctx, "unknown")).toThrow("forbidden");
   await invalid("bots", { ...specialist, mainSessionId: ctx.mainSessionId });
   await invalid("bots/pm", { slug: "cos" }, "PATCH");
-  await invalid("bots/pm", { role: ctx.memorySessionId }, "PATCH");
+  await invalid("bots/pm", { role: "<interaction-json>" }, "PATCH");
   await invalid("messages", { text: "Hi", sessionId: pm.mainSessionId });
   await expect(client.sendMessage({ text: "Hi", botId: "nobody" })).rejects.toMatchObject({
     code: "not_found",
@@ -118,6 +118,9 @@ test("profile edits and locale updates refresh only managed sections, even after
   await client.workbench();
   expect(await files.read(path)).toEqual(managed);
   expect(JSON.stringify(en)).not.toMatch(/fake-offline|AGENTS\.md|\.cohub|\/mods\//);
+  const explicit = await client.updateBot("pm", { role: pm.memorySessionId });
+  expect(bot(explicit, "pm").role).toBe(pm.memorySessionId);
+  expect(bot(explicit, "pm")).not.toHaveProperty("memorySessionId");
 });
 
 test("upgrading an existing team rechecks enabled file hooks and resumes a partially created specialist", async () => {
@@ -192,7 +195,7 @@ test("same memory key in three scopes stays independent; failed refresh publishe
   );
   await refreshTeamMemory(ctx);
   expect(ctx.feed.snapshot().memory).toEqual([
-    { id: "other", text: "[private]", botId: "pm", updatedAt: 3 },
+    { id: "other", text: "bots/pm/goals/inbox.md", botId: "pm", updatedAt: 3 },
   ]);
 });
 
@@ -288,8 +291,9 @@ test("handoffs are public summaries and notification collapse is per specialist"
   expect((await client.workbench()).bots?.map((bot) => bot.status)).toEqual(["error", "error"]);
 });
 
-test("independent streams and replay never reveal sibling bindings, split paths, or internal commands", async () => {
+test("independent streams replay explicit text verbatim without adding routing metadata", async () => {
   const { client, ctx, pm, initial } = await fixture();
+  const example = `pm-reply ${pm.memorySessionId} bots/pm/AGENTS.md /mods/cobo/bin/cobo bot tell private-goal`;
   const gate = Promise.withResolvers<void>();
   const started = Promise.withResolvers<void>();
   ctx.space.stream = async function* ({ sessionId }) {
@@ -300,9 +304,8 @@ test("independent streams and replay never reveal sibling bindings, split paths,
       yield { turnId: "pm-reply", text: "PM finished.", done: true };
       return;
     }
-    const secret = `pm-reply ${pm.memorySessionId} bots/pm/AGENTS.md /mods/cobo/bin/cobo bot tell private-goal`;
     let text = "Ready. ";
-    for (const chunk of secret) {
+    for (const chunk of example) {
       text += chunk;
       yield { turnId: "cos-reply", text, done: false };
     }
@@ -320,10 +323,14 @@ test("independent streams and replay never reveal sibling bindings, split paths,
       if (state.thread.length === 4 && state.thread[3].status === "complete") break;
     }
     expect(JSON.stringify(states)).not.toMatch(
-      /pm-reply|fake-off|bots\/pm|AGENTS\.md|\/mods|bot tell|private-goal/,
+      /cos-reply|cohubTurnId|cohubSessionId|memorySessionId/,
     );
+    for (const { thread } of states) {
+      const part = thread[3]?.parts[0];
+      if (part?.type === "markdown") expect(`Ready. ${example}`).toStartWith(part.text);
+    }
     expect(states.at(-1)?.thread[3].parts).toEqual([
-      { type: "markdown", text: "Ready. [private] [private] [private] [private]" },
+      { type: "markdown", text: `Ready. ${example}` },
     ]);
     expect(states.at(-1)?.bots?.map((bot) => bot.status)).toEqual(["done", "working"]);
     expect(states.at(-1)).toEqual(await client.workbench());

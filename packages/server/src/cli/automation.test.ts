@@ -125,14 +125,24 @@ async function fixture() {
   return { ctx, pm, space, create, call, hook, finalize, service, relays, jobs };
 }
 
+test("automation titles round-trip as supplied without adding private fields", async () => {
+  const { call, space, pm } = await fixture();
+  const title = `.cohub/hooks/name.yml active-turn ${space.id} Mod Bearer example ${"0".repeat(64)}`;
+  const { id } = (await call("loop-create", { trigger: schedule, title })) as { id: string };
+  expect(findLoop(pm, id).title).toBe(title);
+  const list = await call("loop-list", {});
+  expect(list).toMatchObject({ loops: [{ id, title }] });
+  expect(JSON.stringify(list)).not.toMatch(/sessionId|turnId|hookName|cronJob/i);
+});
+
 test("only the main owner can manage its automation, with no private identifiers in results", async () => {
-  const { ctx, pm, call, create, hook, space } = await fixture();
+  const { ctx, pm, call, create, hook } = await fixture();
   for (const title of [
-    ".cohub/hooks/name.yml",
-    "active-turn",
-    space.id,
-    "Bearer token",
-    "0".repeat(64),
+    "a\0b",
+    "\ud800",
+    "<interaction-json>",
+    "</interaction-json>",
+    "a".repeat(257),
   ])
     await expect(call("loop-create", { trigger: schedule, title })).rejects.toThrow(
       "invalid_request",

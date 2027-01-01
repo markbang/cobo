@@ -24,7 +24,9 @@ import { publishWork } from "./work-publish";
 
 type Space = ReturnType<CohubClient["space"]>;
 
-function filesFor(space: Space): SpaceFiles {
+const systemPathCheck = "test ! -L .agents && test ! -L .agents/SYSTEM.md";
+
+function filesFor(client: CohubClient, space: Space): SpaceFiles {
   return {
     async read(path, signal) {
       const file = await space.files.get(path, { signal });
@@ -32,6 +34,22 @@ function filesFor(space: Space): SpaceFiles {
       return { content: await file.text(), mtimeMs: file.mtimeMs, size: file.size };
     },
     async write(input) {
+      // Remote get rejects a linked file, but does not attest the parent directory.
+      if (input.path === ".agents/SYSTEM.md") {
+        try {
+          await runChecks(client, space, [
+            "cd /workspace",
+            systemPathCheck,
+            input.expected
+              ? 'test -f .agents/SYSTEM.md && test "$(stat -c %h .agents/SYSTEM.md)" = 1'
+              : "test ! -e .agents/SYSTEM.md",
+          ]);
+        } catch (cause) {
+          throw new Error("Cannot verify .agents/SYSTEM.md; check for links or concurrent edits", {
+            cause,
+          });
+        }
+      }
       await space.files.write(input);
     },
   };
@@ -40,7 +58,15 @@ function filesFor(space: Space): SpaceFiles {
 async function runChecks(client: CohubClient, space: Space, checks: string[]) {
   const { taskRunId } = await space.runCommand({ command: checks.join(" && ") });
   const run = await client.tasks.wait(taskRunId, { timeoutMs: 60_000 });
-  if (run.id !== taskRunId || run.status !== "completed" || run.spaceId !== space.id)
+  if (
+    run.id !== taskRunId ||
+    run.spaceId !== space.id ||
+    run.status !== "completed" ||
+    (run.result &&
+      typeof run.result === "object" &&
+      "exitCode" in run.result &&
+      run.result.exitCode !== 0)
+  )
     throw new Error("Cobo probe failed");
 }
 
@@ -179,7 +205,7 @@ function bind(client: CohubClient, space: Space, user: string): AssistantSpace {
   };
   return {
     id: space.id,
-    files: filesFor(space),
+    files: filesFor(client, space),
     async createSession(role) {
       const { session } = await space.sessions.create({
         title: role === "main" ? "Cobo" : "Cobo Memory",
@@ -301,6 +327,7 @@ function bind(client: CohubClient, space: Space, user: string): AssistantSpace {
     setup: () =>
       runChecks(client, space, [
         "cd /workspace",
+        systemPathCheck,
         "test ! -L goals && test ! -L deliverables && mkdir -p goals deliverables",
         "sh /mods/cobo/.cohub/setup.sh",
         "test -x .cohub/cobo/bin/cobo",

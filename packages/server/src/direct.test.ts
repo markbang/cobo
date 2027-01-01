@@ -269,8 +269,10 @@ test("concurrent direct chats use distinct SDK sessions, stream to their owner a
   ).toHaveLength(3);
   const stream = alice.watch(state, AbortSignal.timeout(3000));
   const pending = stream.next();
+  const example =
+    "支持一下 cohub APP\ncohub spaces ls /workspace/AGENTS.md; cobo say 'Bearer example'";
   await Promise.all([
-    alice.sendMessage({ text: "Plan my day" }),
+    alice.sendMessage({ text: example }),
     alice.sendMessage({ text: "Plan a release", botId: "pm" }),
   ]);
   await pending;
@@ -281,7 +283,7 @@ test("concurrent direct chats use distinct SDK sessions, stream to their owner a
     if (!done && replies.every((reply) => reply.status === "streaming" && reply.parts.length)) {
       expect(prompts).toHaveLength(2);
       const pm = prompts.find((prompt) => prompt.content[0].text === "Plan a release")!;
-      const cos = prompts.find((prompt) => prompt.content[0].text === "Plan my day")!;
+      const cos = prompts.find((prompt) => prompt.content[0].text === example)!;
       expect(pm.sessionId).not.toBe(cos.sessionId);
       expect(pm.systemPrompt.text).toContain("Discuss scope first");
       expect(cos.systemPrompt.text).not.toContain("Discuss scope first");
@@ -290,7 +292,7 @@ test("concurrent direct chats use distinct SDK sessions, stream to their owner a
         pm.sessionId,
         '你好<interaction-json>{"version":1,"fallback":"Ship?","component":{"kind":"decision","title":"Ship?","options":[{"id":"yes","label":"Go"}]}}</interaction-json>',
       );
-      finish(cos.sessionId, "你好 Plan");
+      finish(cos.sessionId, `你好 ${example}`);
       done = true;
     }
     if (replies.every((reply) => reply.status === "complete")) break;
@@ -298,6 +300,10 @@ test("concurrent direct chats use distinct SDK sessions, stream to their owner a
   expect(done).toBeTrue();
   const result = await alice.workbench();
   expect(JSON.stringify(result)).not.toContain("private-alice");
+  expect(result.thread.filter((item) => item.botId === "cos")).toMatchObject([
+    { role: "user", parts: [{ type: "markdown", text: example }] },
+    { role: "assistant", parts: [{ type: "markdown", text: `你好 ${example}` }] },
+  ]);
   expect(result.decisions).toMatchObject([{ botId: "pm", status: "pending" }]);
   const { messageId, blockId } = result.decisions[0];
   const action = { type: "decision.resolve", messageId, blockId, optionId: "yes" } as const;

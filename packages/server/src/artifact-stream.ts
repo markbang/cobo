@@ -4,10 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { none } from "stream-chain/core";
 import { jsonParser, type TokenSource } from "stream-json/core/parser.js";
-import { stringer } from "stream-json/core/stringer.js";
 import { publicContent } from "./cli/content";
 import { textMimes } from "./cohub/delivery";
-import { outputFilter } from "./cohub/output";
 import { fail } from "./errors";
 import type { Workspace } from "./service";
 
@@ -140,46 +138,41 @@ async function inspectBinary(ctx: Workspace, path: string, mime: string) {
   return { hash, size };
 }
 
-function privacyTail(text: string) {
-  // Keep context across reads, even for a command split by a long whitespace run.
-  // Prefer a word boundary to avoid cutting a URL or a surrogate pair in half.
+function validationTail(text: string) {
+  // Retain split protocol and HTML tags, including whitespace before an attribute value.
   const compact = text.replace(/\s+/gu, " ");
   const at = compact.length - overlap;
   if (at <= 0) return compact;
-  const space = compact.lastIndexOf(" ", at);
-  if (space >= 0 && at - space <= overlap) return compact.slice(space);
   return compact.slice(at - (compact.codePointAt(at - 1)! > 0xffff ? 1 : 0));
 }
 
-function normalizedJson() {
+function jsonStrings() {
   // Stream keys and scalar values too. The parser's Flushable type omits its EOF sentinel.
   const parse = jsonParser({ packValues: false }) as (
     chunk: string | typeof none,
   ) => ReturnType<TokenSource>;
-  const stringify = stringer();
   return (chunk: string | typeof none) => {
     const tokens = parse(chunk);
     if (tokens === none) return "";
     let result = "";
     for (const token of tokens.values) {
-      const part = stringify(token);
-      if (part !== none) result += part;
+      if (token.name === "stringChunk") result += token.value;
+      else if (token.name === "endKey" || token.name === "endString") result += " ";
     }
     return result;
   };
 }
 
-async function inspectText(ctx: Workspace, path: string, mime: string, turnId: string) {
-  const clean = outputFilter(ctx.db, ctx.userId, turnId);
-  const json = mime === "application/json" ? normalizedJson() : undefined;
+async function inspectText(ctx: Workspace, path: string, mime: string) {
+  const json = mime === "application/json" ? jsonStrings() : undefined;
   const chunkSize = json ? jsonChunkSize : windowSize;
   const decoder = new TextDecoder("utf-8", { fatal: true });
   let raw = "";
-  let normalized = "";
+  let decoded = "";
   let hasContent = false;
 
   function validate(text: string) {
-    if (!publicContent(text, clean)) fail("invalid_request");
+    if (!publicContent(text)) fail("invalid_request");
     if (
       mime === "text/html" &&
       /<\s*(?:script|iframe|object|embed|base)\b|[\s/]on\w+\s*=|javascript\s*:|\bsrcdoc\s*=/i.test(
@@ -188,7 +181,7 @@ async function inspectText(ctx: Workspace, path: string, mime: string, turnId: s
     )
       fail("invalid_request");
     if (text.trim()) hasContent = true;
-    return privacyTail(text);
+    return validationTail(text);
   }
 
   const { hash, size } = await ingest(ctx, path, ctx.signal, {
@@ -197,35 +190,42 @@ async function inspectText(ctx: Workspace, path: string, mime: string, turnId: s
         try {
           const text = decoder.decode(chunk.subarray(i, i + chunkSize), { stream: true });
           raw += text;
-          if (json) normalized += json(text);
+          if (json) decoded += json(text);
         } catch {
           fail("invalid_request");
         }
         if (raw.length >= windowSize) raw = validate(raw);
-        if (normalized.length >= windowSize) normalized = validate(normalized);
+        if (decoded.length >= windowSize) {
+          // Escaped surrogate pairs may arrive one half per read.
+          const last = decoded.charCodeAt(decoded.length - 1);
+          decoded =
+            last >= 0xd800 && last <= 0xdbff
+              ? validate(decoded.slice(0, -1)) + decoded.at(-1)
+              : validate(decoded);
+        }
       }
     },
   });
   try {
     const tail = decoder.decode();
     raw += tail;
-    if (json) normalized += json(tail) + json(none);
+    if (json) decoded += json(tail) + json(none);
   } catch {
     fail("invalid_request");
   }
   validate(raw);
-  if (json) validate(normalized);
+  if (json) validate(decoded);
   if (!hasContent) fail("invalid_request");
   return { hash, size };
 }
 
-export async function inspectArtifact(ctx: Workspace, path: string, mime: string, turnId: string) {
+export async function inspectArtifact(ctx: Workspace, path: string, mime: string) {
   reserve();
   try {
     if (ctx.feed.integration !== "agent")
       return { hash: (await ingest(ctx, path, ctx.signal)).hash };
     return textMimes.has(mime)
-      ? await inspectText(ctx, path, mime, turnId)
+      ? await inspectText(ctx, path, mime)
       : await inspectBinary(ctx, path, mime);
   } finally {
     active--;

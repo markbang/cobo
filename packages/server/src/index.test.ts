@@ -264,7 +264,11 @@ test("options send only registered labels and model-supplied file IDs fall back"
   for await (const state of events(client, sent))
     if (state.thread.at(-1)?.status === "complete") break;
   const message = (await client.workbench()).thread.at(-1)!;
-  expect(JSON.stringify(message)).not.toMatch(/private.yml|fake-offline-user|unknown/);
+  expect(message.parts[0]).toEqual({
+    type: "markdown",
+    text: `${space.id}/.cohub/hooks/private.yml`,
+  });
+  expect(JSON.stringify(message)).not.toMatch(/first-turn|cohubSessionId|unknown/);
   expect(message.parts.at(-1)).toEqual({ type: "markdown", text: "Not available" });
   const action = { messageId: message.id, blockId: "b1", optionId: "yes" } as const;
   await expect(client.interact({ ...action, type: "decision.resolve" })).rejects.toMatchObject({
@@ -300,9 +304,16 @@ test("rewritten reply replaces old blocks; interruption finishes the fallback wi
 
 test("SpaceFS is authoritative after edits and hook sync; a failed delivery can be retried", async () => {
   const { space, client, post, hook, db } = await fixture();
-  const saved = await client.addMemory({ text: "苹果" });
+  for (const text of ["bad\0note", "</interaction-json>"]) {
+    await expect(client.addMemory({ text })).rejects.toMatchObject({ code: "invalid_request" });
+  }
+  const text = `    苹果 ${space.id} /workspace/AGENTS.md Bearer example\n`;
+  const saved = await client.addMemory({ text });
+  expect(saved.memory.at(-1)?.text).toBe(text);
   const id = saved.memory.at(-1)!.id;
-  expect((await client.editMemory(id, { text: "梨" })).memory.at(-1)?.text).toBe("梨");
+  const code = "    return '梨'\n";
+  expect((await client.editMemory(id, { text: code })).memory.at(-1)?.text).toBe(code);
+  expect((await client.workbench()).memory.at(-1)?.text).toBe(code);
   await client.forgetMemory(id);
   await expect(client.forgetMemory(id)).rejects.toMatchObject({ code: "not_found" });
   const path = "memory/entries.json";
@@ -320,7 +331,10 @@ test("SpaceFS is authoritative after edits and hook sync; a failed delivery can 
   await space.files.write({ path, content: "[broken", encoding: "utf-8" });
   expect((await post("fs-sync", data, hook, "retry")).status).toBe(503);
   expect(db.select().from(hookDeliveries).all()).toBeEmpty();
-  const entries = [{ id: "outside", text: "test", updatedAt: 1 }];
+  const entries = [
+    { id: "outside", text: "cohub spaces ls，支持一下 cohub APP", updatedAt: 1 },
+    { id: "legacy", text: "<interaction-json>old example</interaction-json>", updatedAt: 2 },
+  ];
   await space.files.write({ path, content: JSON.stringify(entries), encoding: "utf-8" });
   expect((await post("fs-sync", data, { ...hook, scopes: readScopes }, "retry")).status).toBe(200);
   for await (const state of events(client, before)) {
@@ -328,6 +342,28 @@ test("SpaceFS is authoritative after edits and hook sync; a failed delivery can 
     break;
   }
   expect((await client.workbench()).memory).toEqual(entries);
+  expect((await client.addMemory({ text: "New note" })).memory.slice(0, 2)).toEqual(entries);
+});
+
+test("authenticated callback text stays literal, while invalid fields never reach the feed", async () => {
+  const { post, client, initial } = await fixture();
+  const title = "cobo say /workspace/.agents/AGENTS.md Bearer example";
+  const label = "cohub spaces ls .cohub/hooks/example.yml";
+  const notice = { eventId: "example", title, delivery: "silent" };
+  const decision = { blockId: "example", title, options: [{ id: "yes", label }] };
+  for (const value of ["bad\0text", "\ud800", "<interaction-json>", "</interaction-json>"]) {
+    expect((await post("notification", { ...notice, title: value })).status).toBe(400);
+    expect(
+      (await post("decision", { ...decision, options: [{ id: "yes", label: value }] })).status,
+    ).toBe(400);
+  }
+  expect((await client.workbench()).notifications).toEqual(initial.notifications);
+  expect((await client.workbench()).decisions).toEqual(initial.decisions);
+  expect((await post("notification", notice)).status).toBe(200);
+  expect((await post("decision", decision)).status).toBe(200);
+  const state = await client.workbench();
+  expect(state.notifications[0].title).toBe(title);
+  expect(state.decisions[0]).toMatchObject(decision);
 });
 
 test("execution identity, provenance, inbox collapse and decision ownership are checked at the routes", async () => {
@@ -627,8 +663,10 @@ test("agent HTTP accepts overlapping messages and an active card without allowin
 
 test("settled turn fetches canonical text, runs one memory pass and never recurses", async () => {
   const { space, post, hook, mainSessionId, memorySessionId, client, db } = await fixture();
-  const turnId = await space.submit({ sessionId: mainSessionId, text: "hello" });
-  space.settled = async () => ({ prompt: "hello", text: "outside reply" });
+  const prompt = "hello /workspace/AGENTS.md";
+  const text = "outside reply: cobo say Bearer example";
+  const turnId = await space.submit({ sessionId: mainSessionId, text: prompt });
+  space.settled = async () => ({ prompt, text });
   const data = {
     eventType: "session.turn.finalized",
     turnId,
@@ -639,6 +677,7 @@ test("settled turn fetches canonical text, runs one memory pass and never recurs
   };
   const calls: string[] = [];
   space.submit = async (input) => {
+    expect(JSON.parse(input.text.split("\n").at(-1)!)).toEqual({ user: prompt, assistant: text });
     calls.push(input.sessionId);
     return "pass";
   };
@@ -665,6 +704,6 @@ test("settled turn fetches canonical text, runs one memory pass and never recurs
   expect(calls).toEqual([memorySessionId]);
   expect(db.select().from(messages).get()?.cohubTurnId).toBe(turnId);
   expect((await client.workbench()).thread).toMatchObject([
-    { parts: [{ type: "markdown", text: "outside reply" }] },
+    { parts: [{ type: "markdown", text }] },
   ]);
 });

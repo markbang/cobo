@@ -26,7 +26,8 @@ export type Step = MemoryStep & {
   failed?: boolean;
   file?: { name: string; content: string } | { name: string; zip: true };
   work?: WorkStep;
-  rejectPrivate?: boolean;
+  quoteBindings?: boolean;
+  invalidCommands?: string[][];
   commands?: string[][];
   hold?: boolean;
   queuedStart?: boolean;
@@ -37,21 +38,24 @@ export type Step = MemoryStep & {
 };
 
 const workspace = process.argv[2];
-const script: Step[] = JSON.parse(process.argv[3]);
+const api = Bun.serve({
+  hostname: "127.0.0.1",
+  port: 0,
+  fetch: () => new Response(null, { status: 503 }),
+});
+const script: Step[] = JSON.parse(process.argv[3].replaceAll("{{origin}}", api.url.origin));
 const userUuid = "alice";
 const exercisesWorks = script.some((step) => step.work);
-const spaceId = exercisesWorks ? crypto.randomUUID() : "personal-alice";
+const spaceId =
+  exercisesWorks || script.some((step) => step.quoteBindings)
+    ? crypto.randomUUID()
+    : "personal-alice";
 const space = { id: spaceId, userUuid, ...(exercisesWorks && { slug: "desk" }) };
 const root = `/api/spaces/${spaceId}`;
 const json = Response.json;
 const sessions = new Set<string>();
 const files: SessionFileRecord[] = [];
 const memory = agentMemoryFixture({ workspace, space, sessions, files, script });
-const api = Bun.serve({
-  hostname: "127.0.0.1",
-  port: 0,
-  fetch: () => new Response(null, { status: 503 }),
-});
 const cli = sandbox(workspace, api.url.origin);
 const works = exercisesWorks ? workFixture(workspace, space, files, api.url.origin) : null;
 const gates = new Map<string, ReturnType<typeof Promise.withResolvers<void>>>();
@@ -90,11 +94,10 @@ const rejections: unknown[] = [];
 function commands(turn: Turn) {
   const { token, requests } = cli.issue(userUuid, spaceId, turn.sessionId, turn.id);
   const checks = ["/api/me", root, `/api/sessions/${turn.sessionId}/turns/${turn.id}`];
-  return async (args: string[], denied: Denial = false) => {
+  return async (args: string[], denied?: Denial) => {
     const start = requests.length;
     const result = await cli.run(token, args, denied);
-    if (typeof denied === "object")
-      assert.deepEqual(rejections.shift(), { error: "invalid_request", reason: denied.reason });
+    if (denied === 400) assert.deepEqual(rejections.shift(), { error: "invalid_request" });
     // Ignore concurrent polling of other sessions; owner checks must precede the command itself.
     const verified = requests.slice(start).filter((path) => checks.includes(path));
     assert.deepEqual(verified.slice(0, checks.length), checks);
@@ -128,7 +131,7 @@ async function followUp(owner: Turn, step: Step, id: string) {
     await run(["report", id, step.delegate.report]);
   } else {
     assert.ok(child.userText.includes(step.worker!.task));
-    await run(["say", "PRIVATE_WORKER_OUTPUT"], true);
+    await run(["say", "PRIVATE_WORKER_OUTPUT"], 403);
     await run(["wake", step.worker!.report]);
   }
   finish(child);
@@ -153,25 +156,30 @@ async function perform(turn: Turn) {
     await run(["say", step.opening]);
     await gate("continue").promise;
   }
-  if (step.rejectPrivate) {
-    for (const value of [spaceId, turn.sessionId, turn.id]) {
-      await run(["say", `https://example.org/releases/${value}`], { reason: "internal_id", value });
-    }
-    for (const denial of [
-      { reason: "internal_id", value: turn.id },
-      { reason: "infrastructure", value: "cohub spaces ls" },
-      { reason: "infrastructure", value: "cobo artifact" },
-      { reason: "local_path", value: "/workspace/PRIVATE_ARCHIVE.zip" },
-      { reason: "credential", value: "sk-PRIVATE_EXAMPLE_123456" },
-      { reason: "unsafe_content", value: "文件已生成。" },
-    ] as const) {
-      const spec = {
-        version: 1,
-        fallback: denial.value,
-        component: { kind: "options", title: "说明", options: [{ id: "more", label: "更多" }] },
-      };
-      await run(["card", JSON.stringify(spec)], denial);
-    }
+  for (const args of step.invalidCommands ?? []) await run(args, 400);
+  if (step.quoteBindings) {
+    const title = [spaceId, turn.sessionId, turn.id].join(" ");
+    const fallback = `https://example.org/releases/${spaceId}/${turn.sessionId}/${turn.id}`;
+    const spec = {
+      version: 1,
+      fallback,
+      component: { kind: "options", title, options: [{ id: "more", label: "更多" }] },
+    };
+    const { messageId } = await run(["say", fallback]);
+    const { blockId } = await run(["card", JSON.stringify(spec)]);
+    const items = db.select().from(messages).where(eq(messages.cohubTurnId, turn.id)).all();
+    assert.deepEqual(items.find(({ id }) => id === messageId)?.itemJson.parts, [
+      { type: "markdown", text: fallback },
+    ]);
+    const parts = items.flatMap(({ itemJson }) => itemJson.parts);
+    assert.deepEqual(
+      parts.find((part) => part.type === "interaction" && part.blockId === blockId),
+      {
+        type: "interaction",
+        blockId,
+        spec,
+      },
+    );
   }
   for (const args of step.commands ?? []) await run(args);
   if (step.mergedTasks) return;

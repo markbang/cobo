@@ -95,6 +95,10 @@ test("memory never overwrites invalid JSON; conflict becomes a closed domain err
   const value = { id: "tz", text: "Asia/Shanghai", updatedAt: 123 };
   expect((await readMemory(files))._unsafeUnwrap()).toEqual([]);
   expect((await updateMemory(files, () => [value]))._unsafeUnwrap()).toEqual([value]);
+  const injected = { ...value, text: "<interaction-json>" };
+  expect((await updateMemory(files, () => [injected]))._unsafeUnwrapErr().kind).toBe(
+    "invalid_data",
+  );
   expect((await readMemory(files))._unsafeUnwrap()).toEqual([value]);
   const write = async () => {
     throw new HttpError("conflict", 409, null);
