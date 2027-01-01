@@ -10,11 +10,13 @@ async function login(page: Page) {
     page.goto("/api/auth/login"),
   ]);
   expect(events.headers()["content-type"]).toContain("text/event-stream");
-  await expect(page.getByRole("navigation")).toBeVisible();
+  await expect(page.getByRole("navigation", { name: /^(工作台|Workbench)$/ })).toBeVisible();
 }
 
 async function language(page: Page, locale: "zh-CN" | "en") {
   if ((await page.locator("html").getAttribute("lang")) === locale) return;
+  if (page.viewportSize()!.width < 840)
+    await page.getByRole("button", { name: /^(切换成员|Switch teammate)/ }).click();
   await page.getByRole("button", { name: /^(设置|Settings)$/ }).click();
   await page.getByRole("combobox", { name: /^(语言|Language)$/ }).selectOption(locale);
   await expect(page.locator("html")).toHaveAttribute("lang", locale);
@@ -59,6 +61,7 @@ test("signed delivery streams once, with one quiet update across runs", async ({
   await button(page, "新建盯办").click();
   await page.getByLabel("盯办事项").fill(title);
   await page.getByLabel("触发方式").selectOption({ label: "外部 Webhook" });
+  await expect(page.getByRole("form", { name: "新建盯办" })).not.toContainText("创建后可获取");
   await button(page, "创建").click();
   await expect(loop).toContainText("尚未触发");
   expect(configs).toBe(0);
@@ -72,6 +75,8 @@ test("signed delivery streams once, with one quiet update across runs", async ({
   const endpoint = new URL(config.endpoint);
   expect(endpoint.origin === baseURL && !endpoint.search && !endpoint.hash).toBe(true);
   await expect(loop.getByText("••••••••••••")).toBeVisible();
+  await expect(loop.getByRole("alert")).toHaveText("不要发送密钥。");
+  await expect(loop).not.toContainText(/如何签名|X-Cobo-Timestamp/);
   expect((await loop.innerText()).includes(config.secret)).toBe(false);
   expect((await loop.innerText()).includes(config.endpoint)).toBe(true);
   await button(page, `收起接入信息 ${title}`).click();
@@ -99,6 +104,10 @@ test("signed delivery streams once, with one quiet update across runs", async ({
   };
   const first = await projection();
   expect(first.triggeredAt).toEqual(expect.any(Number));
+  await expect(loop.locator("time")).toHaveAttribute(
+    "datetime",
+    new Date(first.triggeredAt!).toISOString(),
+  );
   expect(first.notices).toMatchObject([{ title: zh, delivery: "silent", readAt: null }]);
   expect(await deliver(config, eventId)).toBe(202);
   expect(await projection()).toEqual(first);
@@ -126,6 +135,97 @@ test("signed delivery streams once, with one quiet update across runs", async ({
   await expect(notices).toContainText("Quiet");
   await button(page, "Close").click();
   await language(page, "zh-CN");
+});
+
+test.describe("scheduled loop", () => {
+  test.use({
+    timezoneId: "Asia/Shanghai",
+    viewport: { width: 1440, height: 900 },
+    colorScheme: "light",
+  });
+
+  test("schedule, actions and latest run survive reload and language changes", async ({ page }) => {
+    await login(page);
+    await language(page, "zh-CN");
+    await button(page, "盯办").click();
+    await button(page, "新建盯办").click();
+    const title = "汇总本周进展";
+    const input = page.getByLabel("盯办事项");
+    await expect(input).not.toHaveAttribute("placeholder", /例如/);
+    await expect(button(page, "创建")).toBeDisabled();
+    await input.fill(title);
+    await page.getByLabel("重复").selectOption({ label: "每周五" });
+    await page.getByLabel("时间", { exact: true }).fill("07:35");
+    await button(page, "创建").click();
+    const loop = page.getByRole("article", { name: title, exact: true });
+    const status = loop.getByRole("status");
+    await expect(status).toHaveText("尚未触发");
+    const summary = `${title}：已检查，没有待处理事项。`;
+    const run = loop.getByRole("button", { name: /^(立即试跑|Run now) / });
+    await run.click();
+    await expect(status.getByText("已完成")).toBeVisible();
+    await expect(status.getByText(summary)).toBeVisible();
+    const time = await status.locator("time").getAttribute("datetime");
+    expect(time).toBeTruthy();
+    for (const locale of ["zh-CN", "en"] as const) {
+      const zh = locale === "zh-CN";
+      if (!zh) {
+        await button(page, "关闭").click();
+        await language(page, locale);
+        await page.reload();
+        await button(page, "Loops").click();
+      }
+      const caption = loop.locator(".caption");
+      await expect(caption.getByRole("heading")).toHaveText(title);
+      await expect(caption.locator("p")).toHaveText(
+        `${zh ? "每周五" : "Fridays"} 07:35 · Asia/Shanghai`,
+      );
+      await expect(status.locator("time")).toHaveAttribute("datetime", time!);
+      await expect(status.getByText(zh ? "已完成" : "Completed")).toBeVisible();
+      await expect(status.getByText(summary)).toBeVisible();
+      await expect(
+        loop.getByRole("switch", { name: `${zh ? "暂停" : "Pause"} ${title}` }),
+      ).toBeChecked();
+      await expect(run).toBeEnabled();
+      for (const width of [1440, 840, 390, 320]) {
+        const phone = width < 840;
+        await page.setViewportSize({ width, height: phone ? 844 : 900 });
+        await page.emulateMedia({ colorScheme: phone === zh ? "dark" : "light" });
+        await page.evaluate(() => document.fonts.ready.then(() => undefined));
+        await expect(loop).toBeInViewport({ ratio: 1 });
+        const badge = await caption.locator("svg").boundingBox();
+        const label = await caption.locator("p").boundingBox();
+        expect(badge!.width).toBeGreaterThanOrEqual(32);
+        expect(badge!.x + badge!.width).toBeLessThan(label!.x);
+        expect(label!.y).toBeLessThan(badge!.y + badge!.height);
+        expect(
+          await run.evaluate(
+            (el) => parseFloat(getComputedStyle(el).borderRadius) >= el.clientHeight / 2,
+          ),
+        ).toBe(true);
+        expect(
+          await page
+            .locator("html, dialog[open], dialog[open] .drawer-content, dialog[open] .loop")
+            .evaluateAll((nodes) => nodes.every((el) => el.scrollWidth === el.clientWidth)),
+        ).toBe(true);
+        expect(
+          await caption
+            .locator("p")
+            .evaluate(
+              (el) => el.clientHeight <= Math.ceil(parseFloat(getComputedStyle(el).lineHeight)),
+            ),
+        ).toBe(true);
+        if (width === 1440 || width === 390) {
+          await page.screenshot({
+            path: test.info().outputPath(`${phone ? "phone" : "desktop"}-loop-${locale}.png`),
+            animations: "disabled",
+          });
+        }
+      }
+    }
+    await button(page, "Close").click();
+    await language(page, "zh-CN");
+  });
 });
 
 test.describe("file changes", () => {
