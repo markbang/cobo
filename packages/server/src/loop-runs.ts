@@ -70,7 +70,10 @@ function digest(ctx: Workspace, loop: Loop, text: string) {
 
 function complete(ctx: Workspace, loop: Loop, run: Run) {
   const { db, userId } = ctx;
-  if (ctx.feed.integration === "agent") return recordAgentRun(db, ctx.space.id, loop.id, run);
+  if (ctx.feed.integration === "agent") {
+    if (forBot(ctx, ctx.botId).mainSessionId !== ctx.mainSessionId) return;
+    return recordAgentRun(db, ctx.space.id, loop.id, run);
+  }
   const { summary, turnId } = run;
   const hash = summary && createHash("sha256").update(summary).digest("hex");
   const now = Date.now();
@@ -146,7 +149,7 @@ async function observe(ctx: Workspace, id: string, turnId: string) {
   const status = await ctx.space
     .waitNative(ctx.mainSessionId, turnId, signal)
     .catch(() => "failed" as const);
-  if (ctx.signal.aborted) return;
+  if (ctx.signal.aborted || forBot(ctx, ctx.botId).mainSessionId !== ctx.mainSessionId) return;
   const loop = findLoop(ctx, id);
   if (loop.runJson?.status !== "submitted" || loop.runJson.turnId !== turnId) return;
   complete(ctx, loop, { ...loop.runJson, status });
