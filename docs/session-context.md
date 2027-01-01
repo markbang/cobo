@@ -26,7 +26,7 @@ After verifying a fresh idle session in the same workspace, the server switches 
 
 ### Interrupted schedule changes
 
-Native schedules can enter the main session without a local `received` or `submitted` row. For a teammate with enabled schedules, manual reset checks the old session before creating a replacement and again after disabling the old jobs, before commit. It verifies the owner and original input of the active turn and unsettled turns in the latest 50 index entries, including queued checks behind a handoff. An exact match to a managed schedule returns 409 and undoes any staged job changes. A confirmed missing or archived session can still be replaced; hard recovery skips this guard.
+Native schedules can enter the main session without a local `received` or `submitted` row. For a teammate with enabled schedules, manual reset checks the old session before creating a replacement and again after disabling the old jobs, before commit. Because `turns.index()` returned the oldest turns first in live tests, the guard reads the latest 50 turns with `turns.listPaginated({ limit: 50, direction: "older" })`. It verifies the owner and original input of the active turn and any unsettled turns in that window, including queued checks behind a handoff. An exact match to a managed schedule returns 409 and undoes any staged job changes. A confirmed missing or archived session can still be replaced; hard recovery skips this guard.
 
 This is a snapshot, not a scheduler lock. It cannot cover a dispatch not yet visible as a turn, a queued turn outside that window, or a turn first published after the final read. Retired sessions still cannot deliver late results.
 
