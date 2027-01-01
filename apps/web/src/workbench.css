@@ -376,6 +376,20 @@ nav button {
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-gutter: stable both-edges;
+  scroll-padding-block-start: 14px;
+}
+@media (forced-colors: none) {
+  .scroll:not(:focus-within)::before {
+    content: "";
+    display: block;
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 1;
+    block-size: 10px;
+    margin-block-end: -10px;
+    background: linear-gradient(var(--paper), transparent);
+    pointer-events: none;
+  }
 }
 .scroll:focus-visible {
   outline-offset: -2px;

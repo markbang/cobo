@@ -30,7 +30,7 @@ function Roster({ open, close }: { open: (panel: Panel) => void; close: () => vo
     <div className="roster" role="group" aria-label={t("团队", "Team")}>
       {team.map((bot) => {
         const idle = bot.status === "done";
-        const status = idle && snapshot!.agent ? t("空闲", "Idle") : statusLabel(bot, locale);
+        const status = statusLabel(bot, locale);
         const subtitle = idle ? (snapshot!.agent ? `${status} · ${bot.role}` : bot.role) : status;
         const count = bot.pendingCount;
         const description = [
@@ -180,7 +180,7 @@ function Details({ bot, edit }: { bot: Member; edit?: () => void }) {
       </div>
       {!snapshot!.chatOnly && (
         <>
-          {canReset ? (
+          {canReset && (
             <div
               className="panel-scope"
               role="radiogroup"
@@ -207,10 +207,12 @@ function Details({ bot, edit }: { bot: Member; edit?: () => void }) {
                 {t("上下文", "Context")}
               </label>
             </div>
-          ) : (
-            <h2>{memory}</h2>
           )}
-          <Notes botId={botId} hidden={canReset && context} />
+          <Notes
+            botId={botId}
+            hidden={canReset && context}
+            heading={canReset ? undefined : memory}
+          />
           {canReset && (
             <div hidden={!context}>
               <ResetContext key={botId} />

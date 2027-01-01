@@ -101,17 +101,28 @@ function Note({ entry, botId }: { entry?: MemoryEntry; botId?: string }) {
   );
 }
 
-export function Notes({ botId, hidden }: { botId?: string; hidden: boolean }) {
+export function Notes({
+  botId,
+  hidden,
+  heading,
+}: {
+  botId?: string;
+  hidden: boolean;
+  heading?: string;
+}) {
   const { t, snapshot } = useCobo();
+  const title = heading && <h2>{heading}</h2>;
   if (snapshot!.memoryUnavailable?.includes(botId ?? "shared"))
     return (
       <section className="panel-notes" hidden={hidden}>
+        {title}
         <p role="alert">{t("暂时无法读取记忆", "Memory unavailable")}</p>
       </section>
     );
   const entries = snapshot!.memory.filter((entry) => entry.botId === botId);
   return (
     <section className="panel-notes" hidden={hidden}>
+      {title}
       <Note botId={botId} />
       {!entries.length && (
         <p className="empty">

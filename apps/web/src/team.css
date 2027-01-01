@@ -44,7 +44,7 @@
   .current .status {
     position: absolute;
     pointer-events: none;
-    inset: auto auto 4px 33px;
+    inset: auto auto 3px 36px;
     font-size: 0;
   }
   .current .status::before {
@@ -95,6 +95,25 @@ dialog.team-menu {
   border-radius: 50%;
   background: var(--soft);
 }
+.member-details > .drawer-content {
+  gap: clamp(12px, 3dvh, 20px);
+  padding-block-start: 4px;
+}
+.member-details .panel-notes:has(> h2) {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+}
+.member-details .panel-notes > :not(h2, button) {
+  grid-column: 1 / -1;
+}
+.member-details .empty {
+  margin-block-start: clamp(0px, 8dvh - 32px, 32px);
+  gap: 10px;
+}
+.member-details .panel-notes form {
+  gap: 10px;
+}
 .member-summary {
   display: grid;
   justify-items: center;
@@ -125,6 +144,15 @@ dialog.team-menu {
   background: var(--soft);
   background-clip: padding-box;
   border-radius: 50%;
+}
+@media (height < 480px) {
+  .member-summary {
+    gap: 4px;
+  }
+  .member-photo > svg {
+    inline-size: 72px;
+    block-size: 72px;
+  }
 }
 @media (prefers-reduced-motion: no-preference) {
   dialog.team-menu[open] {
