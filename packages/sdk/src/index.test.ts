@@ -268,6 +268,38 @@ test("team mutations validate snapshots, scoping memory by route and new work by
   ]);
 });
 
+test("reset context targets only the selected teammate with the viewer's task grant", async () => {
+  const calls: unknown[] = [];
+  const next = { ...team, agent: true } as const;
+  const client = createCoboClient({
+    async fetch(url, request) {
+      const headers = new Headers(request.headers);
+      calls.push([
+        request.method,
+        url,
+        request.mode,
+        request.credentials,
+        headers.get("x-cobo-allow-agent"),
+        headers.get("content-type"),
+        request.body,
+      ]);
+      return Response.json(next);
+    },
+  });
+  expect(await client.resetContext(botId, next.viewer.id)).toEqual(next);
+  expect(calls).toEqual([
+    [
+      "POST",
+      "/api/bots/design-2/reset-context",
+      "same-origin",
+      "same-origin",
+      next.viewer.id,
+      "application/json",
+      "{}",
+    ],
+  ]);
+});
+
 test("invalid scopes never fall back to shared routes or send a request", async () => {
   let calls = 0;
   const client = createCoboClient({
@@ -281,6 +313,9 @@ test("invalid scopes never fall back to shared routes or send a request", async 
     () => client.createBot(team.bots[0]),
     () => client.updateBot(botId, specialist),
     () => client.updateBot("pm/..", { name: "Other" }),
+    () => client.resetContext("../pm", "alice"),
+    () => client.resetContext("pm", ""),
+    () => client.resetContext("pm", "bad/id"),
     () => client.sendMessage({ text: "hi", botId: "pm?" }),
     () => client.createLoop({ title: "Review", trigger: { kind: "webhook" }, botId: "PM" }),
     () => client.addMemory(forged, "cos"),

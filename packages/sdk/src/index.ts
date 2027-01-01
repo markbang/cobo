@@ -66,6 +66,9 @@ export function createCoboClient(options: ClientOptions = {}) {
     async updateBot(slug: BotId, patch: UpdateBot) {
       return mutate("PATCH", botPath(slug), validate(UpdateBot, patch));
     },
+    async resetContext(botId: BotId, userId: string) {
+      return mutate("POST", `${botPath(botId)}/reset-context`, {}, id(userId));
+    },
     async sendMessage(input: SendMessage, allowAgentFor?: string) {
       return mutate("POST", "/messages", validate(SendMessage, input), allowAgentFor);
     },
