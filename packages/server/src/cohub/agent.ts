@@ -2,6 +2,7 @@ import { ProductId } from "@cobo/protocol";
 import type { CohubClient } from "@neta-art/cohub";
 import { fail } from "../errors";
 import { verifyNative } from "./native";
+import { beforeAcceptance, requireUnarchived } from "./session-fault";
 
 type Space = ReturnType<CohubClient["space"]>;
 
@@ -50,10 +51,11 @@ export async function prepareAgent(
   allowFollowup = false,
 ) {
   const target = space.session(sessionId);
-  const { session } = await target.get();
+  const { session } = await beforeAcceptance(target, target.get());
   if (session.id !== sessionId || session.spaceId !== space.id || session.userUuid !== user)
     fail("forbidden");
-  if (session.archivedAt || (session.activeTurn && !allowFollowup)) fail("conflict");
+  requireUnarchived(session);
+  if (session.activeTurn && !allowFollowup) fail("conflict");
   if (allowFollowup && (session.activeTurn || busy)) {
     if (!(await mounted(space, modSpaceId))) fail("conflict");
     if (session.activeTurn) {

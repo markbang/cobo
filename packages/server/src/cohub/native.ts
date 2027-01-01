@@ -7,6 +7,7 @@ import {
   type SessionTurnResponse,
 } from "@neta-art/cohub";
 import { readPromptCache } from "./prompt-cache";
+import { beforeAcceptance } from "./session-fault";
 import { sourceText } from "./stream";
 import type { Prompt, Reply, Steering } from "./types";
 
@@ -81,7 +82,7 @@ export async function submitNative(client: CohubClient, space: Space, user: stri
   if (input.chatSystem !== undefined) throw new Error("Native agent required");
   const cache = await readPromptCache(client, space.id, sessionId, user);
   signal?.throwIfAborted();
-  const result = await space.prompt({
+  const request = space.prompt({
     ...agent,
     sessionId,
     clientMessageId,
@@ -94,6 +95,7 @@ export async function submitNative(client: CohubClient, space: Space, user: stri
       cache !== null && Date.now() - cache.completedAtMs >= (cache.ttlMs ?? 45 * 60_000),
     content: [{ type: "text", text }],
   });
+  const result = await beforeAcceptance(space.session(sessionId), request);
   const { turn } = accepted(result, space, user, sessionId, text, input.liveFollowup);
   return { turnId: turn.id, status: turn.status };
 }

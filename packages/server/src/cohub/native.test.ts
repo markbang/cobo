@@ -3,6 +3,7 @@ import { createCohubClient } from "@neta-art/cohub";
 import { ownerReportTask } from "../cli/native";
 import { loopPrompt } from "../loops";
 import { SdkCohubAdapter } from "./sdk";
+import { MainSessionFault } from "./session-fault";
 
 const userUuid = "owner";
 const spaceId = "mine";
@@ -39,7 +40,12 @@ async function fixture() {
     commands: [] as string[],
   };
   const state = {
-    session: { ...session, activeTurn: null as { id: string } | null },
+    session: {
+      ...session,
+      activeTurn: null as { id: string } | null,
+      archivedAt: null as string | null,
+    },
+    errors: new Map<string, Response[]>(),
     worker: { ...session, id: "worker" },
     main: { ...session, id: "fresh" },
     freshIndex: { session: { ...session, id: "fresh" }, turns: [] as unknown[], hasMore: false },
@@ -82,6 +88,8 @@ async function fixture() {
       const { pathname } = new URL(url);
       const request = `${init.method ?? "GET"} ${pathname}`;
       observed.requests.push(request);
+      const error = state.errors.get(request)?.shift();
+      if (error) return error;
       const body = init.body && JSON.parse(String(init.body));
       switch (request) {
         case "GET /api/spaces/mine":
@@ -243,6 +251,87 @@ test("worker creation checks the owner; native prompts carry explicit worker set
   state.session.userUuid = "someone-else";
   await expect(space.submit(prompt)).rejects.toThrow("owner");
   expect(prompts).toHaveLength(1);
+});
+
+const readSession = "GET /api/sessions/main";
+const listTurns = `${readSession}/turns/index`;
+const sendPrompt = "POST /api/spaces/mine/prompt";
+const rejected = (status: number, code?: string) =>
+  Response.json({ code, message: "session_not_found" }, { status });
+
+test("a verified archived session is unavailable before setup or prompt acceptance", async () => {
+  const { space, state, commands, prompts } = await fixture();
+  const prepare = () => space.prepareAgent!(sessionId, "mod", false);
+  state.session.archivedAt = ago(2);
+  for (const read of [prepare, () => space.submit(prompt)]) {
+    await expect(read()).rejects.toMatchObject({ reason: "archived", retrySafe: true });
+    state.session.userUuid = "foreign";
+    await expect(read()).rejects.not.toBeInstanceOf(MainSessionFault);
+    state.session.userUuid = userUuid;
+    state.session.activeTurn = { id: "active" };
+    await expect(read()).rejects.not.toBeInstanceOf(MainSessionFault);
+    state.session.activeTurn = null;
+  }
+  state.session.archivedAt = "invalid";
+  await expect(prepare()).rejects.not.toBeInstanceOf(MainSessionFault);
+  state.session.spaceId = "foreign";
+  await expect(prepare()).rejects.not.toBeInstanceOf(MainSessionFault);
+  expect(commands).toBeEmpty();
+  expect(prompts).toBeEmpty();
+});
+
+test.each([readSession, listTurns, sendPrompt])(
+  "only session-specific hard rejection before acceptance can trigger rotation: %s",
+  async (request) => {
+    const { space, state, requests } = await fixture();
+    const run = () =>
+      request === readSession
+        ? space.prepareAgent!(sessionId, "mod", false)
+        : space.stream(prompt)[Symbol.asyncIterator]().next();
+    state.errors.set(request, [rejected(404, "session_not_found")]);
+    await expect(run()).rejects.toMatchObject({ reason: "missing", retrySafe: true });
+    state.errors.set(request, [rejected(409, "session_archived")]);
+    await expect(run()).rejects.toMatchObject({ reason: "archived", retrySafe: true });
+    for (const error of [
+      rejected(404),
+      rejected(404, "session_context_mismatch"),
+      rejected(404, "space_not_found"),
+      rejected(404, "turn_not_found"),
+      rejected(401, "session_not_found"),
+      rejected(403, "session_not_found"),
+      rejected(409, "session_busy"),
+      rejected(409, "session_corrupt"),
+      rejected(413, "context_overflow"),
+      rejected(429, "session_archived"),
+      rejected(503, "session_corrupt"),
+    ]) {
+      state.errors.set(request, error.status === 401 ? [error, error.clone()] : [error]);
+      await expect(run()).rejects.not.toBeInstanceOf(MainSessionFault);
+    }
+    const before = requests.length;
+    state.errors.set(request, [rejected(409, "session_corrupt")]);
+    state.errors.set(readSession, [
+      ...(state.errors.get(readSession) ?? []),
+      rejected(409, "session_corrupt"),
+    ]);
+    await expect(run()).rejects.toMatchObject({ reason: "corrupt", retrySafe: true });
+    expect(requests.slice(before).slice(-2)).toEqual([request, readSession]);
+  },
+);
+
+test("neither a missing active turn nor a read failure after acceptance is a session rejection", async () => {
+  const { space, state } = await fixture();
+  state.session.activeTurn = { id: "active" };
+  state.errors.set(`${readSession}/turns/active`, [rejected(404, "session_not_found")]);
+  await expect(space.prepareAgent!(sessionId, "mod", true, true)).rejects.not.toBeInstanceOf(
+    MainSessionFault,
+  );
+  state.session.activeTurn = null;
+  state.errors.set(`${readSession}/turns/new`, [rejected(404, "session_not_found")]);
+  const ids: string[] = [];
+  const stream = space.stream({ ...prompt, onAccepted: (id) => ids.push(id) });
+  await expect(stream[Symbol.asyncIterator]().next()).rejects.not.toBeInstanceOf(MainSessionFault);
+  expect(ids).toEqual(["new"]);
 });
 
 test("private web turn never subscribes to drafts, reads tool logs, or infers a file", async () => {
