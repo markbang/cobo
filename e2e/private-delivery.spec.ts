@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { readdir } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 import { agentTest } from "./parity";
 
 async function fingerprint(path: string) {
@@ -66,7 +66,32 @@ const resources = {
   ],
 };
 
+async function attachment(card: Locator, name: string, path: string, label: string) {
+  const link = card.getByRole("link", { name: `下载 ${name}`, exact: true });
+  await expect(link).toHaveAttribute("href", path);
+  await expect(link).toHaveAttribute("download");
+  await expect(link).toContainText(label);
+  await expect(link.locator("bdi")).toHaveText(name);
+  await expect(card.getByRole("button")).toHaveCount(0);
+  await expect(card.getByRole("region")).toHaveCount(0);
+  await expect(link).toBeInViewport({ ratio: 1 });
+  const box = (await link.boundingBox())!;
+  expect(box.height).toBeGreaterThanOrEqual(44);
+  expect(box.height).toBeLessThanOrEqual(56);
+  expect(await link.evaluate((el) => el.scrollWidth === el.clientWidth)).toBe(true);
+  return link;
+}
+
+const checklist = {
+  task: "给我一份送印清单。",
+  file: {
+    name: "清单.md",
+    content: `# 送印清单\n\n**打样**：确认纸张与色彩。\n\n${rejected}\n\n<img src="/api/tracker">\n\n${"检查出血、裁切线和页码。\n\n".repeat(130)}## 完成送印\n`,
+  },
+};
+
 async function capture(page: Page, name: string) {
+  await page.evaluate(() => document.fonts.ready);
   expect(
     await page
       .locator("html, .scroll, .messages")
@@ -133,20 +158,24 @@ for (const mobile of [false, true]) {
           const params = new URLSearchParams({ messageId: state.thread[1].id, blockId });
           const path = `/api/artifacts/${id}?${params}`;
           const card = page.locator(".messages article.assistant");
-          const download = card.getByRole("link", { name: `下载 ${name}` });
-          await expect(download).toHaveAttribute("href", path);
-          await expect(download).toHaveAttribute("download");
-          await expect(card).toContainText(`${ext.toUpperCase()} · 31 MiB`);
-          await expect(card.getByRole("button")).toHaveCount(0);
+          const label = `${ext.toUpperCase()} · 31 MiB`;
+          const download = await attachment(card, name, path, label);
           await expect(page.getByRole("alert")).toHaveCount(0);
           await expect(page.getByRole("dialog")).toHaveCount(0);
           await capture(page, `${device}-${ext}`);
+          await page.getByRole("button", { name: "交付物" }).click();
+          const panel = page.getByRole("dialog", { name: "交付物" });
+          await attachment(panel.getByRole("article", { name }), name, path, label);
+          await capture(page, `${device}-panel-${ext}`);
+          await panel.getByRole("button", { name: "关闭" }).click();
+          await expect(download).toBeInViewport();
           const unauthenticated = await fetch(origin + path);
           expect(unauthenticated.status).toBe(401);
           expect(await unauthenticated.json()).toEqual({ error: "unauthorized" });
           const unbound = await page.request.get(origin + path.replace(blockId, "other"));
           expect(unbound.status()).toBe(404);
           expect(requests).toEqual([]);
+          expect(downloads).toEqual([]);
           const [file] = await Promise.all([
             page.waitForEvent("download"),
             mobile ? download.tap() : download.click(),
@@ -161,6 +190,51 @@ for (const mobile of [false, true]) {
         },
       );
     }
+
+    agentTest(
+      "private Markdown previews are truncated, inert and bound to the original message",
+      [checklist],
+      async ({ page, send, settled }) => {
+        const { name, content } = checklist.file;
+        const origin = new URL(page.url()).origin;
+        const requests: string[] = [];
+        page.on("request", (req) => {
+          const url = new URL(req.url());
+          if (url.origin !== origin || /^\/api\/(artifacts|tracker)/.test(url.pathname))
+            requests.push(url.href);
+        });
+        const state = await settled(await send(checklist.task));
+        const { id } = state.artifacts[0];
+        const params = new URLSearchParams({
+          messageId: state.thread[1].id,
+          blockId: `file-${id}`,
+        });
+        const preview = `${origin}/api/artifacts/${id}/preview?${params}`;
+        const card = page.getByRole("region", { name: `预览 ${name}` });
+        await expect(card.getByRole("heading", { name: "送印清单" })).toBeVisible();
+        await expect(card.locator("strong")).toHaveText("打样");
+        await expect(card).not.toContainText("完成送印");
+        const excerpt = card.locator(".artifact-excerpt");
+        await expect(excerpt).toHaveCSS("overflow", "clip");
+        expect(await excerpt.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(true);
+        await expect(card.locator("a, img, script")).toHaveCount(0);
+        expect((await fetch(preview)).status).toBe(401);
+        expect((await page.request.get(preview.replace(`file-${id}`, "other"))).status()).toBe(404);
+        await page.getByRole("button", { name: `打开 ${name}` }).click();
+        const drawer = page.getByRole("dialog", { name });
+        await expect(drawer.locator("a:not([download]), img, script")).toHaveCount(0);
+        const end = drawer.getByRole("heading", { name: "完成送印" });
+        await end.scrollIntoViewIfNeeded();
+        await expect(end).toBeInViewport({ ratio: 1 });
+        expect(requests).toEqual([preview]);
+        const [download] = await Promise.all([
+          page.waitForEvent("download"),
+          drawer.getByRole("link", { name: "下载" }).click(),
+        ]);
+        expect(download.suggestedFilename()).toBe(name);
+        expect(await readFile(await download.path(), "utf8")).toBe(content);
+      },
+    );
 
     agentTest(
       "CLI say and card link UUIDs, but reject malformed input and forged deliveries",
