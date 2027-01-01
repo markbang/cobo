@@ -46,6 +46,7 @@ function fixture() {
     fault: "",
     filename: "",
     response: "[file]",
+    probeOutput: "",
     writes: [] as string[],
     sessions: 0,
     creates: [] as unknown[],
@@ -181,7 +182,11 @@ function fixture() {
             id: `check-${userUuid}`,
             spaceId,
             status: "completed",
-            result: { exitCode: fault === "probe" ? 1 : 0, stderr: "private output" },
+            result: {
+              exitCode: fault === "probe" ? 1 : 0,
+              stderr: "private output",
+              stdout: observed.probeOutput,
+            },
           },
         });
       if (path === `${root}/fs/file`) {
@@ -262,7 +267,7 @@ function fixture() {
         const target = direct
           ? ""
           : (task.deliveryPath ??
-            `${task.outputDir}/${observed.filename || `${task.bot.slug}-inbox.md`}`);
+            `${task.outputDir}/${observed.filename || `${task.bot?.slug ?? task.outputDir.split("/")[1]}-inbox.md`}`);
         const inline = ["answer", "chat", "readonly", "scratch"].includes(fault);
         const turn = {
           id,
@@ -733,8 +738,78 @@ test("one read-only mount serves PM, CoS and later teammates; only verified byte
   }
 });
 
+test("delta requires a verified Mod and a warm accepted context, isolated per user and Bot", async () => {
+  const { start, observed } = fixture();
+  const { alice, bob, stop } = start();
+  observed.fault = "chat";
+  const text = "  Continue\n原样保留 🚀";
+  async function ask(client: CoboClient, botId = "cos") {
+    const owner = (await client.workbench()).viewer.id;
+    const state = await finish(client, await client.sendMessage({ text, botId }, owner));
+    expect(state.thread.at(-1)).toMatchObject({ status: "complete", parts: [{ text }] });
+    const raw = observed.prompts.at(-1)!.content[0].text;
+    return JSON.parse(raw);
+  }
+  for (const output of ["", "unexpected cobo-context-delta-v1"]) {
+    observed.probeOutput = output;
+    expect((await ask(alice)).bot.slug).toBe("cos");
+  }
+  observed.probeOutput = "cobo-context-delta-v1\n";
+  const full = await ask(alice);
+  expect(full.bot.slug).toBe("cos");
+  expect(observed.commands.at(-1)).toContain("grep -Fq cobo-context-delta-v1 /mods/cobo/AGENTS.md");
+  const delta = await ask(alice);
+  expect(delta).toEqual({
+    delivery: "cli",
+    task: text,
+    outputDir: expect.stringMatching(/^bots\/cos\/deliverables\/[a-f0-9-]{36}$/),
+  });
+  expect(delta.outputDir).not.toBe(full.outputDir);
+  expect((await ask(alice, "pm")).bot.slug).toBe("pm");
+  expect((await ask(bob)).bot.slug).toBe("cos");
+  expect(await ask(alice)).not.toHaveProperty("bot");
+  await stop();
+  const next = start();
+  expect((await ask(next.alice)).bot.slug).toBe("cos");
+  expect(await ask(next.alice)).not.toHaveProperty("bot");
+  observed.probeOutput = "";
+  expect((await ask(next.alice)).bot.slug).toBe("cos");
+});
+
+test("only changes to the transmitted shared and personal hints refresh the full context", async () => {
+  const { start, observed } = fixture();
+  const { alice } = start();
+  observed.fault = "chat";
+  observed.probeOutput = "cobo-context-delta-v1";
+  const owner = (await alice.workbench()).viewer.id;
+  async function ask() {
+    await finish(alice, await alice.sendMessage({ text: "Next?" }, owner));
+    return JSON.parse(observed.prompts.at(-1)!.content[0].text);
+  }
+  expect(await ask()).toHaveProperty("roleVersion");
+  await alice.addMemory({ text: "中".repeat(150) });
+  expect(await ask()).not.toHaveProperty("bot");
+  const shared = await alice.addMemory({ text: "Use Markdown" });
+  const id = shared.memory.find((item) => item.text === "Use Markdown")!.id;
+  expect((await ask()).preferences).toEqual({ shared: ["Use Markdown"], personal: [] });
+  expect(await ask()).not.toHaveProperty("bot");
+  const personal = await alice.addMemory({ text: "中文" }, "cos");
+  const own = personal.memory.find((item) => item.botId === "cos")!.id;
+  expect((await ask()).preferences).toEqual({ shared: ["Use Markdown"], personal: ["中文"] });
+  await alice.editMemory(own, { text: "English" }, "cos");
+  expect((await ask()).preferences.personal).toEqual(["English"]);
+  await alice.forgetMemory(id);
+  expect((await ask()).preferences).toEqual({ shared: [], personal: ["English"] });
+  await alice.forgetMemory(own, "cos");
+  const cleared = await ask();
+  expect(cleared).toHaveProperty("roleVersion");
+  expect(cleared).not.toHaveProperty("preferences");
+  expect(await ask()).not.toHaveProperty("bot");
+});
+
 test("preflight requires a verified member role and versions local additions without changing chats", async () => {
   const { start, observed, notes } = fixture();
+  observed.probeOutput = "cobo-context-delta-v1";
   const { alice } = start();
   const owner = (await alice.workbench()).viewer.id;
   const send = () => alice.sendMessage({ text: "Next?" }, owner);
@@ -753,6 +828,8 @@ test("preflight requires a verified member role and versions local additions wit
   expect(JSON.parse(first.content[0].text).roleVersion).not.toBe(digest(edit));
   expect(JSON.parse(next.content[0].text).roleVersion).toBe(digest(edit));
   expect(next.content[0].text).not.toContain("Use plain language");
+  await finish(alice, await send());
+  expect(JSON.parse(observed.prompts[2].content[0].text)).not.toHaveProperty("roleVersion");
 });
 
 test("a public brand survives the task but neither agent notes nor automatic writes reach the user", async () => {

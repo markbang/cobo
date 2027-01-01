@@ -20,7 +20,7 @@ import { rotateMain } from "./epoch";
 import { acceptedBootstrap, ownsMain } from "./epoch-store";
 import { fail } from "./errors";
 import type { Workspace } from "./service";
-import { agentTask, botPrompt, chatSystem, forBot } from "./team";
+import { agentTask, botPrompt, chatSystem, digest, forBot } from "./team";
 
 type Card = Extract<MessagePart, { type: "interaction" }>;
 type Choice = Exclude<InteractionSpec["component"], { kind: "options" | "artifact" | "work" }>;
@@ -297,13 +297,20 @@ function messageKey(ctx: Workspace, id: string) {
   return and(eq(messages.userId, ctx.userId), eq(messages.botId, ctx.botId), eq(messages.id, id));
 }
 
-function write(ctx: Workspace, item: ThreadItem, turnId?: string, guard?: SQL) {
+function write(
+  ctx: Workspace,
+  item: ThreadItem,
+  turnId?: string,
+  guard?: SQL,
+  agentPromptHash?: string,
+) {
   const update = ctx.db
     .update(messages)
     .set({
       itemJson: ThreadItem.parse(item),
       updatedAt: Date.now(),
       cohubTurnId: turnId,
+      agentPromptHash,
     })
     .where(and(messageKey(ctx, item.id), guard));
   if (guard) return update.returning({ id: messages.id }).get();
@@ -405,6 +412,7 @@ async function runAgent(
   const pending = accepting.get(ctx.feed) ?? new Map<string, Prompt>();
   accepting.set(ctx.feed, pending);
   let prompt: Prompt | undefined;
+  let settleContext: ((accepted: boolean) => void) | undefined;
   let turnId: string | undefined;
   let root: string | undefined;
   let fault: MainSessionFault | undefined;
@@ -412,8 +420,10 @@ async function runAgent(
     // Only serialize native acceptance, never the HTTP response or model execution.
     if (submission.previous) await submission.previous;
     ctx.signal.throwIfAborted();
+    const { delta, settle, ...task } = agentTask(ctx, text, coreMemory(ctx));
+    settleContext = settle;
     prompt = {
-      ...agentTask(ctx, text, coreMemory(ctx)),
+      ...task,
       privateNotes: true,
       liveFollowup: true,
       clientMessageId: user.id,
@@ -429,12 +439,15 @@ async function runAgent(
         prompt.text = sent;
       },
       onAccepted(id) {
-        if (turnId) fail("conflict");
+        const active = pending.get(ctx.mainSessionId);
+        if (turnId || active?.clientMessageId !== user.id) fail("conflict");
         submission.verify(id);
+        const hash = delta ? digest(active.text) : undefined;
         ctx.db.transaction(() => {
-          if (!write(ctx, user, id, streaming(ctx, user))) fail("conflict");
+          if (!write(ctx, user, id, streaming(ctx, user), hash)) fail("conflict");
           acceptedBootstrap(ctx);
         });
+        settle(true);
         pending.delete(ctx.mainSessionId);
         turnId = id;
         submission.accepted();
@@ -455,6 +468,7 @@ async function runAgent(
     root = undefined;
     if (allowRecovery && error instanceof MainSessionFault) fault = error;
   } finally {
+    if (!turnId) settleContext?.(false);
     if (pending.get(ctx.mainSessionId) === prompt) pending.delete(ctx.mainSessionId);
   }
   try {

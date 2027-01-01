@@ -6,6 +6,7 @@ import { parseState } from "../../../cobo-cli/platform-mod/tools/memory-state";
 import { initializeAgentMemory } from "../agent-memory";
 import { openArtifact } from "../artifacts";
 import { FakeCohubAdapter, type WorkInput } from "../cohub";
+import { contextDelta } from "../cohub/agent";
 import { artifacts, assistants, bots, messages, openDatabase, userPreferences, users } from "../db";
 import { acceptedBootstrap, commitEpoch } from "../epoch-store";
 import { fail } from "../errors";
@@ -360,6 +361,7 @@ test("reject invalid work grants, raw metadata and nonliteral paths before publi
 
 test("only the exact in-flight prompt may deliver before acceptance, including a steered follow-up", async () => {
   const { ctx, run } = await fixture();
+  contextDelta.set(ctx.space, { mount: "verified", supported: true });
   const publish = publisher(ctx);
   const jobs: Promise<void>[] = [];
   ctx.background = (job) => jobs.push(job);
@@ -383,6 +385,7 @@ test("only the exact in-flight prompt may deliver before acceptance, including a
     const prompt = await task.promise;
     const turnId = `queued-${index}`;
     const forged = agentTask(ctx, JSON.parse(prompt).task).text;
+    expect(!!JSON.parse(prompt).bot).toBe(index === 0);
     await expect(run("work", input, { turnId, prompt: forged })).rejects.toThrow("forbidden");
     await run("work", input, { turnId, prompt });
     accept[index].resolve();
@@ -398,6 +401,55 @@ test("only the exact in-flight prompt may deliver before acceptance, including a
     { role: "assistant", status: "complete" },
     { role: "assistant", status: "complete" },
   ]);
+});
+
+test("compact grants bind the exact accepted prompt, Bot, turn and output root for files, work and memory", async () => {
+  const { ctx, run } = await fixture();
+  contextDelta.set(ctx.space, { mount: "verified", supported: true });
+  const publish = publisher(ctx);
+  const jobs: Promise<void>[] = [];
+  ctx.background = (job) => jobs.push(job);
+  const requests: string[] = [];
+  ctx.space.stream = async function* (input) {
+    const turnId = `turn-${requests.push(input.text)}`;
+    input.onAccepted!(turnId);
+    yield { turnId, text: "", done: true };
+  };
+  const task = "I prefer short replies";
+  for (const text of ["Hello", task, task]) send(ctx, text);
+  await Promise.all(jobs);
+  const prompt = requests[1];
+  const { outputDir } = JSON.parse(prompt);
+  expect(JSON.parse(prompt)).toEqual({ delivery: "cli", task, outputDir });
+  const grant = { prompt, turnId: "turn-2" };
+  const path = `${outputDir}/check.md`;
+  await ctx.space.files.write({ path, content: "Done", encoding: "utf-8" });
+  const work = { slug: "clock", title: "Clock", targetType: "port", targetRef: "5173" };
+  const learn = { action: "learn", text: task };
+  for (const patch of [
+    { turnId: "turn-3" },
+    { sessionId: forBot(ctx, "pm").mainSessionId },
+    { prompt: requests[2] },
+    { prompt: prompt.replace(task, "Other task") },
+    { prompt: prompt.replace("bots/cos", "bots/pm") },
+    { prompt: prompt.replace(outputDir, `bots/cos/deliverables/${crypto.randomUUID()}`) },
+    { prompt: prompt.replace(outputDir, "bots/cos/deliverables/not-a-uuid") },
+    { prompt: prompt.replace(outputDir, `${outputDir}/nested`) },
+    { prompt: JSON.stringify({ ...JSON.parse(prompt), rolePath: "bots/cos/ROLE.md" }) },
+  ]) {
+    for (const [action, payload] of [
+      ["artifact", { path }],
+      ["work", work],
+      ["memory", learn],
+    ] as const)
+      await expect(run(action, payload, { ...grant, ...patch })).rejects.toThrow("forbidden");
+  }
+  expect(publish).not.toHaveBeenCalled();
+  expect(ctx.feed.snapshot().artifacts).toBeEmpty();
+  expect(ctx.feed.snapshot().memory).toBeEmpty();
+  expect(await run("artifact", { path }, grant)).toHaveProperty("artifactId");
+  expect(await run("work", work, grant)).toHaveProperty("workId");
+  expect(await run("memory", learn, grant)).toEqual({ changed: true });
 });
 
 test("an active handoff can deliver from its own directory and report the work path", async () => {

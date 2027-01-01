@@ -7,7 +7,7 @@ import {
   type UpdateBot,
 } from "@cobo/protocol";
 import { and, desc, eq, or } from "drizzle-orm";
-import { agentContext, type ThinEnvelope } from "./agent-context";
+import { agentContext, encodeContext, type ThinEnvelope } from "./agent-context";
 import { initializeAgentMemory } from "./agent-memory";
 import type { Auth } from "./auth";
 import { readViewer } from "./auth/users";
@@ -131,11 +131,12 @@ export function agentTask(
   ctx: Workspace,
   task: string,
   memory?: { shared: string[]; personal: string[] },
+  assignmentId?: string,
 ) {
   const { slug, name, data } = agentProfile(ctx);
   const verified = versions.get(ctx.space)?.get(slug);
   if (verified === null) fail("conflict");
-  const outputDir = `bots/${slug}/deliverables/${crypto.randomUUID()}`;
+  const outputDir = `bots/${slug}/deliverables/${assignmentId ?? crypto.randomUUID()}`;
   const envelope: ThinEnvelope = {
     delivery: "cli",
     bot: { slug, name },
@@ -146,7 +147,11 @@ export function agentTask(
     outputDir,
     ...agentContext(ctx, memory),
   };
-  return { task, outputDir, text: JSON.stringify(envelope) };
+  return {
+    task,
+    outputDir,
+    ...encodeContext(ctx, envelope, assignmentId === undefined && verified !== undefined),
+  };
 }
 
 export function chatSystem({ db, userId, botId }: Workspace) {

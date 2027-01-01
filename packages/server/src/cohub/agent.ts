@@ -4,8 +4,13 @@ import { fail } from "../errors";
 import { verifyNative } from "./native";
 import { getMainSession, MainSessionFault, requireUnarchived } from "./session-fault";
 import { sourceText } from "./stream";
+import type { AssistantSpace } from "./types";
 
 type Space = ReturnType<CohubClient["space"]>;
+
+const deltaMarker = "cobo-context-delta-v1";
+// A busy workspace can confirm the mount, but cannot rerun setup.
+export const contextDelta = new WeakMap<AssistantSpace, { mount: string; supported?: boolean }>();
 
 async function mounted(space: Space, modSpaceId: string) {
   const { items } = await space.mods.list();
@@ -15,7 +20,7 @@ async function mounted(space: Space, modSpaceId: string) {
       item.mountPath === "/mods/cobo" ||
       item.modSpaceId === modSpaceId,
   );
-  if (!matches.length) return false;
+  if (!matches.length) return;
   const [mount] = matches;
   if (
     matches.length !== 1 ||
@@ -26,7 +31,7 @@ async function mounted(space: Space, modSpaceId: string) {
     mount.modSpaceId !== modSpaceId
   )
     fail("conflict");
-  return true;
+  return mount;
 }
 
 async function idle(client: CohubClient, space: Space) {
@@ -109,16 +114,19 @@ export async function prepareAgent(
   const { session } = await getMainSession(space, user, sessionId);
   verifyMain(session, space, user, sessionId);
   if (session.activeTurn && !allowFollowup) fail("conflict");
+  let mount = await mounted(space, modSpaceId);
+  const identity = () =>
+    mount?.id ? JSON.stringify([space.id, modSpaceId, mount.id, mount.updatedAt]) : "";
   if (session.activeTurn || busy) {
-    if (!(await mounted(space, modSpaceId))) fail("conflict");
+    if (!mount) fail("conflict");
     if (session.activeTurn) {
       const { id } = session.activeTurn;
       if (!ProductId.safeParse(id).success) fail("forbidden");
       verifyNative(await target.turns.get(id), space, user, sessionId, id);
     }
-    return;
+    return { mount: identity() };
   }
-  if (!(await mounted(space, modSpaceId))) {
+  if (!mount) {
     const files = client.space(modSpaceId).checkpoints.latest().files;
     const guide = await files.get("AGENTS.md");
     const instructions = await guide?.text();
@@ -127,10 +135,11 @@ export async function prepareAgent(
     if (!(await files.get(".agents/SYSTEM.md"))?.size) fail("forbidden");
     await idle(client, space);
     await space.mods.create({ mountSlug: "cobo", modSpaceId });
-    if (!(await mounted(space, modSpaceId))) fail("unavailable");
+    mount = await mounted(space, modSpaceId);
+    if (!mount) fail("unavailable");
   }
   try {
-    await probe(client, space);
+    return { mount: identity(), supported: await probe(client, space) };
   } catch (error) {
     console.error("cobo.agent_preflight_failed", "setup");
     throw error;
@@ -161,17 +170,23 @@ async function probe(client: CohubClient, space: Space) {
       "cmp -s /mods/cobo/.agents/SYSTEM.md /workspace/.agents/SYSTEM.md",
       'test "$(command -v cobo)" = /home/node/.local/bin/cobo',
       "cobo --help >/dev/null",
+      `if test ! -L /mods/cobo/AGENTS.md && /usr/bin/grep -Fq ${deltaMarker} /mods/cobo/AGENTS.md; then echo ${deltaMarker}; fi`,
     ].join(" && "),
   });
   const run = await client.tasks.wait(taskRunId, { timeoutMs: 60_000 });
+  const { result } = run;
+  const command = result && typeof result === "object" && "exitCode" in result ? result : null;
   if (
     run.id !== taskRunId ||
     run.spaceId !== space.id ||
     run.status !== "completed" ||
-    (run.result &&
-      typeof run.result === "object" &&
-      "exitCode" in run.result &&
-      run.result.exitCode !== 0)
+    (command && command.exitCode !== 0)
   )
     fail("unavailable");
+  return (
+    command !== null &&
+    "stdout" in command &&
+    typeof command.stdout === "string" &&
+    command.stdout.trim() === deltaMarker
+  );
 }

@@ -9,17 +9,17 @@ import {
 } from "@cobo/protocol";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
-import { thinEnvelope } from "../agent-context";
+import { deltaEnvelope, thinEnvelope } from "../agent-context";
 import { registerAgentArtifact, registeredArtifactId } from "../artifacts";
 import { readViewer, updatePreferences } from "../auth/users";
 import { deliveryMime } from "../cohub/delivery";
-import { artifacts, notifications } from "../db";
+import { artifacts, messages, notifications } from "../db";
 import { deliveryId } from "../delivery";
 import { fail, parse } from "../errors";
 import { notify } from "../feed";
 import type { Workspace } from "../service";
-import { createBot, updateBot } from "../team";
-import { addAgentCard, addMessage } from "../thread";
+import { botForSession, createBot, digest, updateBot } from "../team";
+import { addAgentCard, addMessage, isAcceptingPrompt } from "../thread";
 import { publicContent } from "./content";
 import { memoryCommand } from "./memory";
 import type { CliCall } from "./types";
@@ -46,24 +46,47 @@ const legacyEnvelope = z.strictObject({
   outputDir: z.string(),
   memory: z.strictObject({ shared: z.array(z.string()), personal: z.array(z.string()) }).optional(),
 });
-const envelope = z.union([thinEnvelope, legacyEnvelope]);
+const envelope = z.union([thinEnvelope, legacyEnvelope, deltaEnvelope]);
 
-function source(ctx: Workspace, prompt: string) {
+function boundDelta(ctx: Workspace, { prompt, turnId }: CliCall) {
+  const { db, feed, userId, botId, mainSessionId } = ctx;
+  if (feed.db !== db || feed.userId !== userId) return false;
+  const owner = botForSession(ctx, mainSessionId);
+  if (owner.botId !== botId || owner.mainSessionId !== mainSessionId) return false;
+  if (isAcceptingPrompt(ctx, prompt)) return true;
+  const row = db
+    .select({ item: messages.itemJson })
+    .from(messages)
+    .where(
+      and(
+        eq(messages.userId, userId),
+        eq(messages.botId, botId),
+        eq(messages.cohubSessionId, mainSessionId),
+        eq(messages.cohubTurnId, turnId),
+        eq(messages.agentPromptHash, digest(prompt)),
+      ),
+    )
+    .get();
+  return row?.item.role === "user" && row.item.status !== "failed";
+}
+
+function source(ctx: Workspace, call: CliCall) {
   let data: unknown;
   try {
-    data = JSON.parse(prompt);
+    data = JSON.parse(call.prompt);
   } catch {
     return;
   }
   const result = envelope.safeParse(data);
-  if (!result.success || result.data.bot.slug !== ctx.botId) return;
+  if (!result.success) fail("forbidden");
   const { outputDir } = result.data;
   const nonce = outputDir.split("/")[3];
   if (
     outputDir !== `bots/${ctx.botId}/deliverables/${nonce}` ||
-    !z.uuidv4().safeParse(nonce).success
+    !z.uuidv4().safeParse(nonce).success ||
+    ("bot" in result.data ? result.data.bot.slug !== ctx.botId : !boundDelta(ctx, call))
   )
-    return;
+    fail("forbidden");
   return result.data;
 }
 
@@ -187,12 +210,12 @@ export async function workbenchCommand(ctx: Workspace, call: CliCall): Promise<o
       return { botId: input.slug };
     }
     case "artifact": {
-      const prompt = source(ctx, call.prompt);
+      const prompt = source(ctx, call);
       if (!prompt) fail("forbidden");
       return deliver(ctx, call, prompt.outputDir);
     }
     case "work": {
-      const prompt = source(ctx, call.prompt);
+      const prompt = source(ctx, call);
       if (!prompt) fail("forbidden");
       return deliverWork(ctx, call, prompt);
     }
@@ -200,7 +223,7 @@ export async function workbenchCommand(ctx: Workspace, call: CliCall): Promise<o
       parse(empty, payload);
       return { artifacts: feed.snapshot().artifacts };
     case "memory":
-      return memoryCommand(ctx, call, source(ctx, call.prompt)?.task ?? "");
+      return memoryCommand(ctx, call, source(ctx, call)?.task ?? "");
     case "notify": {
       const input = parse(notice, payload);
       check(input);
