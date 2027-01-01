@@ -668,6 +668,27 @@ test("recovery includes only recent visible quotes and remains pending until acc
   expect(await first.run("artifact", { path })).toHaveProperty("artifactId");
 });
 
+test("recovery never promotes an unrecognized historical record to a visible quote", async () => {
+  const { ctx } = await fixture();
+  const row = addMessage(ctx, "assistant", [{ type: "markdown", text: "Not a reply" }], "turn");
+  const next = await ctx.space.createSession("main");
+  ctx.db.transaction(() => commitEpoch(ctx, next));
+  const fresh = forBot(ctx, "cos");
+  await syncRole(fresh);
+  for (const invalid of [
+    { ...row, role: "tool" },
+    { ...row, parts: [{ type: "trace", spec: { fallback: "Private notes" } }] },
+  ]) {
+    ctx.db.$client.run("UPDATE messages SET item_json = ? WHERE id = ?", [
+      JSON.stringify(invalid),
+      row.id,
+    ]);
+    expect(JSON.parse(agentTask(fresh, "继续").text).bootstrap.recent).toEqual([
+      { role: "user", text: "Check the launch" },
+    ]);
+  }
+});
+
 test("thin and in-flight v3 deliveries keep distinct, strict source shapes", async () => {
   const { ctx, run, prompt, outputDir } = await fixture();
   const { slug, name, role, instructions, antiJobs } = ctx.feed.snapshot().bots![0];
