@@ -18,6 +18,16 @@ function inlineText({ workType, mime, size }: Entry) {
   );
 }
 
+function canCover(entry: Entry) {
+  if (entry.workType === "image")
+    return (
+      entry.size !== undefined &&
+      entry.size <= 12 * 1024 * 1024 &&
+      /^image\/(png|jpeg|gif|webp)$/.test(entry.mime ?? "")
+    );
+  return entry.workType === "web" || entry.workType === "board" || inlineText(entry);
+}
+
 async function workBody(id: string, entry: Entry, signal: AbortSignal): Promise<Body> {
   const { url, workType, mime } = entry;
   if (!inlineText(entry)) {
@@ -109,6 +119,8 @@ async function resolveWork(
       )
         return { status: 403 };
     } else if (app.visibility !== "public") return { status: 404 };
+    if (new URL(request.url).searchParams.get("cover") === "1" && !canCover(entry))
+      return { status: 404 };
     return { detail, entry };
   } catch (error) {
     if (error instanceof HttpError) {

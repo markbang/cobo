@@ -189,6 +189,40 @@ test("Board embeds preserve playback mode; media stays native", async () => {
   }
 });
 
+test("covers recheck live type, size and access on both shell and content requests", async () => {
+  const { get, detail } = fixture();
+  const shell = `${path}?cover=1`;
+  const asset = `${content}?cover=1`;
+  const limit = 12 * 1024 * 1024;
+  detail.app.targetRef = "demo.png";
+  detail.app.assetKey = `w/${spaceId}/demo/2814f6010d69/content/content.png`;
+  Object.assign(detail.content, {
+    kind: "file",
+    path: detail.app.targetRef,
+    sizeBytes: limit,
+    mimeType: "image/png",
+    url: `https://works.cohub.live/${detail.app.assetKey}`,
+  });
+  expect(await (await get(shell)).text()).toContain(`src="${asset}"`);
+  expect((await get(asset)).headers.get("location")).toBe(detail.content.url);
+  for (const [mimeType, sizeBytes] of [
+    ["image/png", limit + 1],
+    ["image/svg+xml", 200],
+    ["application/octet-stream", 200],
+    ["text/plain", 2 * 1024 * 1024 + 1],
+    ["audio/mpeg", 200],
+    ["video/mp4", 200],
+  ] as const) {
+    Object.assign(detail.content, { mimeType, sizeBytes });
+    expect((await get(shell)).status).toBe(404);
+    expect((await get(asset)).status).toBe(404);
+  }
+  Object.assign(detail.content, { mimeType: "image/png", sizeBytes: 200 });
+  detail.app.visibility = "space";
+  expect((await get(shell)).status).toBe(401);
+  expect((await get(asset)).status).toBe(401);
+});
+
 test("restricted works require the viewer's own rights on every page and content request", async () => {
   const { get, requests, service, detail, upstream } = fixture();
   detail.app.visibility = "space";
