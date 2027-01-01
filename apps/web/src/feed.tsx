@@ -4,7 +4,7 @@ import { Bell, Check, LogOut, Users } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { useAction, useCobo } from "./connection";
 import { Decision } from "./interactions";
-import { hasActiveRequest } from "./team-model";
+import { isResetBlocked } from "./team-model";
 import "./panels.css";
 
 export function Owner({ botId = "cos", only = false }: { botId?: string; only?: boolean }) {
@@ -148,18 +148,18 @@ function ResetContext() {
   const { run, busy, error } = useAction();
   const [done, setDone] = useState(false);
   const id = useId();
-  const active = hasActiveRequest(snapshot!, botId);
+  const active = isResetBlocked(snapshot!, botId);
   useEffect(() => {
     if (!done) return;
     const timer = setTimeout(() => setDone(false), 4000);
     return () => clearTimeout(timer);
   }, [done]);
   function message() {
-    if (error)
-      return t("未能确认重置结果，请刷新后重试。", "Couldn’t confirm reset. Refresh and retry.");
     if (busy) return t("正在重置…", "Resetting…");
     if (done) return t("上下文已重置。", "Context reset.");
     if (active) return t("请等当前回复结束后再重置。", "Wait for the current reply to finish.");
+    if (error)
+      return t("未能确认重置结果，请刷新后重试。", "Couldn’t confirm reset. Refresh and retry.");
     return t("保留聊天记录、记忆和进行中的任务。", "Keeps chat history, memory and ongoing tasks.");
   }
   return (
@@ -182,7 +182,7 @@ function ResetContext() {
           {t("重置上下文", "Reset context")}
         </Button>
       </div>
-      <p className="muted" id={`${id}-hint`} role={error ? "alert" : "status"}>
+      <p className="muted" id={`${id}-hint`} role={error && !active ? "alert" : "status"}>
         {message()}
       </p>
     </div>

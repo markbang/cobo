@@ -73,7 +73,8 @@ export function statusLabel(bot: Member, locale: Locale) {
   }[bot.status];
 }
 
-export function hasActiveRequest({ thread }: WorkbenchSnapshot, slug: string) {
+export function isResetBlocked({ thread, resetBlocked }: WorkbenchSnapshot, slug: string) {
+  if (resetBlocked?.includes(slug)) return true;
   return thread.some(
     (item) => (item.botId ?? "cos") === slug && item.role === "user" && item.status === "streaming",
   );
