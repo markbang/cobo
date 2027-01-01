@@ -1,10 +1,9 @@
 import { ProductId } from "@cobo/protocol";
-import { and, eq, ne, or, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { memorySnapshot } from "./agent-memory";
 import { afterAgentTurn } from "./agent-pass";
 import type { CliCall } from "./cli/types";
 import { messages } from "./db";
-import { turnDelivered } from "./delivery";
 import { needsBootstrap } from "./epoch-store";
 import { fail } from "./errors";
 import type { Workspace } from "./service";
@@ -96,9 +95,15 @@ export function trackSubmission(ctx: Workspace, messageId: string, task?: string
   }
 
   function canRetry() {
-    const { nativeId, acted } = current;
-    if (acted || previous || pending.size !== 1 || pending.get(messageId) !== current) return false;
-    if (nativeId && turnDelivered(ctx, nativeId)) return false;
+    // Once accepted, a failed turn cannot prove the absence of side effects.
+    if (
+      current.nativeId ||
+      current.acted ||
+      previous ||
+      pending.size !== 1 ||
+      pending.get(messageId) !== current
+    )
+      return false;
     // No racing delivery, merged continuation or later user input, even if already settled.
     return !ctx.db
       .select({ id: messages.id })
@@ -108,11 +113,7 @@ export function trackSubmission(ctx: Workspace, messageId: string, task?: string
           eq(messages.userId, ctx.userId),
           eq(messages.botId, ctx.botId),
           eq(messages.cohubSessionId, ctx.mainSessionId),
-          ne(messages.id, messageId),
-          or(
-            nativeId ? eq(messages.cohubTurnId, nativeId) : undefined,
-            sql`rowid > (select rowid from ${messages} where ${messages.id} = ${messageId})`,
-          ),
+          sql`rowid > (select rowid from ${messages} where ${messages.id} = ${messageId})`,
         ),
       )
       .get();

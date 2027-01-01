@@ -408,7 +408,6 @@ async function runAgent(
   let turnId: string | undefined;
   let root: string | undefined;
   let fault: MainSessionFault | undefined;
-  let observed = false;
   try {
     // Only serialize native acceptance, never the HTTP response or model execution.
     if (submission.previous) await submission.previous;
@@ -438,7 +437,6 @@ async function runAgent(
       },
     });
     for await (const reply of source) {
-      observed = true;
       if (!turnId || reply.turnId !== turnId) fail("unavailable");
       if (reply.done) {
         if (reply.mergedIntoTurnId !== undefined) {
@@ -458,7 +456,7 @@ async function runAgent(
   try {
     if (fault) {
       submission.accepted();
-      const safe = fault.retrySafe && !observed && (!turnId || fault.reason === "overflow");
+      const safe = fault.retrySafe && !turnId;
       const next = await recover(
         ctx,
         user,

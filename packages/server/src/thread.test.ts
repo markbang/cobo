@@ -261,16 +261,13 @@ async function recoveryFixture() {
   return { ...base, created, unlocked: unlocked.promise };
 }
 
-test.each(["missing", "overflow"] as const)(
+test.each(["missing", "archived"] as const)(
   "a safe %s recovers the same user item once and releases the lock before completion",
   async (reason) => {
     const { ctx, feed, jobs, space, rows, pass, created, unlocked } = await recoveryFixture();
     const requests: Prompt[] = [];
     space.stream = async function* (input) {
-      if (requests.push(input) === 1) {
-        if (reason === "overflow") input.onAccepted!("old-turn");
-        throw new MainSessionFault(reason, true);
-      }
+      if (requests.push(input) === 1) throw new MainSessionFault(reason, true);
       await unlocked;
       input.onAccepted!("new-turn");
       yield { turnId: "new-turn", text: "private trace", done: true };
@@ -295,8 +292,8 @@ test.each(["missing", "overflow"] as const)(
   },
 );
 
-test.each(["ambiguous", "cli", "early-cli", "receipt", "delivery", "partial"])(
-  "terminal overflow with %s rotates for the next request but never replays",
+test.each(["ambiguous", "cli", "receipt", "partial"])(
+  "terminal overflow with %s preserves the old turn and arms continuation without replay",
   async (effect) => {
     const { ctx, space, rows, jobs, created, pass } = await recoveryFixture();
     const turnId = "old-turn";
@@ -304,11 +301,13 @@ test.each(["ambiguous", "cli", "early-cli", "receipt", "delivery", "partial"])(
     const requests: Prompt[] = [];
     space.stream = async function* (input) {
       requests.push(input);
-      if (effect === "early-cli") noteAgentAction(ctx, action);
+      if (input.task === "继续") {
+        input.onAccepted!("new-turn");
+        yield { turnId: "new-turn", done: true, text: "" };
+        return;
+      }
       input.onAccepted!(turnId);
       if (effect === "cli") noteAgentAction(ctx, action);
-      if (effect === "delivery")
-        addMessage(ctx, "assistant", [{ type: "markdown", text: "Delivered" }], turnId);
       if (effect === "receipt") {
         const deliveryKey = `turn-settled:${deliveryId("turn-settled", [ctx.botId, turnId])}`;
         ctx.db
@@ -328,8 +327,32 @@ test.each(["ambiguous", "cli", "early-cli", "receipt", "delivery", "partial"])(
       { cohubSessionId: ctx.mainSessionId, cohubTurnId: turnId, itemJson: { status: "failed" } },
     ]);
     expect(pass).not.toHaveBeenCalled();
+    const [original] = rows();
+    send(forBot(ctx, ctx.botId), "继续");
+    await Promise.all(jobs);
+    expect(requests[1]).toMatchObject({ sessionId: created[0], task: "继续" });
+    expect(JSON.parse(requests[1].text).bootstrap.recent).toEqual([]);
+    expect(rows()[0]).toEqual(original);
+    expect(rows()[1].itemJson.status).toBe("complete");
   },
 );
+
+test.each(["cli", "delivery"])("an early %s prevents pre-accept replay", async (effect) => {
+  const { ctx, jobs, space, created, rows } = await recoveryFixture();
+  const requests: Prompt[] = [];
+  space.stream = (input) => {
+    requests.push(input);
+    if (effect === "cli")
+      noteAgentAction(ctx, { source: "turn", sessionId: ctx.mainSessionId, turnId: "early" });
+    else addMessage(ctx, "assistant", [{ type: "markdown", text: "Delivered" }], "early");
+    throw new MainSessionFault("missing", true);
+  };
+  send(ctx, "Ship");
+  await Promise.all(jobs);
+  expect(created).toHaveLength(1);
+  expect(requests).toHaveLength(1);
+  expect(rows()[0].itemJson.status).toBe("failed");
+});
 
 test("a second fault stops; a later request can still use the replacement", async () => {
   const { ctx, space, rows, jobs, created } = await recoveryFixture();
