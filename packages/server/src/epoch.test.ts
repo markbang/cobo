@@ -3,6 +3,8 @@ import { randomBytes } from "node:crypto";
 import { WorkbenchSnapshot } from "@cobo/protocol";
 import { HttpError } from "@neta-art/cohub";
 import { findUser, registerUser } from "./auth/users";
+import { collaborationCommand, workerOwner } from "./cli/collaboration";
+import { workbenchCommand } from "./cli/workbench";
 import { FakeCohubAdapter, SdkCohubAdapter } from "./cohub";
 import { MainSessionFault } from "./cohub/session-fault";
 import { assistants, handoffBindings, handoffs, loops, messages, workers } from "./db";
@@ -10,7 +12,7 @@ import { prepareMain, rotateMain } from "./epoch";
 import { needsBootstrap } from "./epoch-store";
 import { createApiRuntime } from "./index";
 import type { Workspace } from "./service";
-import { forBot } from "./team";
+import { botForSession, forBot } from "./team";
 import { addMessage } from "./thread";
 
 const origin = "https://cobo.invalid";
@@ -78,7 +80,7 @@ async function fixture() {
       },
       body: JSON.stringify(payload),
     });
-  return { ctx, db, space, created, post, auth };
+  return { app, ctx, db, space, created, post, auth };
 }
 
 test("reset requires the same signed-in owner, explicit agent consent and an empty object", async () => {
@@ -148,6 +150,192 @@ test.each(["worker", "handoff"])(
     ]);
   },
 );
+
+async function assignment(kind: "worker" | "handoff" | "legacy") {
+  const runtime = await fixture();
+  const { ctx, space, db } = runtime;
+  const jobs: Promise<void>[] = [];
+  const pending: PromiseWithResolvers<"completed" | "failed">[] = [];
+  ctx.background = (job) => jobs.push(job);
+  space.createWorker = () => space.createSession("main");
+  space.waitNative = async () => {
+    const result = Promise.withResolvers<"completed" | "failed">();
+    pending.push(result);
+    return result.promise;
+  };
+  const submit = spyOn(space, "submit");
+  const source = {
+    sessionId: ctx.mainSessionId,
+    turnId: "source",
+    deliveryKey: "assignment",
+    prompt: "Review",
+    source: "turn",
+  } as const;
+  await collaborationCommand(ctx, {
+    ...source,
+    ...(kind === "worker"
+      ? { action: "spawn", payload: { task: "Review" } }
+      : { action: "tell", payload: { toBotId: "pm", goal: "Review" } }),
+  });
+  if (kind === "legacy") db.delete(handoffBindings).run();
+  const report = () => {
+    if (kind === "worker") {
+      const { sessionId, turnId } = db.select().from(workers).get()!;
+      return collaborationCommand(forBot(ctx, workerOwner(ctx, sessionId, turnId!)), {
+        ...source,
+        sessionId,
+        turnId: turnId!,
+        action: "wake",
+        payload: { report: "Done" },
+      });
+    }
+    const pm = forBot(ctx, "pm");
+    const { id, targetTurnId } = db.select().from(handoffs).get()!;
+    return collaborationCommand(pm, {
+      ...source,
+      sessionId: pm.mainSessionId,
+      turnId: targetTurnId!,
+      action: "report",
+      payload: { handoffId: id, report: "Done" },
+    });
+  };
+  async function finish(index: number, result: "completed" | "failed" = "completed") {
+    pending[index].resolve(result);
+    await jobs[index];
+  }
+  return { ...runtime, source, report, finish, submit };
+}
+
+test.each(["worker", "handoff", "legacy"] as const)(
+  "manual reset preserves the accepted %s report until the owner delivers",
+  async (kind) => {
+    const { ctx, db, created, post, source, report, finish, submit } = await assignment(kind);
+    const { feed, mainSessionId } = ctx;
+    expect(feed.snapshot().resetBlocked).toBeUndefined();
+    const accepted = ctx.exclusive!(report);
+    const resetting = post(reset);
+    await accepted;
+    await finish(0);
+    const turnId =
+      kind === "worker"
+        ? db.select().from(workers).get()!.wakeTurnId!
+        : db.select().from(handoffs).get()!.reportTurnId!;
+    const response = await resetting;
+    expect(response.status).toBe(409);
+    expect(created).toBeEmpty();
+    expect(feed.snapshot().resetBlocked).toEqual(["cos"]);
+    expect((await post("/api/bots/pm/reset-context")).status).toBe(200);
+    await workbenchCommand(botForSession(ctx, mainSessionId), {
+      ...source,
+      turnId,
+      action: "say",
+      payload: { text: "Reviewed" },
+    });
+    const before = feed.snapshot();
+    expect(before.thread).toMatchObject([{ parts: [{ text: "Reviewed" }] }]);
+    expect(before.resetBlocked).toEqual(["cos"]);
+    await finish(1);
+    expect(feed.snapshot().cursor).toBeGreaterThan(before.cursor);
+    expect(feed.snapshot()).not.toHaveProperty("resetBlocked");
+    expect((await post(reset)).status).toBe(200);
+    expect(() => botForSession(ctx, mainSessionId)).toThrow("forbidden");
+    expect(created).toHaveLength(2);
+    expect(submit).toHaveBeenCalledTimes(2);
+    expect(feed.snapshot().thread).toEqual(before.thread);
+  },
+);
+
+test("a lost wake receipt cannot cause a second acceptance across a manual reset", async () => {
+  const { ctx, space, created, post, report, finish } = await assignment("worker");
+  const send = space.submit;
+  const accepted: string[] = [];
+  space.submit = async (input) => {
+    const id = await send(input);
+    accepted.push(id);
+    if (accepted.length === 1) throw new Error("lost receipt");
+    return id;
+  };
+  await expect(report()).rejects.toThrow("lost receipt");
+  const response = await post(reset);
+  await report();
+  expect(accepted).toEqual([accepted[0], accepted[0]]);
+  expect(response.status).toBe(409);
+  expect(created).toBeEmpty();
+  await finish(0);
+  await finish(1, "failed");
+  expect(ctx.feed.snapshot()).not.toHaveProperty("resetBlocked");
+  expect((await post(reset)).status).toBe(200);
+});
+
+test("failure without a wake receipt releases the report claim", async () => {
+  const { ctx, space, post, report, finish } = await assignment("worker");
+  space.submit = async () => {
+    throw new Error("unavailable");
+  };
+  const before = ctx.feed.snapshot();
+  await expect(report()).rejects.toThrow("unavailable");
+  const blocked = ctx.feed.snapshot();
+  expect(blocked.resetBlocked).toEqual(["cos"]);
+  expect(blocked.cursor).toBeGreaterThan(before.cursor);
+  await finish(0, "failed");
+  expect(ctx.feed.snapshot().cursor).toBeGreaterThan(blocked.cursor);
+  expect(ctx.feed.snapshot()).not.toHaveProperty("resetBlocked");
+  expect((await post(reset)).status).toBe(200);
+});
+
+test.each(["received", "submitted"] as const)(
+  "manual reset waits only for a live %s loop on this bot",
+  async (status) => {
+    const { app, ctx, db, created, post, space } = await fixture();
+    space.waitWebhooks = async (names) => {
+      expect(names).toEqual(["trigger-daily"]);
+    };
+    db.insert(loops)
+      .values({
+        id: "daily",
+        userId: ctx.userId,
+        botId: "pm",
+        title: "Daily",
+        hookName: "trigger-daily",
+        triggerJson: { kind: "webhook" },
+        lastTriggeredAt: Date.now(),
+        runJson: { status, summary: null, turnId: status === "submitted" ? "live" : null },
+      })
+      .run();
+    const path = "/api/bots/pm/reset-context";
+    expect((await post(path)).status).toBe(409);
+    expect(created).toBeEmpty();
+    expect((await post(reset)).status).toBe(200);
+    expect(ctx.feed.snapshot().resetBlocked).toEqual(["pm"]);
+    db.update(loops)
+      .set({ lastTriggeredAt: Date.now() - 31 * 60_000 })
+      .run();
+    if (status === "received") {
+      const refreshed = await app.request("/api/workbench");
+      expect(WorkbenchSnapshot.parse(await refreshed.json())).not.toHaveProperty("resetBlocked");
+    }
+    expect((await post(path)).status).toBe(200);
+    expect(ctx.feed.snapshot().loops[0].lastRun?.status).toBe("failed");
+    expect(ctx.feed.snapshot()).not.toHaveProperty("resetBlocked");
+  },
+);
+
+test("manual reset rechecks report ownership at commit, but a hard failure still recovers", async () => {
+  const { ctx, db, space, created, post } = await fixture();
+  startWorker(ctx);
+  space.prepareAgent = async () => {
+    db.update(workers).set({ status: "reported", wakeTurnId: "accepted" }).run();
+  };
+  expect((await post(reset)).status).toBe(409);
+  expect(forBot(ctx, "cos").mainSessionId).toBe(ctx.mainSessionId);
+  space.prepareAgent = async (id) => {
+    if (id === ctx.mainSessionId) throw new MainSessionFault("missing");
+  };
+  const current = await prepareMain(ctx, true);
+  expect(created).toHaveLength(2);
+  expect(current.mainSessionId).toBe(created[1]);
+  expect(db.select().from(workers).get()?.ownerSessionId).toBe(ctx.mainSessionId);
+});
 
 test("reset bypasses the old target, retains the conversation and pins outstanding work", async () => {
   const { ctx, db, space, created, post } = await fixture();
@@ -234,6 +422,7 @@ test("other errors never rotate, and a bad replacement cannot cause recursive re
 test("only the exact failed submission may rotate while streaming; recheck after preflight", async () => {
   const { ctx, space, created, post } = await fixture();
   const user = addMessage(ctx, "user", [{ type: "markdown", text: "go" }]);
+  expect(ctx.feed.snapshot()).not.toHaveProperty("resetBlocked");
   expect((await post(reset)).status).toBe(409);
   await expect(rotateMain(ctx, "other")).rejects.toThrow("conflict");
   expect(created).toBeEmpty();

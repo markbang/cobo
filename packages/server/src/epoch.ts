@@ -73,14 +73,18 @@ export async function prepareMain(ctx: Workspace, allowFollowup: boolean): Promi
     await ctx.space.prepareAgent!(ctx.mainSessionId, mod, active, allowFollowup || undefined);
   } catch (error) {
     if (!(error instanceof MainSessionFault)) throw error;
-    return rotateMain(ctx);
+    return rotateMain(ctx, error);
   }
   await prepareWorkspace(ctx, active);
   return ctx;
 }
 
-function checkRotation(ctx: Workspace, recoveringMessageId?: string) {
+// A preflight fault has no user row; a failed submission must name its exact row.
+type Recovery = MainSessionFault | string;
+
+function checkRotation(ctx: Workspace, recovery?: Recovery) {
   const mod = checkOwner(ctx);
+  if (recovery === undefined && ctx.feed.resetBlocked().has(ctx.botId)) fail("conflict");
   const active = ctx.db
     .select({ id: messages.id, session: messages.cohubSessionId, item: messages.itemJson })
     .from(messages)
@@ -92,11 +96,11 @@ function checkRotation(ctx: Workspace, recoveringMessageId?: string) {
       ),
     )
     .all();
-  if (recoveringMessageId === undefined) {
+  if (typeof recovery !== "string") {
     if (active.length) fail("conflict");
   } else if (
     active.length !== 1 ||
-    active[0].id !== recoveringMessageId ||
+    active[0].id !== recovery ||
     active[0].item.role !== "user" ||
     active[0].session !== ctx.mainSessionId
   ) {
@@ -106,8 +110,8 @@ function checkRotation(ctx: Workspace, recoveringMessageId?: string) {
 }
 
 // Caller holds the per-user lock. Never prepare the old target: it may no longer exist.
-export async function rotateMain(ctx: Workspace, recoveringMessageId?: string): Promise<Workspace> {
-  const mod = checkRotation(ctx, recoveringMessageId);
+export async function rotateMain(ctx: Workspace, recovery?: Recovery): Promise<Workspace> {
+  const mod = checkRotation(ctx, recovery);
   if (!ctx.space.createMain) fail("forbidden");
   const active = busy(ctx, true);
   const nextId = await ctx.space.createMain();
@@ -116,7 +120,7 @@ export async function rotateMain(ctx: Workspace, recoveringMessageId?: string): 
   const loops = await prepareEpochLoops(ctx, nextId);
   try {
     ctx.db.transaction(() => {
-      checkRotation(ctx, recoveringMessageId);
+      checkRotation(ctx, recovery);
       rememberHandoffs(ctx);
       loops.commit();
       commitEpoch(ctx, nextId);

@@ -140,7 +140,7 @@ function watchWorker(ctx: Workspace, row: Worker, turnId: string, stage: "runnin
   observeNative(ctx, sessionId, turnId, (completed) => {
     // A successful worker exit without an explicit wake is still a failed assignment.
     const status = stage === "reported" && completed ? "completed" : "failed";
-    ctx.db
+    const changed = ctx.db
       .update(workers)
       .set({ status, updatedAt: Date.now() })
       .where(
@@ -152,7 +152,9 @@ function watchWorker(ctx: Workspace, row: Worker, turnId: string, stage: "runnin
           eq(field, turnId),
         ),
       )
-      .run();
+      .returning({ id: workers.id })
+      .get();
+    if (changed) ctx.feed.publish();
   });
 }
 
@@ -169,6 +171,7 @@ export function resumeCollaboration(ctx: Workspace): void {
     .from(workers)
     .where(and(scope, inArray(workers.status, ["running", "reported"])))
     .all();
+  let changed = false;
   for (const row of pending) {
     const stage = row.status === "reported" ? "reported" : "running";
     const turnId = stage === "reported" ? row.wakeTurnId : row.turnId;
@@ -183,10 +186,12 @@ export function resumeCollaboration(ctx: Workspace): void {
         .set({ status: "failed", updatedAt: Date.now() })
         .where(and(scope, eq(workers.id, row.id), eq(workers.status, stage)))
         .run();
+      changed = true;
       continue;
     }
     watchWorker(owner, row, turnId, stage);
   }
+  if (changed) ctx.feed.publish();
 }
 
 async function spawnWorker(ctx: Workspace, call: CliCall) {
@@ -246,7 +251,13 @@ async function wakeOwner(ctx: Workspace, call: CliCall) {
   const data = parse(wake, call.payload);
   bindReceipt(ctx, "worker-report", row.id, data);
   const task = ownerReportTask("worker-report", { workerId: row.id, ...data });
-  const turnId = await submitMain(ctx, task, deliveryId("worker-wake", row.id), row.id);
+  const turnId = await submitMain(ctx, task, deliveryId("worker-wake", row.id), row.id).catch(
+    (error) => {
+      // The router publishes successful callbacks, but this claim also survives a lost receipt.
+      ctx.feed.publish();
+      throw error;
+    },
+  );
   track(ctx, row, turnId, "reported");
   return { ok: true };
 }

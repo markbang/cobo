@@ -26,7 +26,7 @@ import { demoArtifacts } from "./demo-artifacts";
 import { filesChanged } from "./demo-loops";
 import { prepareMain, rotateMain } from "./epoch";
 import { body, errorResponse, fail, parse, unwrap } from "./errors";
-import { runLoop } from "./loop-runs";
+import { expireLoopRuns, runLoop } from "./loop-runs";
 import { createLoop, updateLoop, webhookConfig } from "./loops";
 import { recheckFile } from "./recheck";
 import { Service, type Environment, type RunOptions, type Workspace } from "./service";
@@ -146,7 +146,13 @@ export function createApiRuntime(env: Environment = process.env) {
   const slug = (c: Context) => parse(BotId, c.req.param("slug"));
   app.get(
     "/workbench",
-    product((ctx) => ctx.feed.snapshot(), { refreshMemory: true }),
+    product(
+      (ctx) => {
+        if (ctx.feed.integration === "agent") expireLoopRuns(ctx);
+        return ctx.feed.snapshot();
+      },
+      { refreshMemory: true },
+    ),
   );
   app.post(
     "/bots",
@@ -224,7 +230,9 @@ export function createApiRuntime(env: Environment = process.env) {
         async (ctx, c) => {
           if (new URL(c.req.url).search) fail("invalid_request");
           await body(c.req.raw, z.strictObject({}));
-          await rotateMain(forBot(ctx, slug(c)));
+          const bot = forBot(ctx, slug(c));
+          expireLoopRuns(bot);
+          await rotateMain(bot);
           return ctx.feed.publish();
         },
         { existingOnly: true, agentConsent: true },

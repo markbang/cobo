@@ -5,18 +5,22 @@ import {
   type MessagePart,
   type WorkbenchEvent,
 } from "@cobo/protocol";
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { readViewer, type Auth } from "./auth";
 import {
   artifacts,
+  assistants,
   decisions,
   handoffs,
+  hookDeliveries,
   loops,
   messages,
   notifications,
+  workers,
   type CoboDatabase,
 } from "./db";
 import { readMessage } from "./db/message";
+import { deliveryId } from "./delivery";
 import { fail } from "./errors";
 import { botProfiles } from "./team";
 
@@ -118,14 +122,81 @@ export class Feed {
     readonly integration: Auth["integration"] = "full",
   ) {}
 
+  resetBlocked() {
+    const { db, userId } = this;
+    const blocked = new Set<string>();
+    if (this.integration !== "agent") return blocked;
+    const reports = db
+      .select({ botId: handoffs.fromBotId })
+      .from(handoffs)
+      .where(
+        and(
+          eq(handoffs.userId, userId),
+          eq(handoffs.status, "running"),
+          isNotNull(handoffs.reportTurnId),
+        ),
+      )
+      .all();
+    const runs = db
+      .select({ botId: loops.botId })
+      .from(loops)
+      .where(
+        and(
+          eq(loops.userId, userId),
+          inArray(sql`json_extract(${loops.runJson}, '$.status')`, ["received", "submitted"]),
+        ),
+      )
+      .all();
+    for (const { botId } of [...reports, ...runs]) blocked.add(botId);
+    const pending = db
+      .select({
+        id: workers.id,
+        botId: workers.botId,
+        status: workers.status,
+        space: workers.cohubSpaceId,
+      })
+      .from(workers)
+      .innerJoin(
+        assistants,
+        and(
+          eq(assistants.userId, workers.userId),
+          eq(assistants.cohubSpaceId, workers.cohubSpaceId),
+        ),
+      )
+      .where(and(eq(workers.userId, userId), inArray(workers.status, ["running", "reported"])))
+      .all();
+    for (const { id, botId, status, space } of pending) {
+      if (blocked.has(botId)) continue;
+      // A lost wake receipt leaves a running worker whose retry must use the same destination.
+      if (
+        status === "reported" ||
+        db
+          .select({ key: hookDeliveries.deliveryKey })
+          .from(hookDeliveries)
+          .where(
+            and(
+              eq(hookDeliveries.userId, userId),
+              eq(hookDeliveries.cohubSpaceId, space),
+              sql`${hookDeliveries.deliveryKey} GLOB ${`claim:${deliveryId("worker-report", id)}:*`}`,
+            ),
+          )
+          .get()
+      )
+        blocked.add(botId);
+    }
+    return blocked;
+  }
+
   snapshot(cursor = this.cursor) {
     const { db, userId } = this;
     const viewer = readViewer(db, userId);
+    const resetBlocked = [...this.resetBlocked()];
     const state = WorkbenchSnapshot.parse({
       cursor,
       viewer,
       ...(this.integration === "direct" && { chatOnly: true }),
       ...(this.integration === "agent" && { agent: true }),
+      ...(resetBlocked.length && { resetBlocked }),
       bots: botProfiles(db, userId, this.integration),
       handoffs: db
         .select({
