@@ -6,13 +6,15 @@ In `COBO_INTEGRATION=agent`, each teammate has one current native main session. 
 
 - **Normal use:** append to the same session. Request `compactFirst` if time since the last eligible completion reaches the model’s prompt-cache TTL (fallback: 45 minutes). Skip idle compaction during active work or without a reliable timestamp. Native compaction handles window pressure. Neither age nor cost triggers rotation.
 - **Hard failure:** rotate only on confirmed loss, archival or persistent corruption of the current session, or terminal overflow after compaction. Never rotate on an owner mismatch, a missing turn, a busy response, cancellation, a 403 or a transient error.
-- **Reset context:** `POST /api/bots/:slug/reset-context` with `{}` returns a workbench snapshot without sending a message. It requires the signed-in owner, same origin and existing `x-cobo-allow-agent` consent (`cobo-agent-v2` in this browser). Wait for the selected teammate’s foreground reply, not workers or handoffs. The browser never chooses or receives a native session ID.
+- **Reset context:** `POST /api/bots/:slug/reset-context` with `{}` returns a workbench snapshot without sending a message. It requires the signed-in owner, same origin and existing `x-cobo-allow-agent` consent (`cobo-agent-v2` in this browser). The browser never chooses or receives a native session ID.
+
+Manual reset returns 409 while the selected teammate is replying, processing a live Loop (`received` or `submitted`) or handling a report from a worker or teammate. A worker report with a lost acknowledgment remains protected while its claim is pending. Waiting for a worker to report does not block reset. Before a handoff report arrives, either side can reset. The check applies only to the selected teammate.
 
 ### Native evidence and replay limits
 
 - A new empty session can already have `lastMessageAt`. Verify the owner, workspace and session, no active turn, `lastMessageId: null` and an empty turns index with `hasMore: false`. A session lookup returning 404 with `session not found` is ambiguous until the workspace is independently verified.
 - For overflow, the bound turn must have `status: "failed"` and `summary.finishReason: "failed"`. Both `errorMessage` and `summary.text` must exactly match `Context overflow recovery failed: compaction_no_effect` or `Context overflow recovery failed: compaction_still_over_budget`. For corruption, require consecutive identical failures naming the current session: `Compaction state recovery failed for session <sessionId>`. Never classify user or assistant text, or depend on a synthetic `summary.reason` or `intermediateSummary`.
-- Retry the same logical user message at most once, only after confirming safe rejection and rechecking ownership and effects. A missing or zero tool count proves nothing. If an accepted task overflows and effects are uncertain, keep the original history, rotate without replay and recover on the next request (e.g. “继续”).
+- A hard failure can leave the old session unable to finish in-flight turns. Retry the same logical user message at most once, only after confirming safe rejection and rechecking ownership and effects. A missing or zero tool count proves nothing. If execution is uncertain, preserve history and rotate without replay. Resume on the next request (e.g. “继续”) after checking existing results.
 
 ## What survives rotation
 
@@ -20,7 +22,13 @@ After verifying a fresh idle session in the same workspace, the server switches 
 
 - **Cards and attachments** retain the original message, turn and block. Check their origin even after multiple resets. Answers go to the issuing teammate’s current main. Downloads still require a matching file digest.
 - **Returns:** `handoff_bindings` records the original route. Only the assigned turn may `cobo report`, even after retirement. Only the bound worker can `cobo wake`. Returns wake the current owner once; duplicate callbacks do not deliver again. Retired mains cannot send new user-facing output.
-- **Loops** keep their owner, enabled state and notification identity. File changes and webhooks use the current binding. The server stages and verifies schedule replacements outside SQLite, disabling old jobs first and compensating on failure. Check the latest run separately: a submission to a retired session cannot deliver.
+- **Loops** keep their owner, enabled state and notification identity. If hard recovery retires a session with a `submitted` Loop run, the transaction marks that run `failed` to release its lock without incrementing the failure count. It does not replay the run. Future schedules, file changes and webhooks use the new binding.
+
+### Interrupted schedule changes
+
+Remote schedule changes and SQLite updates cannot commit atomically. The server disables old jobs before staging and verifying replacements, attempts to undo staged changes on failure and cleans up retired jobs after commit. A crash can leave a disabled original, an unbound replacement or a new empty session whose binding never committed.
+
+Before resuming automation, manually compare each scheduled Loop and its current binding with the remote job ID, owner, target session, schedule, time zone and enabled state. Inspect unbound candidates separately. Never delete a job or session based only on timing or a matching schedule.
 
 ## What the model receives
 
