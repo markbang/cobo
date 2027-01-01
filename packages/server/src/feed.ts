@@ -219,7 +219,13 @@ export class Feed {
         .from(artifacts)
         .where(eq(artifacts.userId, userId))
         .all()
-        .map(({ id, botId, path, mime }) => ({ id, botId, name: path.split("/").at(-1), mime })),
+        .map(({ id, botId, path, mime, size }) => ({
+          id,
+          botId,
+          name: path.split("/").at(-1),
+          mime,
+          ...(size !== null && { size }),
+        })),
     });
     return workload(state);
   }

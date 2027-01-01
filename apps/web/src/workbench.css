@@ -436,6 +436,20 @@ nav button:last-child {
   letter-spacing: 0.28em;
   color: var(--accent);
 }
+.external-link {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 0.18em;
+}
+.external-link:hover {
+  text-decoration-thickness: 2px;
+}
+.card-links:not(:empty) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin-block-end: 12px;
+}
 .prose > :first-child {
   margin-block-start: 0;
 }

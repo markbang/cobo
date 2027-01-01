@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  readFileSync,
+  statSync,
+  truncateSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import type { SessionFileRecord } from "@neta-art/cohub";
@@ -10,13 +17,14 @@ import { findUser, registerUser } from "../src/auth/users";
 import { messages } from "../src/db";
 import { serverOptions } from "../src/server";
 import { agentMemoryFixture, type MemoryStep } from "./agent-memory-fixture";
-import { sandbox } from "./parity-cli";
+import { sandbox, type Denial } from "./parity-cli";
 
 export type Step = MemoryStep & {
   opening?: string;
   answer?: string;
   failed?: boolean;
-  file?: { name: string; content: string };
+  file?: { name: string; content: string } | { name: string; zip: true };
+  rejectPrivate?: boolean;
   commands?: string[][];
   hold?: boolean;
   queuedStart?: boolean;
@@ -74,12 +82,15 @@ const running = (id: string) => sessionTurns(id).find((turn) => turn.status === 
 function session(id: string) {
   return { id, spaceId, userUuid, activeTurn: script[0].queuedStart ? undefined : running(id) };
 }
+const rejections: unknown[] = [];
 function commands(turn: Turn) {
   const { token, requests } = cli.issue(userUuid, spaceId, turn.sessionId, turn.id);
   const checks = ["/api/me", root, `/api/sessions/${turn.sessionId}/turns/${turn.id}`];
-  return async (args: string[], denied = false) => {
+  return async (args: string[], denied: Denial = false) => {
     const start = requests.length;
     const result = await cli.run(token, args, denied);
+    if (typeof denied === "object")
+      assert.deepEqual(rejections.shift(), { error: "invalid_request", reason: denied.reason });
     // Ignore concurrent polling of other sessions; owner checks must precede the command itself.
     const verified = requests.slice(start).filter((path) => checks.includes(path));
     assert.deepEqual(verified.slice(0, checks.length), checks);
@@ -138,16 +149,51 @@ async function perform(turn: Turn) {
     await run(["say", step.opening]);
     await gate("continue").promise;
   }
+  if (step.rejectPrivate) {
+    for (const value of [spaceId, turn.sessionId, turn.id]) {
+      await run(["say", `https://example.org/releases/${value}`], { reason: "internal_id", value });
+    }
+    for (const denial of [
+      { reason: "internal_id", value: turn.id },
+      { reason: "infrastructure", value: "cohub spaces ls" },
+      { reason: "infrastructure", value: "cobo artifact" },
+      { reason: "local_path", value: "/workspace/PRIVATE_ARCHIVE.zip" },
+      { reason: "credential", value: "sk-PRIVATE_EXAMPLE_123456" },
+      { reason: "unsafe_content", value: "文件已生成。" },
+    ] as const) {
+      const spec = {
+        version: 1,
+        fallback: denial.value,
+        component: { kind: "options", title: "说明", options: [{ id: "more", label: "更多" }] },
+      };
+      await run(["card", JSON.stringify(spec)], denial);
+    }
+  }
   for (const args of step.commands ?? []) await run(args);
   if (step.mergedTasks) return;
   if (step.hold) await gate("continue").promise;
   if (step.file) {
-    const { name, content } = step.file;
+    const { name } = step.file;
     assert.match(outputDir, /^bots\/cos\/deliverables\/[a-f0-9-]{36}$/);
-    assert.match(name, /^清单\.(csv|md)$/);
     const path = `${outputDir}/${name}`;
+    const target = join(workspace, path);
     mkdirSync(join(workspace, outputDir), { recursive: true });
-    writeFileSync(join(workspace, path), content, { flag: "wx" });
+    if ("zip" in step.file) {
+      // Both fixtures are data-only ZIP containers, not installable applications.
+      assert.match(name, /^试用版 1\.2\.3\.(zip|apk)$/);
+      const sample = join(workspace, "..", "sample.bin");
+      writeFileSync(sample, "sample", { flag: "wx" });
+      truncateSync(sample, 31 * 1024 * 1024);
+      utimesSync(sample, 1e9, 1e9);
+      await Bun.Archive.write(
+        target,
+        { "sample.bin": Bun.file(sample) },
+        { format: "zip", compress: "store" },
+      );
+    } else {
+      assert.match(name, /^清单\.(csv|md)$/);
+      writeFileSync(target, step.file.content, { flag: "wx" });
+    }
     const timestamp = new Date().toISOString();
     files.push({
       path,
@@ -295,7 +341,7 @@ const upstream = Bun.serve({
       const disk = join(workspace, target);
       if (path.endsWith("/stat"))
         return json({ path: target, type: "file", size: statSync(disk).size });
-      return new Response(readFileSync(disk));
+      return new Response(Bun.file(disk));
     }
     const steerPath =
       /^\/api\/spaces\/personal-alice\/sessions\/([^/]+)\/turns\/([^/]+)\/steer$/.exec(path);
@@ -458,7 +504,17 @@ const profile = {
 };
 registerUser(db, profile);
 memory.seed(db, findUser(db, profile)!.userId);
-auth.readPrincipal = async () => ({ ...findUser(db, profile)!, accessToken: "fixture-alice" });
-auth.hasSession = () => true;
-api.reload({ fetch: (await serverOptions(env, () => app)).fetch });
+const cookie = process.env.FIXTURE_SESSION;
+auth.hasSession = (req) => !cookie || req.headers.get("cookie") === cookie;
+auth.readPrincipal = async (req) =>
+  auth.hasSession(req) ? { ...findUser(db, profile)!, accessToken: "fixture-alice" } : null;
+const options = await serverOptions(env, () => app);
+api.reload({
+  async fetch(req, server) {
+    const response = await options.fetch(req, server);
+    if (response.status === 400 && new URL(req.url).pathname.startsWith("/api/internal/cli/"))
+      rejections.push(await response.clone().json());
+    return response;
+  },
+});
 console.log(api.url.origin);

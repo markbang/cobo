@@ -56,6 +56,7 @@ function fixture() {
     me: () => Response.json({ uuid: "alice" }),
     turn: () => Response.json({ session, turn }),
     space: () => Response.json({ id: "personal", userUuid: "alice" }),
+    download: () => new Response(null, { status: 404 }),
   };
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -75,6 +76,8 @@ function fixture() {
       if (path === "/api/me") return api.me();
       if (path === "/api/sessions/chat/turns/turn-1") return api.turn();
       if (path === "/api/spaces/personal") return api.space();
+      if (path === "/api/spaces/personal/fs/download" || path === "/api/spaces/other/fs/download")
+        return api.download();
       return new Response(null, { status: 404 });
     },
   });
@@ -295,6 +298,119 @@ test("space hooks verify workspace ownership; bound hooks require the exact sett
     grant: { ...binding, source: "hook" },
     prompt: task,
   });
+});
+
+const storageUrl = "https://sessions.cohub.live/opaque/spaces/personal/file?signature=private";
+
+function downloadFixture() {
+  const f = fixture();
+  const apiOrigin = f.env.COHUB_BASE_URL;
+  f.env.COHUB_BASE_URL = "https://api.cohub.live";
+  f.api.download = () =>
+    new Response(null, {
+      status: 302,
+      headers: { location: storageUrl, "set-cookie": "private=issuer" },
+    });
+  const received: Request[] = [];
+  const bytes = new Uint8Array([0x50, 0x4b, 3, 4, 0, 255, 128]);
+  const storage = { serve: () => new Response(bytes) };
+  const cdn = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(req) {
+      received.push(req);
+      return storage.serve();
+    },
+  });
+  cleanup.push(() => cdn.stop(true));
+  const localFetch = globalThis.fetch;
+  const requests: string[] = [];
+  const spy = spyOn(globalThis, "fetch").mockImplementation(((url, init) => {
+    const target = new URL(String(url));
+    requests.push(target.href);
+    const origin = target.origin === "https://sessions.cohub.live" ? cdn.url.origin : apiOrigin;
+    if (init?.redirect !== "manual" && init?.redirect !== "error")
+      throw new Error("Unexpected redirect mode");
+    return localFetch(origin + target.pathname + target.search, init);
+  }) as typeof fetch);
+  cleanup.push(() => spy.mockRestore());
+  return { ...f, apiOrigin, bytes, received, requests, storage };
+}
+
+test("verified SDK opens private bytes with a single anonymous storage GET", async () => {
+  const { issue, read, api, bytes, received, requests } = downloadFixture();
+  const auth = await read(issue(), "artifact");
+  const files = auth!.client.space("personal").files;
+  const { response } = await files.open("deliverables/包 1.zip");
+  expect(await response.bytes()).toEqual(bytes);
+  expect(response.url).toBe("");
+  expect(requests.at(-1)).toBe(storageUrl);
+  expect(received).toHaveLength(1);
+  const [storage] = received;
+  expect(storage.method).toBe("GET");
+  for (const name of ["authorization", "cookie", "referer", "origin"])
+    expect(storage.headers.has(name)).toBe(false);
+  api.download = () => new Response("direct");
+  expect(await (await files.open("small.txt")).response.text()).toBe("direct");
+  expect(received).toHaveLength(1);
+});
+
+test("SDK storage response streams before EOF and honors cancellation", async () => {
+  const { issue, read, storage, bytes } = downloadFixture();
+  const auth = await read(issue(), "artifact");
+  const controller = new AbortController();
+  storage.serve = () =>
+    new Response(
+      new ReadableStream({
+        start(stream) {
+          stream.enqueue(bytes);
+        },
+      }),
+    );
+  const { response } = await auth!.client
+    .space("personal")
+    .files.open("large.zip", { signal: controller.signal });
+  const reader = response.body!.getReader();
+  expect((await reader.read()).value).toEqual(bytes);
+  controller.abort();
+  await expect(reader.read()).rejects.toThrow();
+});
+
+test("only the bound production download can follow a signed storage 302, never a chain", async () => {
+  const { issue, read, api, env, apiOrigin, calls, received, requests, storage, trap } =
+    downloadFixture();
+  const auth = await read(issue(), "artifact");
+  const open = () => auth!.client.space("personal").files.open("private.zip");
+  await expect(auth!.client.space("other").files.open("private.zip")).rejects.toThrow();
+  env.COHUB_BASE_URL = apiOrigin;
+  const local = await read(issue(), "artifact");
+  await expect(local!.client.space("personal").files.open("private.zip")).rejects.toThrow();
+  api.turn = () => Response.redirect(storageUrl);
+  await expect(read(issue())).rejects.toThrow("unavailable");
+  expect(received).toHaveLength(0);
+  for (const location of [
+    trap,
+    storageUrl.replace("https:", "http:"),
+    storageUrl.replace(".live", ".live.invalid"),
+    storageUrl.replace(".live", ".live:8443"),
+    storageUrl.replace("sessions", "user:pass@sessions"),
+    storageUrl.split("?")[0],
+    "https://sessions.cohub.live/unrelated?signature=private",
+    "not a URL",
+  ]) {
+    api.download = () => new Response(null, { status: 302, headers: { location } });
+    const before = requests.length;
+    await expect(open()).rejects.toThrow("unavailable");
+    expect(requests.length).toBe(before + 1);
+  }
+  api.download = () => Response.redirect(storageUrl, 307);
+  await expect(open()).rejects.toThrow("unavailable");
+  expect(received).toHaveLength(0);
+  api.download = () => Response.redirect(storageUrl);
+  storage.serve = () => Response.redirect(trap);
+  await expect(open()).rejects.toThrow("unavailable");
+  expect(received).toHaveLength(1);
+  expect(calls).not.toContain("unexpected origin");
 });
 
 test("Cohub failures are redacted and authorization never follows a redirect", async () => {

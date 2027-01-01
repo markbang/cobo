@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { ArtifactOpen, type MessagePart } from "@cobo/protocol";
 import { and, eq, inArray, type SQL } from "drizzle-orm";
-import { artifactHash, verifiedArtifact } from "./artifact-stream";
+import { imageMatches, inspectArtifact, verifiedArtifact } from "./artifact-stream";
 import { deliveryMime } from "./cohub/delivery";
 import { outputFilter } from "./cohub/output";
 import { artifacts, messages } from "./db";
@@ -37,22 +37,6 @@ function previewKind(mime: string) {
   fail("invalid_request");
 }
 
-function imageMatches(mime: string, prefix: Buffer) {
-  const signature = prefix.toString("latin1");
-  switch (mime) {
-    case "image/png":
-      return signature.startsWith("\x89PNG\r\n\x1a\n");
-    case "image/jpeg":
-      return signature.startsWith("\xff\xd8\xff");
-    case "image/gif":
-      return /^GIF8[79]a/.test(signature);
-    case "image/webp":
-      return signature.startsWith("RIFF") && signature.endsWith("WEBP");
-    default:
-      return false;
-  }
-}
-
 export function registerAgentArtifact(
   ctx: Workspace,
   turnId: string,
@@ -74,7 +58,7 @@ export async function registerArtifact(
   if (forBot(ctx, ctx.botId).mainSessionId !== ctx.mainSessionId) fail("forbidden");
   const title = path.split("/").at(-1)!;
   if (!isDeliverablePath(path, ctx.botId) || title.length > 256) fail("invalid_request");
-  const hash = await artifactHash(ctx, path, turnId);
+  const metadata = await inspectArtifact(ctx, path, mime, turnId);
   const id = randomBytes(16).toString("base64url");
   return () => {
     if (ctx.feed.integration === "agent" && registration(ctx, turnId, eq(artifacts.path, path)))
@@ -88,7 +72,7 @@ export async function registerArtifact(
         cohubSpaceId: ctx.space.id,
         path,
         mime,
-        hash,
+        ...metadata,
       })
       .run();
     attach({
@@ -173,6 +157,7 @@ export async function openArtifact(ctx: Workspace, id: string, request: Request,
   const mime = row.mime.toLowerCase();
   const kind = preview ? previewKind(mime) : undefined;
   const limit = preview ? (kind === "image" ? 12 : 2) * 1024 * 1024 : undefined;
+  if (limit !== undefined && row.size !== null && row.size > limit) fail("invalid_request");
   return verifiedArtifact(ctx, row, request, limit, (prefix) => {
     const headers = new Headers({
       "Content-Security-Policy":

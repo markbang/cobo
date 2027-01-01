@@ -3,6 +3,9 @@ import { execFileSync } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
 import { cpSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import type { ContentReason } from "../src/errors";
+
+export type Denial = boolean | { reason: ContentReason; value: string };
 
 export function sandbox(workspace: string, origin: string) {
   assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
@@ -65,7 +68,7 @@ export function sandbox(workspace: string, origin: string) {
       assert.equal(resolved, join(bin, "cobo"));
       assert.match(execFileSync(resolved, ["--help"], options), /cobo say/);
     },
-    async run(token: string, args: string[], denied = false) {
+    async run(token: string, args: string[], denied: Denial = false) {
       const child = Bun.spawn([join(bin, "cobo"), ...args], {
         cwd: workspace,
         env: { ...env, COHUB_EXECUTION_TOKEN: token },
@@ -80,8 +83,16 @@ export function sandbox(workspace: string, origin: string) {
       ]);
       if (denied) {
         assert.notEqual(code, 0);
-        assert.match(JSON.parse(stderr).error, /callback_http_403/);
         assert.equal(stdout, "");
+        const { error } = JSON.parse(stderr);
+        if (denied === true) assert.match(error, /callback_http_403/);
+        else {
+          assert.ok(!stderr.includes(denied.value) && !stderr.includes(token));
+          assert.match(
+            error,
+            new RegExp(`^callback_http_400: ${denied.reason}: (Remove|Rewrite) .+`),
+          );
+        }
         return;
       }
       assert.equal(code, 0, `cobo ${args[0]}: ${stderr}`);

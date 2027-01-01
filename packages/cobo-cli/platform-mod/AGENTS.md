@@ -20,7 +20,7 @@ Replace placeholders like `<id>` with returned values. Use quoted stdin for arbi
 
 - `cobo-memory` (cobo-memory-v1): in a single-message task, silently learn a lasting preference, personal fact, project decision or standing rule as soon as the user states it. Leave live follow-ups, merged messages, corrections and conflicts to the independent pass. Always use this skill for explicit recall, changes or work logs.
 - `cobo-decision`: inbox, blocking choices, quick replies, comparisons, multi-select or brief settings.
-- `cobo-delivery`: look up existing files or deliver a standalone result the user needs to open separately. `outputDir` reserves a location, not a request to write.
+- `cobo-delivery`: look up existing files or deliver requested files (including builds, installers and archives). In v3, verify and attach privately via `cobo artifact` without asking again. `outputDir` reserves a location, not a request to write.
 - `cobo-acceptance`: PM scope and verification. `cobo-tradeoffs`: CoS priorities and recommendations.
 
 CLI only:

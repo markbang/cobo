@@ -135,13 +135,57 @@ test("chat and card replies need no marker; only legacy chat uses the escape pre
   expect(legacy).not.toContain("[file]");
 });
 
-test("standalone delivery reads back before registration; only v2 uses the file marker", () => {
-  const [delivery, rollback] = read(skillPath("cobo-delivery")).split("cobo-delivery-v2");
+test("a public build for the requester goes straight to a private attachment, not a decision", () => {
+  const policy = read(system);
+  expect(policy).toMatch(
+    /`cobo artifact`.*`outputDir`.*打包发我.*privately.*without another confirmation/,
+  );
+  expect(policy).toMatch(/Never use public uploads, platform commands/);
+  expect(policy).toMatch(/explicit approval.*publication.*remote push.*spending.*destructive/);
+  expect(policy).toMatch(/external HTTP\(S\).*UUIDs.*never internal IDs or credentials/);
+  expect(read(skillPath("cobo-decision"))).toMatch(/no reasonable default.*lacks approval/);
+});
+
+test("standalone delivery verifies text and binaries before private registration", () => {
+  const [delivery] = read(skillPath("cobo-delivery")).split("cobo-delivery-v2");
   expect(delivery).toMatch(/`outputDir`.*`write`.*`read`.*`cobo artifact .*`artifactId`/s);
-  expect(delivery).not.toMatch(/\[file\]|tools\/cobo\.ts/);
+  expect(delivery).toMatch(/verify the final bytes.*`cobo artifact '<outputDir>\/<filename>'`/s);
+  expect(delivery).toContain("128 MiB");
+  expect(delivery).not.toMatch(/\[file\]|tools\/cobo\.ts|≤ 2 MiB/);
+  const formats = [
+    "md",
+    "csv",
+    "html",
+    "json",
+    "txt",
+    "apk",
+    "zip",
+    "tar.gz",
+    "tgz",
+    "dmg",
+    "exe",
+    "msi",
+    "deb",
+    "AppImage",
+    "pdf",
+    "png",
+    "jpg",
+    "jpeg",
+    "webp",
+    "gif",
+  ];
+  for (const ext of formats) expect(delivery).toContain(`\`.${ext}\``);
+});
+
+test("only v2 uses the offline check, five text formats and file marker", () => {
+  const rollback = read(skillPath("cobo-delivery"))
+    .split("cobo-delivery-v2")[1]
+    .split("cobo-delivery-v1")[0];
+  expect(rollback).toMatch(/`write`.*exactly one.*2 MiB.*`read`/s);
+  expect(rollback).not.toContain("cobo artifact");
   expect(rollback).toContain("tools/cobo.ts check");
   expect(rollback).toContain("`[file]` alone on one line");
-  const formats = delivery.match(/`\.[a-z]+`/g)?.sort();
+  const formats = rollback.match(/`\.[a-z]+`/g)?.sort();
   expect(formats).toEqual(["`.csv`", "`.html`", "`.json`", "`.md`", "`.txt`"]);
 });
 

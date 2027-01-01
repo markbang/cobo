@@ -2,7 +2,7 @@ import type { DecisionCard, InteractionSpec } from "@cobo/protocol";
 import { Button } from "@cobo/ui";
 import { Check, CircleDashed } from "lucide-react";
 import { Artifact } from "./artifact";
-import { Prose } from "./prose";
+import { CardLinks, InlineText, Prose } from "./prose";
 import { useAction, useCobo } from "./connection";
 import { decisionAt } from "./model";
 import { Comparison, EditableDecision } from "./decision-cards";
@@ -41,13 +41,16 @@ function Options({ choices, decision = false }: { choices: Choices; decision?: b
   );
 }
 
-export function Decision({ card }: { card: DecisionCard }) {
+export function Decision({ card, fallback }: { card: DecisionCard; fallback?: string }) {
   const { t, locale } = useCobo();
   if (card.status !== "pending") {
     return (
       <div className="resolved">
         <Check size={16} />
-        {card.title} · {decisionResult(card, locale)}
+        <span>
+          <InlineText text={card.title} /> · {decisionResult(card, locale)}
+          <CardLinks title={card.title} fallback={fallback} />
+        </span>
       </div>
     );
   }
@@ -57,7 +60,10 @@ export function Decision({ card }: { card: DecisionCard }) {
         <CircleDashed size={15} />
         {t("待拍板", "Decision needed")}
       </div>
-      <h2>{card.title}</h2>
+      <h2>
+        <InlineText text={card.title} />
+      </h2>
+      <CardLinks title={card.title} fallback={fallback} />
       {card.kind === "comparison" ? (
         <Comparison card={card} />
       ) : card.kind === "multi" || card.kind === "brief" ? (
@@ -82,11 +88,15 @@ export function Interaction({
   const { component, fallback } = spec;
   if (component.kind !== "options" && component.kind !== "artifact") {
     const card = decisionAt(snapshot!.decisions, messageId, blockId);
-    if (card && (card.kind ?? "decision") === component.kind) return <Decision card={card} />;
+    if (card && (card.kind ?? "decision") === component.kind)
+      return <Decision card={card} fallback={fallback} />;
   } else if (component.kind === "options") {
     return (
       <section className="choice">
-        <h2>{component.title}</h2>
+        <h2>
+          <InlineText text={component.title} />
+        </h2>
+        <CardLinks title={component.title} fallback={fallback} />
         <Options choices={{ ...component, messageId, blockId }} />
       </section>
     );

@@ -1,16 +1,19 @@
 import { afterEach, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import type { ArtifactOpen, ThreadItem } from "@cobo/protocol";
 import { createCohubClient } from "@neta-art/cohub";
 import { eq } from "drizzle-orm";
 import { createCoboClient } from "../../sdk/src";
 import { isTurnArtifact, openArtifact, registerArtifact, registeredArtifactId } from "./artifacts";
 import { findUser, registerUser } from "./auth/users";
+import { workbenchCommand } from "./cli/workbench";
 import { SdkCohubAdapter } from "./cohub";
 import { artifacts, messages } from "./db";
 import { deliverOnce } from "./delivery";
 import { demoArtifacts } from "./demo-artifacts";
+import { Feed } from "./feed";
 import { createApiRuntime } from "./index";
-import { forBot } from "./team";
+import { agentTask, forBot } from "./team";
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -52,6 +55,251 @@ async function fixture() {
   };
   return { app, request, client, ctx, register };
 }
+
+async function agentFixture() {
+  const base = await fixture();
+  const { db, userId } = base.ctx;
+  const ctx = { ...base.ctx, feed: new Feed(db, userId, "agent") };
+  const { outputDir, text: prompt } = agentTask(ctx, "Package this for me");
+  async function deliver(name: string, ...chunks: Uint8Array[]) {
+    if (chunks.length) {
+      ctx.space.openFile = async () =>
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            for (const chunk of chunks) controller.enqueue(chunk);
+            controller.close();
+          },
+        });
+    }
+    await workbenchCommand(ctx, {
+      action: "artifact",
+      payload: { path: `${outputDir}/${name}` },
+      deliveryKey: crypto.randomUUID(),
+      source: "turn",
+      sessionId: ctx.mainSessionId,
+      turnId: crypto.randomUUID(),
+      prompt,
+    });
+    return card(ctx.feed.snapshot().thread.at(-1)!);
+  }
+  return { ...base, ctx, deliver };
+}
+
+test("agent registration accepts only named formats and matching signatures, even across reads", async () => {
+  const { ctx, deliver, client } = await agentFixture();
+  for (const name of [
+    ".a.zip",
+    "../a.zip",
+    "a/b.zip",
+    "a\\b.zip",
+    "a%2fb.zip",
+    " zip.zip",
+    "a.zip ",
+    "a..zip",
+    "a. zip",
+    "a\r\n.zip",
+    "a\u202e.zip",
+    "con.zip",
+    "a.pdf.exe",
+    "a.bin",
+    "a.svg",
+    "a.gz",
+  ]) {
+    await expect(deliver(name, Buffer.from("PK\x03\x04"))).rejects.toThrow("invalid_request");
+  }
+  const zip = "PK\x03\x04";
+  const ole = "\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1";
+  for (const [suffix, signature] of Object.entries({
+    apk: zip,
+    zip,
+    "TAR.Gz": "\x1f\x8b\x08",
+    tgz: "\x1f\x8b\x08",
+    dmg: "UDIFkoly" + "\0".repeat(508),
+    exe: "MZ",
+    msi: ole,
+    deb: "!<arch>\ndebian-binary",
+    AppImage: "\x7fELF\x02\x01\x01\x00AI\x02",
+    pdf: "%PDF-1.7",
+    doc: ole,
+    xls: ole,
+    ppt: ole,
+    docx: zip,
+    xlsx: zip,
+    pptx: zip,
+    png: "\x89PNG\r\n\x1a\n",
+    jpg: "\xff\xd8\xff",
+    jpeg: "\xff\xd8\xff",
+    gif: "GIF89a",
+    webp: "RIFF1234WEBP",
+  })) {
+    const name = `试用 v2.1.0 (arm64).${suffix}`;
+    await expect(deliver(name, Buffer.from("not binary"))).rejects.toThrow("invalid_request");
+    const bytes = Buffer.from(signature + (suffix === "dmg" ? "" : "\0\xff"), "latin1");
+    const input = await deliver(
+      name,
+      bytes.subarray(0, 1),
+      bytes.subarray(1, 8),
+      bytes.subarray(8),
+    );
+    const file = ctx.feed.snapshot().artifacts.at(-1)!;
+    expect(file).toMatchObject({ name, size: bytes.length });
+    if (file.mime.startsWith("image/")) {
+      const response = await client.previewArtifact(input);
+      expect(response.headers.get("x-cobo-preview")).toBe("image");
+      expect(await response.bytes()).toEqual(new Uint8Array(bytes));
+    } else {
+      await expect(client.previewArtifact(input)).rejects.toMatchObject({ status: 400 });
+    }
+  }
+});
+
+test("a 100 MiB private APK streams only after the full snapshot matches its size and digest", async () => {
+  const { ctx, deliver, client, app } = await agentFixture();
+  const chunk = new Uint8Array(1024 * 1024);
+  const header = Buffer.from("PK\x03\x04");
+  let tail = Buffer.from("end");
+  let chunks = 100;
+  let cancelled = false;
+  ctx.space.openFile = async () => {
+    let index = 0;
+    return new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (index++ === 0) controller.enqueue(header);
+        else if (index <= chunks + 1) controller.enqueue(chunk);
+        else {
+          controller.enqueue(tail);
+          controller.close();
+        }
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+  };
+  const input = await deliver("Demo 2.3.APK");
+  const size = header.length + chunk.length * chunks + tail.length;
+  const expected = createHash("sha256").update(header);
+  for (let i = 0; i < chunks; i++) expected.update(chunk);
+  const hash = expected.update(tail).digest("hex");
+  expect(ctx.db.select().from(artifacts).get()).toMatchObject({
+    hash,
+    size,
+    mime: "application/vnd.android.package-archive",
+  });
+  expect((await app.request(client.artifactUrl(input))).status).toBe(401);
+  await expect(client.previewArtifact(input)).rejects.toMatchObject({ status: 400 });
+  const response = await client.downloadArtifact(input);
+  expect(response.headers.get("content-type")).toBe("application/octet-stream");
+  expect(response.headers.get("content-length")).toBe(String(size));
+  expect(response.headers.get("content-disposition")).toBe(
+    "attachment; filename*=UTF-8''Demo%202.3.APK",
+  );
+  tail = Buffer.from("bad");
+  await expect(client.downloadArtifact(input)).rejects.toMatchObject({ status: 409 });
+  const received = createHash("sha256");
+  for await (const bytes of response.body!) {
+    expect(bytes.length).toBeLessThanOrEqual(64 * 1024);
+    received.update(bytes);
+  }
+  expect(received.digest("hex")).toBe(hash);
+  chunks = 130;
+  await expect(deliver("oversized.apk")).rejects.toThrow("invalid_request");
+  expect(cancelled).toBeTrue();
+  expect(ctx.feed.snapshot().artifacts).toHaveLength(1);
+}, 30_000);
+
+test("aborting agent registration cancels the upstream stream without pinning a partial file", async () => {
+  const { ctx, deliver } = await agentFixture();
+  const abort = new AbortController();
+  ctx.signal = abort.signal;
+  const started = Promise.withResolvers<void>();
+  let cancelled = false;
+  ctx.space.openFile = async () =>
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(Buffer.from("PK\x03\x04"));
+      },
+      pull() {
+        started.resolve();
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+  const result = deliver("package.zip");
+  await started.promise;
+  abort.abort();
+  await expect(result).rejects.toMatchObject({ name: "AbortError" });
+  expect(cancelled).toBeTrue();
+  expect(ctx.feed.snapshot().artifacts).toBeEmpty();
+});
+
+test("agent downloads outgrow preview limits without skipping text checks at chunk boundaries", async () => {
+  const { ctx, deliver, client } = await agentFixture();
+  const large = Buffer.alloc(2 * 1024 * 1024, 97);
+  const utf8 = Buffer.from("中");
+  const input = await deliver("版本.md", large, utf8.subarray(0, 1), utf8.subarray(1));
+  await expect(client.previewArtifact(input)).rejects.toMatchObject({ status: 400 });
+  expect((await (await client.downloadArtifact(input)).text()).endsWith("中")).toBeTrue();
+  ctx.db
+    .update(artifacts)
+    .set({ size: large.length })
+    .where(eq(artifacts.id, input.artifactId))
+    .run();
+  await expect(client.downloadArtifact(input)).rejects.toMatchObject({ status: 409 });
+  const image = await deliver("cover.gif", Buffer.from("GIF89a"), ...Array(6).fill(large));
+  await expect(client.previewArtifact(image)).rejects.toMatchObject({ status: 400 });
+  await (await client.downloadArtifact(image)).body!.cancel();
+  await expect(deliver("invalid.txt", utf8.subarray(0, 1))).rejects.toThrow("invalid_request");
+  for (const [name, start, end] of [
+    ["example.ts", "\ntok", "en=example"],
+    ["index.HTML", "<scr", "ipt>"],
+    ["private.csv", ctx.mainSessionId.slice(0, 8), ctx.mainSessionId.slice(8)],
+    ["command.txt", "cobo ", " ".repeat(256 * 1024) + "say"],
+    ["data.json", '{"data":"\\u00', '2eagents/path"}'],
+  ]) {
+    const prefix = Buffer.alloc(128 * 1024 - Buffer.byteLength(start), 32);
+    await expect(deliver(name, prefix, Buffer.from(start), Buffer.from(end))).rejects.toThrow(
+      "invalid_request",
+    );
+  }
+  const json = await deliver(
+    "data.json",
+    Buffer.from('["'),
+    ...Array(5).fill(large),
+    Buffer.from('"]'),
+  );
+  await expect(client.previewArtifact(json)).rejects.toMatchObject({ status: 400 });
+  expect(ctx.feed.snapshot().artifacts).toHaveLength(3);
+}, 15_000);
+
+test("streamed JSON validates the entire document and checks unescaped keys and values across windows", async () => {
+  const { ctx, deliver, client } = await agentFixture();
+  for (const value of [
+    '{"a":0',
+    "[1,]",
+    "0 1",
+    "[1e]",
+    '"bad\\u00xx"',
+    '{"to\\u006ben":"example"}',
+  ]) {
+    await expect(deliver("invalid.json", Buffer.from(value))).rejects.toThrow("invalid_request");
+  }
+  const start = '["' + "a".repeat(128 * 1024 - 6) + " cob";
+  await expect(
+    deliver("command.json", Buffer.from(start), Buffer.from("\\u00"), Buffer.from('6f say"]')),
+  ).rejects.toThrow("invalid_request");
+  const prefix = Buffer.from(`{"rows":[${'{"value":true},'.repeat(20_000)}`);
+  await expect(
+    deliver("rows.json", prefix, Buffer.from('{"name":"\\u002eag'), Buffer.from('ents/file"}]}')),
+  ).rejects.toThrow("invalid_request");
+  expect(ctx.feed.snapshot().artifacts).toBeEmpty();
+  const chunks = [prefix, Buffer.from('"\\ud83d'), Buffer.from('\\ude00"]}')];
+  const input = await deliver("rows.json", ...chunks);
+  expect(await (await client.downloadArtifact(input)).text()).toBe(
+    Buffer.concat(chunks).toString(),
+  );
+});
 
 for (const locale of ["zh-CN", "en"] as const) {
   test(`offline ${locale} briefing registers real, card-bound files only on demand`, async () => {

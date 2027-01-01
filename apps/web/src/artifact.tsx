@@ -3,6 +3,7 @@ import { Drawer } from "@cobo/ui";
 import {
   ChevronDown,
   Download,
+  File,
   FileCode,
   FileImage,
   FileText,
@@ -19,20 +20,18 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { readPreview, type Preview } from "./artifact-preview";
+import { canPreview, fileLabel, readPreview, type Preview } from "./artifact-preview";
 import { useCobo } from "./connection";
 import { Prose } from "./prose";
 import "./artifact.css";
 
 export const PreviewResized = createContext<() => void>(() => {});
 
-function fileType(mime: string) {
+function fileIcon(mime: string) {
   const type = mime.toLowerCase();
-  if (type === "text/html") return { Icon: PanelsTopLeft, label: "HTML" };
-  if (type === "text/markdown" || type === "text/x-markdown")
-    return { Icon: FileText, label: "Markdown" };
-  const label = type.split("/").at(-1)!.replace(/^x-/, "").toUpperCase();
-  return { Icon: type.startsWith("image/") ? FileImage : FileCode, label };
+  if (type === "text/html") return PanelsTopLeft;
+  if (type === "text/markdown" || type === "text/x-markdown") return FileText;
+  return type.startsWith("image/") ? FileImage : FileCode;
 }
 
 function Unavailable() {
@@ -118,7 +117,7 @@ function Contents({ preview, name }: { preview: Preview | null | undefined; name
   if (!preview) return <Unavailable />;
   switch (preview.kind) {
     case "markdown":
-      return <Prose text={preview.text} />;
+      return <Prose text={preview.text} preview />;
     case "code":
       return (
         <pre>
@@ -157,11 +156,40 @@ export function Artifact({
   }, [expanded, resized]);
   const input: ArtifactOpen = { type: "artifact.open", messageId, blockId, artifactId: file.id };
   const href = api.artifactUrl(input);
-  const content = usePreview(input, open || expanded);
-  const { Icon, label } = fileType(file.mime);
+  const previewable = canPreview(file);
+  const content = usePreview(input, previewable && (open || expanded));
+  const Icon = previewable ? fileIcon(file.mime) : File;
+  const label = fileLabel(file);
+  const info = (
+    <>
+      <Icon size={23} aria-hidden="true" />
+      <span className="artifact-info">
+        <bdi>{file.name}</bdi>
+        <span className="muted">{label}</span>
+      </span>
+    </>
+  );
+  const download = t("下载", "Download");
+  if (!previewable)
+    return (
+      <div className="artifact">
+        <a
+          className="artifact-download"
+          href={href}
+          download
+          aria-label={`${download} ${file.name}`}
+          aria-description={label}
+        >
+          {info}
+          <span>
+            <Download size={17} aria-hidden="true" />
+            {download}
+          </span>
+        </a>
+      </div>
+    );
   const preview = t("预览", "Preview");
   const toggle = expanded ? t("收起", "Hide") : preview;
-  const download = t("下载", "Download");
   const contents = (
     <PreviewBoundary key={href}>
       <Contents preview={content} name={file.name} />
@@ -176,11 +204,7 @@ export function Artifact({
         aria-label={`${inlineOnly ? toggle : t("打开", "Open")} ${file.name}`}
         onClick={() => (inlineOnly ? setExpanded(!expanded) : setOpen(true))}
       >
-        <Icon size={23} aria-hidden="true" />
-        <span className="artifact-info">
-          <bdi>{file.name}</bdi>
-          <span className="muted">{label}</span>
-        </span>
+        {info}
         {inlineOnly && <ChevronDown size={17} aria-hidden="true" />}
       </button>
       {!inlineOnly && (

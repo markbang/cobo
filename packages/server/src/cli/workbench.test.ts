@@ -282,7 +282,7 @@ test("artifact cards register only actual safe bytes at the active output root, 
     path.replace("/cos/", "/pm/"),
     `${outputDir}/../plan.md`,
     `${outputDir}/sessionId.txt`,
-    `${outputDir}/bad.pdf`,
+    `${outputDir}/bad.unknown`,
     `/${path}`,
     `${outputDir}/a/b.md`,
   ]) {
@@ -296,6 +296,7 @@ test("artifact cards register only actual safe bytes at the active output root, 
     ),
   ).rejects.toThrow("forbidden");
   for (const [name, content] of [
+    ["bad.pdf", "Not a PDF"],
     ["x.md", " "],
     ["x.txt", ctx.mainSessionId],
     ["x.csv", "<interaction-json>"],
@@ -314,7 +315,15 @@ test("artifact cards register only actual safe bytes at the active output root, 
   expect(result).toEqual({ artifactId: row.id });
   expect(row.hash).toBe(createHash("sha256").update("# 发布计划").digest("hex"));
   expect(await run("artifact-list")).toEqual({
-    artifacts: [{ id: row.id, botId: "cos", name: "计划.md", mime: "text/markdown" }],
+    artifacts: [
+      {
+        id: row.id,
+        botId: "cos",
+        name: "计划.md",
+        mime: "text/markdown",
+        size: Buffer.byteLength("# 发布计划"),
+      },
+    ],
   });
   await put(path, "Edited");
   await expect(run("artifact", { path })).rejects.toThrow("conflict");

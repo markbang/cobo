@@ -7,6 +7,8 @@ description: "Check pending choices or send a decision, quick replies, compariso
 
 Use `cobo inbox` to check pending decisions. Apply an existing choice rather than asking again. Give advice inline when asked for a recommendation. Ask for missing facts in plain language.
 
+Ask the user to decide only when no reasonable default exists or a risky step lacks approval. A request to build and send a file privately already covers public downloads, local builds and delivery to the requester. Proceed with `cobo-delivery`, not a confirmation card. It does not authorize publishing or sending to others.
+
 For a choice, send **one** `cobo card` with the JSON object, then stop. Adapt one example in the user's language. Use short unique ASCII IDs and plain labels. The Markdown `fallback` must stand alone with the same question, choices and defaults. A card collects input; it neither performs the action nor sets up a loop.
 
 Blocking decision — recommend one with a reason:
