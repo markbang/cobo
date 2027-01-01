@@ -1,4 +1,5 @@
 import { coreMemory } from "../agent-memory";
+import { waitForUserAcceptance } from "../agent-submissions";
 import { acceptedBootstrap } from "../epoch-store";
 import { fail } from "../errors";
 import type { Workspace } from "../service";
@@ -23,6 +24,7 @@ export async function submitMain(
   assignmentId: string,
 ) {
   if (!ctx.space.waitNative) fail("unavailable");
+  await waitForUserAcceptance(ctx);
   await syncRole(ctx);
   const { text, outputDir } = agentTask(ctx, task, coreMemory(ctx));
   // A replay must match the accepted prompt byte-for-byte. Both assignment IDs are server UUIDs.

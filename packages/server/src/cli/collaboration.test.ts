@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
+import { trackSubmission } from "../agent-submissions";
 import { FakeCohubAdapter, type Prompt, type Steering } from "../cohub";
 import {
   assistants,
@@ -14,7 +15,7 @@ import {
   users,
   workers,
 } from "../db";
-import { commitEpoch, needsBootstrap } from "../epoch-store";
+import { acceptedBootstrap, commitEpoch, needsBootstrap } from "../epoch-store";
 import { Feed } from "../feed";
 import { rememberHandoffs, reportRoute } from "../handoffs";
 import type { Workspace } from "../service";
@@ -750,6 +751,24 @@ test("a running worker follows its owner across resets; accepted wakes stay pinn
   space.createWorker = async () => pm.mainSessionId;
   await expect(call(ctx, "spawn", task)).rejects.toThrow("forbidden");
   expect(submissions).toHaveLength(2);
+});
+
+test("a worker wake cannot reuse recovery while the first user prompt is awaiting acceptance", async () => {
+  const { ctx, watched, submissions, settle } = await fixture();
+  await call(ctx, "spawn", task);
+  const owner = await rotate(ctx);
+  const user = trackSubmission(owner, "first", "Continue");
+  const wake = call(owner, "wake", { report: "Ready" }, watched[0]);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  expect(submissions).toHaveLength(1);
+  acceptedBootstrap(owner);
+  user.accepted();
+  await wake;
+  expect(submissions).toHaveLength(2);
+  expect(JSON.parse(submissions[1].text).bootstrap).toBeUndefined();
+  await user.finish();
+  await settle(0, "completed");
+  await settle(1, "completed");
 });
 
 test("a pre-reset observer still closes a worker that exits without a wake", async () => {
