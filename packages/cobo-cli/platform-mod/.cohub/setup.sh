@@ -87,4 +87,17 @@ if (!previous?.bytes.equals(wrapper) || !(previous.mode & 0o100)) {
   mkdirSync(bin, { recursive: true });
   replace(target, previous, wrapper, 0o755);
 }
+
+const guide = `# Shared team conventions
+
+Use the user's project names consistently across handoffs.
+Reserve this file for team conventions and the user's global preferences.
+Keep individual profiles, project state and credentials out of this file.
+Edit this file only on request, never automatically after a turn.
+`;
+try {
+  writeFileSync(join(workspace, "AGENTS.md"), guide, { flag: "wx", mode: 0o600 });
+} catch (error) {
+  if (error.code !== "EEXIST") throw error;
+}
 JS

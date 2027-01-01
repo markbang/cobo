@@ -169,6 +169,45 @@ test("setup installs exact workspace instructions, without rewriting them or an 
   expect(statSync(join(bin, "cobo")).ino).toBe(cli.ino);
 });
 
+test("setup seeds shared conventions once, even when SYSTEM and the CLI are current", () => {
+  const dir = mkdtempSync(join(home, "existing-"));
+  mkdirSync(join(dir, ".agents"));
+  cpSync(join(mod, system), join(dir, system));
+  install(dir);
+  const path = join(dir, "AGENTS.md");
+  const guide = readFileSync(path, "utf8");
+  expect(guide).toContain("# Shared team conventions");
+  expect(guide).toContain("global preferences");
+  expect(readFileSync(join(workspace, "AGENTS.md"), "utf8")).toBe(guide);
+  expect(existsSync(join(dir, "SOUL.md"))).toBeFalse();
+  const before = statSync(path);
+  install(dir);
+  expect(statSync(path).ino).toBe(before.ino);
+  expect(statSync(path).mtimeMs).toBe(before.mtimeMs);
+});
+
+test("setup preserves user AGENTS.md entries without following links", () => {
+  const other = join(home, "outside.md");
+  const missing = join(home, "missing.md");
+  writeFileSync(other, "outside");
+  for (const kind of ["custom", "", "symlink", "dangling", "hardlink", "directory"]) {
+    const dir = mkdtempSync(join(home, "guide-"));
+    const path = join(dir, "AGENTS.md");
+    if (kind === "symlink") symlinkSync(other, path);
+    else if (kind === "dangling") symlinkSync(missing, path);
+    else if (kind === "hardlink") linkSync(other, path);
+    else if (kind === "directory") mkdirSync(path);
+    else writeFileSync(path, kind);
+    const before = lstatSync(path);
+    install(dir);
+    expect(lstatSync(path).ino).toBe(before.ino);
+    expect(lstatSync(path).mtimeMs).toBe(before.mtimeMs);
+    if (kind === "custom" || kind === "") expect(readFileSync(path, "utf8")).toBe(kind);
+    expect(readFileSync(other, "utf8")).toBe("outside");
+    expect(existsSync(missing)).toBeFalse();
+  }
+});
+
 const oldBody = "旧版 Cobo\n";
 const digest = createHash("sha256").update(oldBody).digest("hex");
 const oldSystem = `<!-- Managed by Cobo: system-v1 sha256=${digest} -->\n${oldBody}`;
@@ -203,6 +242,7 @@ test("custom, empty, hand-edited or unrecognized instructions block setup before
     expect(result.exitCode).not.toBe(0);
     expect(result.stderr.toString()).toContain(`Move the existing ${target}`);
     expect(readFileSync(target, "utf8")).toBe(content);
+    expect(existsSync(join(dir, "AGENTS.md"))).toBeFalse();
     expect(existsSync(join(dir, ".local/bin/cobo"))).toBeFalse();
   }
 });
@@ -261,6 +301,7 @@ test("setup leaves unrelated commands and symlinks alone", () => {
     expect(result.exitCode).not.toBe(0);
     expect(result.stderr.toString()).toContain("Move the existing");
     expect(readFileSync(target, "utf8")).toBe(previous);
+    expect(existsSync(join(dir, "AGENTS.md"))).toBeFalse();
     expect(existsSync(join(dir, system))).toBeFalse();
   }
 });
