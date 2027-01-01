@@ -1,6 +1,6 @@
 import type { DecisionCard, InteractionSpec } from "@cobo/protocol";
 import { Button } from "@cobo/ui";
-import { Check, CircleDashed } from "lucide-react";
+import { CalendarClock, Check, CircleHelp, ListChecks, ListFilter, Scale } from "lucide-react";
 import { Artifact } from "./artifact";
 import { CardLinks, InlineText, Prose } from "./prose";
 import { useAction, useCobo } from "./connection";
@@ -11,6 +11,28 @@ import { Work } from "./work";
 
 type Choices = Pick<DecisionCard, "messageId" | "blockId" | "options">;
 
+function ChoiceHeading({ title, kind }: { title: string; kind: DecisionCard["kind"] | "options" }) {
+  const { t } = useCobo();
+  const Icon = {
+    decision: CircleHelp,
+    options: ListFilter,
+    comparison: Scale,
+    multi: ListChecks,
+    brief: CalendarClock,
+  }[kind ?? "decision"];
+  return (
+    <div className="caption">
+      <Icon size={20} aria-hidden="true" />
+      <div>
+        <h2>
+          <InlineText text={title} />
+        </h2>
+        {kind !== "options" && <p className="muted">{t("待拍板", "Decision needed")}</p>}
+      </div>
+    </div>
+  );
+}
+
 function Options({ choices, decision = false }: { choices: Choices; decision?: boolean }) {
   const { interact, run, busy, error } = useAction();
   const { messageId, blockId, options } = choices;
@@ -20,7 +42,7 @@ function Options({ choices, decision = false }: { choices: Choices; decision?: b
         {options.map((option) => (
           <Button
             key={option.id}
-            tone={decision ? "choice" : "soft"}
+            tone="choice"
             disabled={busy}
             onClick={() =>
               run(() =>
@@ -43,11 +65,11 @@ function Options({ choices, decision = false }: { choices: Choices; decision?: b
 }
 
 export function Decision({ card, fallback }: { card: DecisionCard; fallback?: string }) {
-  const { t, locale } = useCobo();
+  const { locale } = useCobo();
   if (card.status !== "pending") {
     return (
       <div className="resolved">
-        <Check size={16} />
+        <Check size={16} aria-hidden="true" />
         <span>
           <InlineText text={card.title} /> · {decisionResult(card, locale)}
           <CardLinks title={card.title} fallback={fallback} />
@@ -57,13 +79,7 @@ export function Decision({ card, fallback }: { card: DecisionCard; fallback?: st
   }
   return (
     <section className="choice decision">
-      <div className="caption">
-        <CircleDashed size={15} />
-        {t("待拍板", "Decision needed")}
-      </div>
-      <h2>
-        <InlineText text={card.title} />
-      </h2>
+      <ChoiceHeading title={card.title} kind={card.kind} />
       <CardLinks title={card.title} fallback={fallback} />
       {card.kind === "comparison" ? (
         <Comparison card={card} />
@@ -95,9 +111,7 @@ export function Interaction({
   } else if (component.kind === "options") {
     return (
       <section className="choice">
-        <h2>
-          <InlineText text={component.title} />
-        </h2>
+        <ChoiceHeading title={component.title} kind="options" />
         <CardLinks title={component.title} fallback={fallback} />
         <Options choices={{ ...component, messageId, blockId }} />
       </section>

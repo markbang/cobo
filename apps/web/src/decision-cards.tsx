@@ -1,6 +1,6 @@
 import type { DecisionCard } from "@cobo/protocol";
 import { Button } from "@cobo/ui";
-import { ArrowRight } from "lucide-react";
+import { ArrowRight, ChevronDown } from "lucide-react";
 import { useCallback, useSyncExternalStore } from "react";
 import { useAction, useCobo } from "./connection";
 import { briefActionLabel } from "./model";
@@ -33,7 +33,7 @@ export function Comparison({ card }: { card: Card<"comparison"> }) {
           >
             <strong className="row">
               {option.label}
-              <ArrowRight size={16} />
+              <ArrowRight size={16} aria-hidden="true" />
             </strong>
             <span>
               <span className="muted">{t("优势", "Benefit")}</span> {option.benefit}
@@ -155,23 +155,33 @@ export function EditableDecision({ card }: { card: Card<"multi" | "brief"> }) {
               onChange={(event) => edit("time", event.target.value)}
             />
           </label>
-          {card.parameters.map((field) => (
-            <label key={field.id}>
-              {field.label}
-              <select
-                name={`field:${field.id}`}
-                disabled={busy}
-                value={fields?.get(`field:${field.id}`) ?? field.optionId}
-                onChange={(event) => edit(event.target.name, event.target.value)}
-              >
-                {field.options.map((option) => (
-                  <option key={option.id} value={option.id}>
-                    {option.label}
-                  </option>
-                ))}
-              </select>
-            </label>
-          ))}
+          {card.parameters.map((field) => {
+            const name = `field:${field.id}`;
+            const value = fields?.get(name) ?? field.optionId;
+            return (
+              <label key={field.id}>
+                {field.label}
+                <span className="brief-select">
+                  <select
+                    name={name}
+                    disabled={busy}
+                    value={value}
+                    onChange={(event) => edit(name, event.target.value)}
+                  >
+                    {field.options.map((option) => (
+                      <option key={option.id} value={option.id}>
+                        {option.label}
+                      </option>
+                    ))}
+                  </select>
+                  <span aria-hidden="true">
+                    {field.options.find((option) => option.id === value)?.label}
+                    <ChevronDown size={16} />
+                  </span>
+                </span>
+              </label>
+            );
+          })}
         </div>
       )}
       <div className="actions">
@@ -181,9 +191,7 @@ export function EditableDecision({ card }: { card: Card<"multi" | "brief"> }) {
             : briefActionLabel(card, locale)}
         </Button>
         {card.kind === "multi" && (
-          <span className="muted">
-            {empty ? t("可多选", "Choose one or more") : t(`已选 ${count} 项`, `${count} selected`)}
-          </span>
+          <span className="muted">{t(`已选 ${count} 项`, `${count} selected`)}</span>
         )}
       </div>
       {error}

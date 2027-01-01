@@ -510,27 +510,67 @@ nav button:last-child {
 .prose pre code {
   padding: 0;
 }
-.choice h2 {
-  margin-block-end: 14px;
+.choice {
+  display: grid;
+  gap: 10px;
+  inline-size: min(100%, 36rem);
+  padding: 12px;
+  border-radius: var(--panel-radius);
+  background: var(--soft);
+  line-height: 1.45;
+}
+.choice .card-links:not(:empty) {
+  margin: 0;
+  font-size: 0.875rem;
+}
+.choice .card-links:empty {
+  display: none;
+}
+.choice .actions > button {
+  --radius: var(--panel-radius);
+  flex: 1 1 auto;
+  padding-block: 8px;
+  white-space: pre-wrap;
+}
+.choice .actions > button:disabled {
+  --accent: var(--muted);
+  --on-accent: var(--paper);
 }
 .decision {
-  padding: 20px;
-  border-radius: var(--panel-radius);
   background: var(--tint);
 }
-.caption,
-.resolved {
+.caption {
   display: flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 0.875rem;
+  align-items: start;
+  gap: 8px;
+}
+.caption > svg {
+  box-sizing: content-box;
+  padding: 10px;
+  background: var(--surface);
+  border-radius: var(--radius);
   color: var(--accent);
 }
-.caption {
-  margin-block-end: 10px;
+.caption > div {
+  flex: 1;
+  align-self: center;
+}
+.caption h2 {
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+.caption p {
+  margin-block-start: 2px;
 }
 .resolved {
+  display: flex;
+  align-items: start;
+  gap: 7px;
+  font-size: 0.875rem;
   color: var(--sage);
+}
+.resolved > svg {
+  margin-block-start: 0.25em;
 }
 .file {
   justify-self: start;
@@ -705,9 +745,6 @@ dialog textarea {
   }
   .messages {
     padding: 14px 14px 18px;
-  }
-  .decision {
-    padding: 16px;
   }
   dialog {
     margin-block-start: auto;
