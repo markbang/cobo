@@ -4,8 +4,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import { FakeCohubAdapter, type Prompt, type Steering } from "../cohub";
-import { assistants, bots, handoffs, openDatabase, userPreferences, users, workers } from "../db";
+import {
+  assistants,
+  bots,
+  handoffBindings,
+  handoffs,
+  openDatabase,
+  userPreferences,
+  users,
+  workers,
+} from "../db";
+import { commitEpoch, needsBootstrap } from "../epoch-store";
 import { Feed } from "../feed";
+import { rememberHandoffs, reportRoute } from "../handoffs";
 import type { Workspace } from "../service";
 import { forBot } from "../team";
 import { collaborationCommand, resumeCollaboration, workerOwner } from "./collaboration";
@@ -99,6 +110,15 @@ async function fixture(path = ":memory:") {
     await jobs[index];
   }
   return { ctx, pm: forBot(ctx, "pm"), submissions, corrections, settle, db, space, watched };
+}
+
+async function rotate(ctx: Workspace) {
+  const nextId = await ctx.space.createSession("main");
+  ctx.db.transaction(() => {
+    rememberHandoffs(ctx);
+    commitEpoch(ctx, nextId);
+  });
+  return forBot(ctx, ctx.botId);
 }
 
 function call(
@@ -229,11 +249,12 @@ test("native handoff steers just the active target, pins its CLI artifact and pe
   expect(await call(ctx, "tell", assignment, { deliveryKey: "new" })).toEqual(ref);
   expect(submissions).toHaveLength(1);
   expect(submissions[0]).toMatchObject({ native: true, sessionId: pm.mainSessionId });
-  const { outputDir, task: prompt, memory } = JSON.parse(submissions[0].text);
+  const { outputDir, task: prompt, preferences, memory } = JSON.parse(submissions[0].text);
   expect(outputDir).toStartWith("bots/pm/deliverables/");
   expect(prompt).toContain(assignment.context);
   expect(JSON.parse(prompt.split("\n").at(-1))).toMatchObject({ handoffId, depth: 1 });
-  expect(memory).toEqual({ shared: ["UTC"], personal: ["Short specs"] });
+  expect(memory).toBeUndefined();
+  expect(preferences).toEqual({ shared: ["UTC"], personal: ["Short specs"] });
   expect(ctx.feed.snapshot().handoffs).toMatchObject([{ status: "running" }]);
   const steering = { handoffId, text: "Stop after outlining" };
   await expect(call(pm, "steer", steering)).rejects.toThrow("forbidden");
@@ -283,7 +304,7 @@ test("native handoff steers just the active target, pins its CLI artifact and pe
   expect(submissions[1].text).toContain(artifactIds[0]);
   expect(submissions[1].text).not.toContain(assignment.context);
   const summary = JSON.parse(submissions[1].text);
-  expect(summary.memory.personal).toEqual(["English"]);
+  expect(summary.preferences.personal).toEqual(["English"]);
   expect(checkOwnerTask(summary.task, "report", data.report)).toMatchObject({
     handoffId,
     depth: 1,
@@ -587,6 +608,125 @@ test("lost receipts reuse the same worker and downstream IDs, and parent failure
     notifications: [],
     handoffs: [{ status: "failed", report: "Done" }],
   });
+});
+
+test("an original assignee can report registered files after both ends reset, but cannot delegate or impersonate a different turn", async () => {
+  const { ctx, pm, db, space, submissions, settle, corrections } = await fixture();
+  await call(ctx, "tell", assignment);
+  const { id: handoffId, targetTurnId } = db.select().from(handoffs).get()!;
+  const turnId = targetTurnId!;
+  const path = `${JSON.parse(submissions[0].text).outputDir}/notes.md`;
+  await space.files.write({ path, content: "Evidence", encoding: "utf-8" });
+  await workbenchCommand(pm, {
+    action: "artifact",
+    payload: { path },
+    deliveryKey: "file",
+    sessionId: pm.mainSessionId,
+    turnId,
+    source: "turn",
+    prompt: submissions[0].text,
+  });
+  const artifactIds = [ctx.feed.snapshot().artifacts[0].id];
+  const data = { handoffId, report: "Reviewed", artifactIds };
+  const other = await rotate(pm);
+  const current = await rotate(other);
+  const owner = await rotate(ctx);
+  await call(owner, "steer", { handoffId, text: "Wrap up" });
+  expect(corrections).toMatchObject([{ sessionId: pm.mainSessionId, turnId }]);
+  for (const sessionId of [
+    current.mainSessionId,
+    other.mainSessionId,
+    ctx.mainSessionId,
+    pm.memorySessionId!,
+  ]) {
+    expect(() => reportRoute(owner, sessionId, turnId, handoffId)).toThrow("forbidden");
+  }
+  expect(() => reportRoute(owner, pm.mainSessionId, "not-target", handoffId)).toThrow("forbidden");
+  const { assignee } = reportRoute(owner, pm.mainSessionId, turnId, handoffId);
+  await expect(call(assignee, "spawn", task, { turnId })).rejects.toThrow("forbidden");
+  await expect(call(current, "report", data, { turnId })).rejects.toThrow("forbidden");
+  await expect(
+    call(assignee, "report", { ...data, artifactIds: ["foreign"] }, { turnId }),
+  ).rejects.toThrow("forbidden");
+  await call(assignee, "report", data, { turnId });
+  expect(submissions[1].sessionId).toBe(owner.mainSessionId);
+  expect(JSON.parse(submissions[1].text).bootstrap).toBeDefined();
+  expect(needsBootstrap(owner)).toBeFalse();
+  expect(needsBootstrap(current)).toBeTrue();
+  const latest = await rotate(owner);
+  const replay = reportRoute(latest, pm.mainSessionId, turnId, handoffId);
+  await call(replay.assignee, "report", data, { turnId, deliveryKey: "replay" });
+  expect(submissions).toHaveLength(2);
+  expect(needsBootstrap(latest)).toBeTrue();
+  await settle(0, "completed");
+  await settle(1, "completed");
+  expect(ctx.feed.snapshot().handoffs).toMatchObject([{ status: "completed", artifactIds }]);
+  db.update(handoffBindings).set({ toSessionId: current.mainSessionId }).run();
+  expect(() => reportRoute(latest, current.mainSessionId, turnId, handoffId)).toThrow("forbidden");
+});
+
+test("legacy pending routes reattach to the original assignee and then to the actual synthesis, not whichever sessions are current", async () => {
+  const { ctx, pm, db, watched, submissions, settle } = await fixture();
+  const stop = new AbortController();
+  await call({ ...ctx, signal: stop.signal }, "tell", assignment);
+  const { id: handoffId, targetTurnId } = db.select().from(handoffs).get()!;
+  db.delete(handoffBindings).run();
+  await rotate(pm);
+  const owner = await rotate(ctx);
+  stop.abort();
+  await settle(0, "error");
+  const second = new AbortController();
+  const restarted = { ...owner, signal: second.signal, feed: new Feed(db, ctx.userId, "agent") };
+  resumeCollaboration(restarted);
+  expect(watched[1]).toEqual(watched[0]);
+  const { assignee } = reportRoute(restarted, pm.mainSessionId, targetTurnId!, handoffId);
+  await call(assignee, "report", { handoffId, report: "Done" }, { turnId: targetTurnId! });
+  const latest = await rotate(owner);
+  second.abort();
+  await settle(1, "error");
+  await settle(2, "error");
+  resumeCollaboration(latest);
+  expect(watched[3]).toEqual(watched[2]);
+  expect(watched[3].sessionId).toBe(owner.mainSessionId);
+  await settle(3, "completed");
+  expect(submissions).toHaveLength(2);
+  expect(latest.feed.snapshot().handoffs).toMatchObject([{ status: "completed", report: "Done" }]);
+});
+
+test("a running worker follows its owner across resets; accepted wakes stay pinned on restart", async () => {
+  const { ctx, pm, db, space, watched, submissions, settle } = await fixture();
+  const ref = await call(pm, "spawn", task);
+  const worker = watched[0];
+  const current = await rotate(await rotate(pm));
+  const data = { report: "Ready" };
+  await expect(call(pm, "wake", data, worker)).rejects.toThrow("forbidden");
+  await expect(call(current, "wake", data, { ...worker, turnId: "wrong" })).rejects.toThrow(
+    "forbidden",
+  );
+  const stop = new AbortController();
+  await call({ ...current, signal: stop.signal }, "wake", data, worker);
+  expect(submissions[1].sessionId).toBe(current.mainSessionId);
+  expect(JSON.parse(submissions[1].text).bootstrap).toBeDefined();
+  const latest = await rotate(current);
+  stop.abort();
+  await settle(0, "failed");
+  await settle(1, "error");
+  const restarted = { ...ctx, feed: new Feed(db, ctx.userId, "agent") };
+  resumeCollaboration(restarted);
+  expect(watched[2]).toEqual(watched[1]);
+  await settle(2, "completed");
+  expect(await call(latest, "worker-get", { ...ref })).toMatchObject({ status: "completed" });
+  space.createWorker = async () => pm.mainSessionId;
+  await expect(call(ctx, "spawn", task)).rejects.toThrow("forbidden");
+  expect(submissions).toHaveLength(2);
+});
+
+test("a pre-reset observer still closes a worker that exits without a wake", async () => {
+  const { ctx, settle } = await fixture();
+  const ref = await call(ctx, "spawn", task);
+  const current = await rotate(ctx);
+  await settle(0, "completed");
+  expect(await call(current, "worker-get", { ...ref })).toMatchObject({ status: "failed" });
 });
 
 test("rebound sessions, hooks, memory and forged worker aliases cannot redirect tasks", async () => {

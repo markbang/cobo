@@ -1,7 +1,8 @@
 import { coreMemory } from "../agent-memory";
+import { acceptedBootstrap } from "../epoch-store";
 import { fail } from "../errors";
 import type { Workspace } from "../service";
-import { agentTask } from "../team";
+import { agentTask, syncRole } from "../team";
 
 export function ownerReportTask(kind: "worker-report" | "report", result: object) {
   const data = JSON.stringify(result).replace(
@@ -22,6 +23,7 @@ export async function submitMain(
   assignmentId: string,
 ) {
   if (!ctx.space.waitNative) fail("unavailable");
+  await syncRole(ctx);
   const { text, outputDir } = agentTask(ctx, task, coreMemory(ctx));
   // A replay must match the accepted prompt byte-for-byte. Both assignment IDs are server UUIDs.
   const directory = `bots/${ctx.botId}/deliverables/${assignmentId}`;
@@ -32,6 +34,7 @@ export async function submitMain(
     clientMessageId,
   });
   if (!id?.trim()) fail("unavailable");
+  acceptedBootstrap(ctx);
   return id;
 }
 

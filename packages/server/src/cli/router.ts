@@ -5,6 +5,7 @@ import { readAgentExecution } from "../auth/agent-execution";
 import { hookDeliveries } from "../db";
 import { bindReceipt, deliveryId } from "../delivery";
 import { body, fail } from "../errors";
+import { reportRoute } from "../handoffs";
 import type { Environment, Service, Workspace } from "../service";
 import { botForSession, forBot } from "../team";
 import { automationCommand, authorizeLoopTurn } from "./automation";
@@ -71,7 +72,10 @@ function authorized(ctx: Workspace, call: CliCall) {
   }
   if (!sessionId || !turnId || action.startsWith("hook-")) fail("forbidden");
   if (action === "wake") return forBot(ctx, workerOwner(ctx, sessionId, turnId));
-  const bot = botForSession(ctx, sessionId);
+  const bot =
+    action === "report"
+      ? reportRoute(ctx, sessionId, turnId, payload.handoffId).assignee
+      : botForSession(ctx, sessionId);
   if (bot.mainSessionId !== sessionId || !bot.memorySessionId) fail("forbidden");
   authorizeLoopTurn(bot, call);
   return bot;
