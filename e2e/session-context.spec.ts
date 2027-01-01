@@ -7,13 +7,26 @@ import { agentTest } from "./parity";
 
 test.use({ viewport: { width: 1440, height: 900 }, locale: "zh-CN" });
 
-const settings = (page: Page) => page.getByRole("button", { name: /^(设置|Settings)$/ });
+async function openSettings(page: Page) {
+  if (await page.locator(".switch-member").isVisible())
+    await page.locator(".switch-member").click();
+  await page.getByRole("button", { name: /^(设置|Settings)$/ }).click();
+}
 const resetButton = (page: Page) =>
   page.getByRole("button", { name: /^(重置上下文|Reset context)$/ });
 const messages = (page: Page) => page.locator(".messages article.assistant .prose");
 
+const explanation =
+  /保留聊天记录|Keeps chat history|成员共用你的工作区|Teammates share your workspace/;
+
 async function reset(page: Page, before: WorkbenchSnapshot, slug = "cos") {
-  await settings(page).click();
+  await openSettings(page);
+  await confirmReset(page, before, slug);
+}
+
+async function confirmReset(page: Page, before: WorkbenchSnapshot, slug: string) {
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).not.toContainText(explanation);
   const sent = page.waitForResponse(`${new URL(page.url()).origin}/api/bots/${slug}/reset-context`);
   await resetButton(page).click();
   const response = await sent;
@@ -27,12 +40,123 @@ async function reset(page: Page, before: WorkbenchSnapshot, slug = "cos") {
   expect(after.handoffs).toEqual(before.handoffs);
   expect(after.memory).toEqual(before.memory);
   expect(JSON.stringify(after)).not.toMatch(/(?:space|session|turn|epoch)Id|PRIVATE_|\.cohub/i);
-  const dialog = page.getByRole("dialog");
-  await expect(dialog.getByRole("status")).toHaveText(/^(上下文已重置。|Context reset\.)$/);
+  await expect(dialog.locator(".panel-context").getByRole("status")).toHaveText(
+    /^(上下文已重置。|Context reset\.)$/,
+  );
   await dialog.getByRole("button", { name: /^(关闭|Close)$/ }).click();
 }
 
 const preference = "周报用短句";
+const day = { task: "周报哪天发？", answer: "周五。" };
+const hour = {
+  task: "换成英文，几点发？",
+  commands: [["preferences", "set", JSON.stringify({ locale: "en" })]],
+  answer: "At noon.",
+};
+const style = {
+  task: "How should I write it?",
+  answer: "Use short sentences.",
+  rotated: true,
+  core: { shared: [], personal: [preference] },
+};
+agentTest(
+  "execution consent gates teammate context, persists across reload and requires approval again after revoke",
+  [day, hour, style],
+  async ({ page, send, settled, snapshot, reload, trace }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    const key = `cobo-agent-v2:${(await snapshot()).viewer.id}`;
+    const consent = () => page.evaluate((name) => localStorage.getItem(name), key);
+    const dialog = page.getByRole("dialog");
+    const close = () => dialog.getByRole("button", { name: /^(关闭|Close)$/ }).click();
+    const details = () =>
+      page.getByRole("button", { name: /^(成员详情|Teammate details) · CoS$/ }).click();
+    const context = dialog.getByRole("radio", { name: /^(上下文|Context)$/ });
+    const field = page.getByRole("textbox", { name: /^(消息|Message)$/ });
+    const posts: string[] = [];
+    page.on("request", (request) => {
+      if (request.method() === "POST") posts.push(new URL(request.url()).pathname);
+    });
+    async function checkAccess(granted: boolean) {
+      await expect(page.locator(".compose-area")).toHaveText(await field.inputValue());
+      await expect(page.getByRole("main")).not.toContainText(
+        /已授权|首次执行前|Teammates can run commands|allow command and file access/,
+      );
+      expect(await consent()).toBe(granted ? "yes" : null);
+      await details();
+      await expect(dialog).toBeVisible();
+      await expect(context).toHaveCount(granted ? 1 : 0);
+      await expect(resetButton(page)).toHaveCount(0);
+      await close();
+    }
+    async function decline(task: string, prompt: RegExp) {
+      const before = [...posts];
+      await field.fill(task);
+      const declined = page.waitForEvent("dialog");
+      page.once("dialog", (confirmation) => confirmation.dismiss());
+      await page.getByRole("button", { name: /^(发送|Send)$/ }).click();
+      const confirmation = await declined;
+      expect(confirmation.type()).toBe("confirm");
+      expect(confirmation.message()).toMatch(prompt);
+      await expect(field).toHaveValue(task);
+      await checkAccess(false);
+      expect(posts).toEqual(before);
+    }
+
+    await checkAccess(false);
+    await decline(day.task, /^允许所有成员在你的专属工作区执行命令/);
+    expect((await snapshot()).thread).toEqual([]);
+    const firstPrompt = page.waitForEvent("dialog");
+    await settled(await send(day.task));
+    expect((await firstPrompt).message()).toMatch(/^允许所有成员/);
+    await checkAccess(true);
+    await reload();
+    await checkAccess(true);
+    await settled(await send(hour.task));
+    await expect(messages(page)).toHaveText([day.answer, hour.answer]);
+    await checkAccess(true);
+    await details();
+    const memory = dialog.getByRole("radio", { name: "Memory" });
+    await expect(memory).toBeChecked();
+    await expect(dialog.locator(".panel-notes .empty")).toHaveText("No memories yet");
+    await dialog.getByRole("button", { name: "Add memory" }).click();
+    const note = dialog.getByRole("textbox", { name: "Add memory" });
+    await expect(note).toHaveAccessibleDescription(/Don’t save passwords/);
+    await note.fill(preference);
+    await dialog.getByRole("button", { name: "Save" }).click();
+    await expect(dialog.getByRole("article")).toHaveText(new RegExp(preference));
+    await context.check();
+    await expect(dialog.getByRole("article")).toHaveCount(0);
+    await expect(resetButton(page)).toHaveAccessibleDescription("CoS");
+    await memory.check();
+    await expect(dialog.locator(".note")).toHaveText(preference);
+    await context.check();
+    const saved = await snapshot();
+    expect(saved.memory).toMatchObject([{ botId: "cos", text: preference }]);
+    await confirmReset(page, saved, "cos");
+    await reload();
+    await expect(messages(page)).toHaveText([day.answer, hour.answer]);
+    await openSettings(page);
+    await dialog.getByRole("button", { name: "Revoke task access in this browser" }).click();
+    await expect(resetButton(page)).toHaveCount(0);
+    await expect(dialog.getByRole("button", { name: /Revoke/ })).toHaveCount(0);
+    await close();
+    await decline(style.task, /^Allow all teammates to run commands/);
+    await expect(messages(page)).toHaveText([day.answer, hour.answer]);
+    page.once("dialog", (confirmation) => confirmation.accept());
+    const renewed = page.waitForEvent("dialog");
+    const before = await settled(await send(style.task));
+    expect((await renewed).message()).toMatch(/^Allow all teammates to run commands/);
+    expect(before.thread).toHaveLength(6);
+    expect(before.thread.slice(0, 4)).toEqual(saved.thread);
+    expect(before.memory).toEqual(saved.memory);
+    const prompts = await trace();
+    expect(prompts).toHaveLength(3);
+    expect(prompts[1].sessionId).toBe(prompts[0].sessionId);
+    expect(prompts[2].sessionId).not.toBe(prompts[1].sessionId);
+    await checkAccess(true);
+  },
+);
+
 const memoryQuery = ["memory", "search", "短句", "--scope", "shared", "--limit", "1"];
 const first = "## 安卓\n下一步：复测弱网重试\n";
 const both = `${first}\n## 周报\n下一步：校对标题\n`;
@@ -292,11 +416,11 @@ agentTest(
   "current teammate reset waits for the reply and fits both locales, themes and screen sizes",
   [ongoing],
   async ({ page, send, settled, advance }) => {
-    await settings(page).click();
+    await openSettings(page);
     await expect(resetButton(page)).toHaveCount(0);
     await page.getByRole("button", { name: "关闭", exact: true }).click();
     const id = await send(ongoing.task);
-    await settings(page).click();
+    await openSettings(page);
     await expect(resetButton(page)).toBeDisabled();
     advance("continue");
     const before = await settled(id);
@@ -319,6 +443,7 @@ agentTest(
           await page.setViewportSize(viewport);
           await expect(button).toBeInViewport({ ratio: 1 });
           await expect(dialog).not.toContainText(/\b(session|space|turn|epoch)\b/i);
+          await expect(dialog).not.toContainText(explanation);
           expect(
             await page.evaluate(() => {
               const { scrollWidth, clientWidth } = document.documentElement;

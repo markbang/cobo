@@ -1,12 +1,23 @@
 import { BotAvatar, Button, CoboMark, Drawer } from "@cobo/ui";
-import { ChevronDown, PanelLeftClose, PanelLeftOpen, Plus, SlidersHorizontal } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import {
+  BookOpen,
+  Menu,
+  MessagesSquare,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Pencil,
+  Plus,
+  SlidersHorizontal,
+} from "lucide-react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { BotEditor } from "./bot-editor";
 import { useCobo } from "./connection";
+import { ResetContext } from "./feed";
+import { Notes } from "./memory";
 import { statusLabel, type Member } from "./team-model";
 import "./team.css";
 
-type Panel = "switch" | "create" | "edit";
+type Panel = "switch" | "details" | "create" | "edit";
 
 function Roster({ open, close }: { open: (panel: Panel) => void; close: () => void }) {
   const { team, botId, selectBot, locale, snapshot, t } = useCobo();
@@ -19,7 +30,7 @@ function Roster({ open, close }: { open: (panel: Panel) => void; close: () => vo
     <div className="roster" role="group" aria-label={t("团队", "Team")}>
       {team.map((bot) => {
         const idle = bot.status === "done";
-        const status = idle && snapshot!.agent ? t("空闲", "Idle") : statusLabel(bot, locale);
+        const status = statusLabel(bot, locale);
         const subtitle = idle ? (snapshot!.agent ? `${status} · ${bot.role}` : bot.role) : status;
         const count = bot.pendingCount;
         const description = [
@@ -143,6 +154,76 @@ function Rail({ children }: { children: ReactNode }) {
   );
 }
 
+function Details({ bot, edit }: { bot: Member; edit?: () => void }) {
+  const { snapshot, locale, agentAllowed, t, botId } = useCobo();
+  const name = useId();
+  const [context, setContext] = useState(false);
+  const canReset = !!snapshot!.agent && agentAllowed && !snapshot!.chatOnly;
+  const editLabel = t(`编辑 ${bot.name}`, `Edit ${bot.name}`);
+  const memory = t("记忆", "Memory");
+  return (
+    <>
+      <div className="member-summary">
+        <div className="member-photo">
+          <BotAvatar preset={bot.avatar} size={84} />
+          {edit && (
+            <button type="button" aria-label={editLabel} title={editLabel} onClick={edit}>
+              <Pencil size={16} />
+            </button>
+          )}
+        </div>
+        <h2>{bot.name}</h2>
+        <div className={`status ${bot.status}`} role="status">
+          {statusLabel(bot, locale)}
+          <span title={bot.role}>{bot.role}</span>
+        </div>
+      </div>
+      {!snapshot!.chatOnly && (
+        <>
+          {canReset && (
+            <div
+              className="panel-scope"
+              role="radiogroup"
+              aria-label={t("成员面板", "Teammate panels")}
+            >
+              <label>
+                <input
+                  type="radio"
+                  name={name}
+                  checked={!context}
+                  onChange={() => setContext(false)}
+                />
+                <BookOpen size={18} aria-hidden="true" />
+                {memory}
+              </label>
+              <label>
+                <input
+                  type="radio"
+                  name={name}
+                  checked={context}
+                  onChange={() => setContext(true)}
+                />
+                <MessagesSquare size={18} aria-hidden="true" />
+                {t("上下文", "Context")}
+              </label>
+            </div>
+          )}
+          <Notes
+            botId={botId}
+            hidden={canReset && context}
+            heading={canReset ? undefined : memory}
+          />
+          {canReset && (
+            <div hidden={!context}>
+              <ResetContext key={botId} />
+            </div>
+          )}
+        </>
+      )}
+    </>
+  );
+}
+
 export function Team({ bot, children }: { bot: Member; children: ReactNode }) {
   const { snapshot, t, locale } = useCobo();
   const [panel, setPanel] = useState<Panel | null>(null);
@@ -150,6 +231,7 @@ export function Team({ bot, children }: { bot: Member; children: ReactNode }) {
   const profile = snapshot!.bots?.find((item) => item.slug === bot.slug);
   const title = {
     switch: t("团队", "Team"),
+    details: t("成员详情", "Teammate details"),
     create: t("新建成员", "New teammate"),
     edit: t(`编辑 ${bot.name}`, `Edit ${bot.name}`),
   };
@@ -158,24 +240,34 @@ export function Team({ bot, children }: { bot: Member; children: ReactNode }) {
     <>
       <Rail>{roster}</Rail>
       <header className="mast">
-        <BrandMark />
+        <button
+          className="switch-member"
+          type="button"
+          aria-haspopup="dialog"
+          aria-expanded={panel === "switch"}
+          aria-label={t(`切换成员，当前 ${bot.name}`, `Switch teammate, current: ${bot.name}`)}
+          onClick={() => setPanel("switch")}
+        >
+          <Menu size={21} />
+        </button>
         <div className="identity">
-          <BotAvatar preset={bot.avatar} size={36} />
           <div className="current">
-            <h1 title={bot.name}>{bot.name}</h1>
+            <h1 aria-label={bot.name}>
+              <button
+                type="button"
+                aria-haspopup="dialog"
+                aria-label={`${title.details} · ${bot.name}`}
+                title={bot.name}
+                onClick={() => setPanel("details")}
+              >
+                <BotAvatar preset={bot.avatar} size={40} />
+                <bdi>{bot.name}</bdi>
+              </button>
+            </h1>
             <span role="status" className={`status ${bot.status}`}>
               {statusLabel(bot, locale)}
             </span>
           </div>
-          <button
-            className="switch-member"
-            type="button"
-            aria-haspopup="dialog"
-            aria-label={t(`切换成员，当前 ${bot.name}`, `Switch teammate, current: ${bot.name}`)}
-            onClick={() => setPanel("switch")}
-          >
-            <ChevronDown size={15} />
-          </button>
           {profile && (
             <div className="edit-member">
               <Button
@@ -190,9 +282,13 @@ export function Team({ bot, children }: { bot: Member; children: ReactNode }) {
             </div>
           )}
         </div>
+        <BrandMark />
         {children}
       </header>
       <Drawer
+        className={
+          panel === "switch" ? "team-menu" : panel === "details" ? "member-details" : undefined
+        }
         title={title[panel ?? "switch"]}
         closeLabel={t("关闭", "Close")}
         open={!!panel}
@@ -201,15 +297,13 @@ export function Team({ bot, children }: { bot: Member; children: ReactNode }) {
         {panel === "switch" && (
           <>
             {roster}
-            {profile && (
-              <Button onClick={() => setPanel("edit")}>
-                <SlidersHorizontal size={16} />
-                {title.edit}
-              </Button>
-            )}
+            {children}
           </>
         )}
-        {(panel === "create" || panel === "edit") && (
+        {panel === "details" && (
+          <Details key={bot.slug} bot={bot} edit={profile ? () => setPanel("edit") : undefined} />
+        )}
+        {(panel === "create" || (panel === "edit" && profile)) && (
           <BotEditor key={panel} profile={panel === "edit" ? profile : undefined} close={close} />
         )}
       </Drawer>

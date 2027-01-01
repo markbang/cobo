@@ -23,8 +23,8 @@
   color: var(--muted);
   cursor: pointer;
 }
-.panel-context .row {
-  margin-block-end: 4px;
+.panel-context p:not(:empty) {
+  margin-block-start: 4px;
 }
 .panel-context button {
   flex: none;
@@ -87,20 +87,9 @@
   flex-wrap: wrap;
   gap: 6px 12px;
 }
-.panel-file .artifact {
-  grid-template-columns: minmax(0, 1fr) auto;
-}
-.panel-file .artifact > button {
-  padding: 10px 12px;
-  gap: 10px;
-  text-align: start;
-}
-.panel-file .artifact > button[aria-expanded="true"] > svg:last-child {
-  rotate: 180deg;
-}
-.panel-file .artifact-inline {
-  block-size: min(22rem, 42dvh);
-  margin: 4px 12px 12px;
+.panel-file > .row:has(> time:only-child) {
+  justify-content: center;
+  margin-block-end: 6px;
 }
 .panel-notes:not([hidden]) {
   display: flex;
@@ -117,7 +106,8 @@
   display: none;
 }
 
-dialog:has(.panel-scope, .panel-updates, .panel-settings) button {
+dialog:has(.panel-scope, .panel-updates, .panel-settings) button,
+:is(.panel-notes, .panel-context) button {
   min-block-size: 44px !important;
   min-inline-size: 44px !important;
 }

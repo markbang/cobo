@@ -32,13 +32,13 @@ function Note({ entry, botId }: { entry?: MemoryEntry; botId?: string }) {
       >
         <label htmlFor={note}>{label}</label>
         {snapshot!.agent && (
-          <span id={`${note}-hint`} className="muted">
+          <span id={`${note}-warning`} className="muted">
             {t("请勿保存密码、令牌或卡号。", "Don’t save passwords, tokens or card numbers.")}
           </span>
         )}
         <textarea
           id={note}
-          aria-describedby={snapshot!.agent ? `${note}-hint` : undefined}
+          aria-describedby={snapshot!.agent ? `${note}-warning` : undefined}
           autoFocus
           required
           name="text"
@@ -47,10 +47,6 @@ function Note({ entry, botId }: { entry?: MemoryEntry; botId?: string }) {
           value={draft}
           disabled={busy}
           onChange={(event) => setDraft(event.target.value)}
-          placeholder={t(
-            "例如：安排会议时优先考虑上午",
-            "For example: I prefer meetings in the morning",
-          )}
         />
         {error}
         <div className="actions">
@@ -105,37 +101,33 @@ function Note({ entry, botId }: { entry?: MemoryEntry; botId?: string }) {
   );
 }
 
-function Notes({ botId, hidden }: { botId?: string; hidden: boolean }) {
+export function Notes({
+  botId,
+  hidden,
+  heading,
+}: {
+  botId?: string;
+  hidden: boolean;
+  heading?: string;
+}) {
   const { t, snapshot } = useCobo();
+  const title = heading && <h2>{heading}</h2>;
   if (snapshot!.memoryUnavailable?.includes(botId ?? "shared"))
     return (
       <section className="panel-notes" hidden={hidden}>
-        <p role="status">
-          {t(
-            "暂时无法读取这些记忆。你可以继续对话。",
-            "These notes are unavailable. You can keep chatting.",
-          )}
-        </p>
+        {title}
+        <p role="alert">{t("暂时无法读取记忆", "Memory unavailable")}</p>
       </section>
     );
   const entries = snapshot!.memory.filter((entry) => entry.botId === botId);
   return (
     <section className="panel-notes" hidden={hidden}>
+      {title}
       <Note botId={botId} />
       {!entries.length && (
         <p className="empty">
-          <NotebookPen />
-          {botId
-            ? snapshot!.agent
-              ? t(
-                  "为这位成员记录偏好，所有成员共用工作区。",
-                  "Save preferences for this teammate in the shared workspace.",
-                )
-              : t("只在与这位成员的对话中使用。", "Only this bot will use these notes.")
-            : t(
-                "告诉 Cobo 你的习惯和偏好，下次对话就不用再说一遍。",
-                "Save your preferences so you don't have to repeat them next time.",
-              )}
+          <NotebookPen aria-hidden="true" />
+          {t("暂无记忆", "No memories yet")}
         </p>
       )}
       {entries.map((entry) => (

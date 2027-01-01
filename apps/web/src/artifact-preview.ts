@@ -1,4 +1,5 @@
-import type { ArtifactRef, Preferences } from "@cobo/protocol";
+import type { ArtifactRef } from "@cobo/protocol";
+import type { htmlPreview } from "./artifact-html";
 
 const MiB = 1024 * 1024;
 const previewText = new Set([
@@ -42,13 +43,10 @@ export function fileLabel({ name, mime, size }: ArtifactRef) {
 
 export type Preview =
   | { kind: "image"; blob: Blob }
-  | { kind: "markdown" | "code" | "html"; text: string };
+  | { kind: "markdown" | "code"; text: string }
+  | { kind: "html"; render: ReturnType<typeof htmlPreview> };
 
-export async function readPreview(
-  response: Response,
-  signal: AbortSignal,
-  preferences: Pick<Preferences, "locale" | "theme">,
-): Promise<Preview> {
+export async function readPreview(response: Response, signal: AbortSignal): Promise<Preview> {
   const kind = response.headers.get("X-Cobo-Preview");
   const type = response.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase();
   if (kind === "image" && type && /^image\/(png|jpeg|gif|webp)$/.test(type))
@@ -61,7 +59,7 @@ export async function readPreview(
         import("./artifact-html"),
       ]);
       signal.throwIfAborted();
-      return { kind, text: htmlPreview(text, preferences) };
+      return { kind, render: htmlPreview(text) };
     }
   }
   await response.body?.cancel();

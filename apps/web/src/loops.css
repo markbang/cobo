@@ -1,9 +1,54 @@
-.loop h2 {
-  margin-block-end: 4px;
+.loop {
+  position: relative;
+  padding: 12px;
+  background: var(--soft);
+  border-radius: var(--panel-radius);
+  line-height: 1.45;
+}
+.loop > .panel-owner,
+.loop > .caption:first-child h2 {
+  margin-inline-end: 48px;
+}
+.loop > .caption:first-child p {
+  margin-block-start: 8px;
+}
+.loop.panel-loop > .toggle {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-end: 8px;
+  margin-inline-end: 0;
+  width: 44px;
+  border-width: 11px 4px;
+  border-radius: 15px / 22px;
+  padding: 3px;
+}
+.loop .toggle span {
+  width: 16px;
+  height: 16px;
+}
+.loop .toggle[aria-checked="true"] span {
+  transform: translateX(14px);
+}
+.loop-actions {
+  margin-block-start: 10px;
+}
+.loop-actions > button,
+.loop-form .actions > button {
+  --radius: var(--panel-radius);
+  flex: 1 0 auto;
+  max-inline-size: 100%;
+}
+.loop-actions > button:disabled {
+  --accent: var(--muted);
+  --on-accent: var(--paper);
 }
 .loop-run {
-  margin-block-start: 8px;
-  font-size: 0.9375rem;
+  flex: 1 1 auto;
+  font-size: 0.875rem;
+}
+.loop-run:has(p),
+.loop-actions:has(.loop-webhook) .loop-run {
+  flex-basis: 100%;
 }
 .loop-run [data-run="completed"] {
   color: var(--sage);
@@ -13,13 +58,7 @@
 }
 .loop-run p {
   margin-block-start: 4px;
-}
-.loop-actions {
-  margin-block-start: 4px;
-  gap: 0;
-}
-.loop-actions > button:first-child {
-  margin-inline-start: -14px;
+  white-space: pre-wrap;
 }
 .loop-webhook {
   flex-basis: 100%;
@@ -31,25 +70,12 @@
 }
 .loop-webhook code {
   display: block;
-  background: var(--soft);
+  background: var(--surface);
   border-radius: var(--radius);
   padding: 10px 12px;
   user-select: all;
   font-size: 0.8125rem;
   margin-block-end: 4px;
-}
-.loop-webhook summary {
-  cursor: pointer;
-  padding-block: 12px;
-}
-.loop-webhook details p {
-  margin-block-end: 8px;
-  color: var(--muted);
-}
-@media (max-width: 640px) {
-  .loop-actions > button:first-child {
-    margin-inline-start: -10px;
-  }
 }
 @media (max-width: 360px) {
   .loop-form .schedule {

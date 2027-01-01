@@ -82,7 +82,7 @@ dialog .portraits input {
 }
 @media (max-width: 370px) {
   .portraits {
-    gap: 4px;
+    gap: 3px;
   }
   .portraits label {
     inline-size: 44px;

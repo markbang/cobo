@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { createCoboClient } from "../packages/sdk/src";
 import { agentTest } from "./parity";
-import { mountWork, serveWorks } from "./work-origin";
+import { isWorkAsset, mountWork, serveWorks } from "./work-origin";
 
 test.use({
   launchOptions: async ({ browserName }, use) => {
@@ -11,6 +11,8 @@ test.use({
     await serveWorks(use);
   },
 });
+
+test.afterEach(() => mountWork());
 
 const docs = "https://cohub.live/docs";
 const uuid = "12345678-1234-4123-8123-123456789012";
@@ -58,11 +60,7 @@ agentTest(
     const external: string[] = [];
     page.context().on("request", (request) => {
       const url = new URL(request.url());
-      if (
-        url.origin !== origin &&
-        !(url.origin === "https://works.cohub.live" && request.resourceType() === "document")
-      )
-        external.push(url.href);
+      if (url.origin !== origin && !isWorkAsset(request, origin)) external.push(url.href);
     });
     const messages = page.locator(".messages");
     const users = messages.locator("article.user .bubble");
@@ -134,6 +132,12 @@ agentTest(
     }
     await rendered();
     await reload();
+    const cover = messages.locator('.work-cover[data-state="ready"] iframe[inert]');
+    await expect(cover).toHaveAttribute("title", `封面 ${work.title}`);
+    await expect(cover.contentFrame().locator("title")).toHaveJSProperty(
+      "textContent",
+      `${work.title} · Cobo`,
+    );
     await rendered();
     expect((await snapshot()).thread).toEqual(state.thread);
     await page.getByRole("button", { name: "记忆", exact: true }).click();

@@ -46,22 +46,6 @@ export function BotEditor({ profile, close }: { profile?: BotProfile; close: () 
     instructions: t("工作指令", "Instructions"),
     antiJobs: t("反职责", "What not to do"),
   };
-  const hints: Partial<Record<Field, string>> = {
-    slug: profile
-      ? undefined
-      : t(
-          "2–32 位，小写字母开头，可含数字和短横线，不能以短横线结尾。创建后不可改。",
-          "2–32 lowercase letters, digits or hyphens. Start with a letter, end with a letter or digit. Permanent.",
-        ),
-    role: t(
-      "主要负责什么？例如：校对文稿。",
-      "What do they own? For example, proofreading drafts.",
-    ),
-    antiJobs: t(
-      "不做什么，该转给谁？例如：不排期，交给 PM。",
-      "What should they hand off, and to whom? For example, leave scheduling to PM.",
-    ),
-  };
   const presets = {
     cos: t("琥珀", "Amber"),
     pm: t("天蓝", "Sky"),
@@ -153,7 +137,6 @@ export function BotEditor({ profile, close }: { profile?: BotProfile; close: () 
         const slug = field === "slug";
         const identifier = `${id}-${field}`;
         const warning = invalid?.field === field ? invalid.message : "";
-        const hint = hints[field];
         const props = {
           id: identifier,
           name: field,
@@ -161,10 +144,7 @@ export function BotEditor({ profile, close }: { profile?: BotProfile; close: () 
           disabled: busy,
           required: true,
           "aria-invalid": !!warning,
-          "aria-describedby":
-            [hint && `${identifier}-hint`, warning && `${identifier}-error`]
-              .filter(Boolean)
-              .join(" ") || undefined,
+          "aria-describedby": warning ? `${identifier}-error` : undefined,
           onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
             if (warning) setInvalid(undefined);
             setValues({ ...values, [field]: event.target.value });
@@ -175,7 +155,7 @@ export function BotEditor({ profile, close }: { profile?: BotProfile; close: () 
             <div className="row">
               <label htmlFor={identifier}>{labels[field]}</label>
               {warning ? (
-                <span className="field-warning" id={`${identifier}-error`}>
+                <span className="field-warning" id={`${identifier}-error`} role="alert">
                   {warning}
                 </span>
               ) : (
@@ -186,11 +166,6 @@ export function BotEditor({ profile, close }: { profile?: BotProfile; close: () 
                 </span>
               )}
             </div>
-            {hint && (
-              <p id={`${identifier}-hint`} className="muted">
-                {hint}
-              </p>
-            )}
             {field === "instructions" || field === "antiJobs" ? (
               <textarea {...props} rows={field === "instructions" ? 5 : 3} />
             ) : (

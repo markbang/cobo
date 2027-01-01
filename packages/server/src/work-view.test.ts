@@ -84,6 +84,55 @@ test("web shell keeps the content route local, forwards only language and delega
   expect(text).not.toMatch(/<script|cohub|private|unrelated|secret/i);
 });
 
+test("covers retain live local sources, restrict capabilities and omit interactive chrome", async () => {
+  for (const remoteOrigin of ["https://works.cohub.live", "https://cohub.live"]) {
+    const response = await renderWork(work({ ...web, remoteOrigin }), request("?cover=1&lang=en"));
+    const csp = response.headers.get("Content-Security-Policy");
+    expect(csp).toContain(`frame-src 'self' ${remoteOrigin}`);
+    expect(csp).toContain("default-src 'none'");
+    expect(csp).toContain("frame-ancestors 'self'");
+    expect(csp).toEndWith("sandbox allow-scripts allow-same-origin");
+    const permissions = response.headers.get("Permissions-Policy");
+    for (const feature of [
+      "autoplay",
+      "microphone",
+      "clipboard-read",
+      "clipboard-write",
+      "fullscreen",
+    ])
+      expect(permissions).toContain(`${feature}=()`);
+    const text = await response.text();
+    expect(text).toContain(`src="${url}?cover=1&amp;lang=en"`);
+    expect(text).toMatch(/<iframe\s+inert\s+tabindex="-1"/);
+    expect(text).toContain('sandbox="allow-scripts allow-same-origin"');
+    expect(text).not.toMatch(/<header>|<script|\sallow=|cohub/i);
+  }
+});
+
+test("text, image and unavailable covers keep only same-origin sandbox access", async () => {
+  for (const view of [
+    work({ kind: "text", text: "# Hello", markdown: true }),
+    work({ kind: "text", text: "Hello", markdown: false }),
+    work({ kind: "image", url }),
+    { status: 401 },
+    { status: 403 },
+    { status: 404 },
+    { status: 503 },
+  ] as const) {
+    const response = await renderWork(view, request("?cover=1"));
+    expect(response.status).toBe(view.status);
+    const policy = response.headers.get("Content-Security-Policy");
+    expect(policy).toEndWith("sandbox allow-same-origin");
+    expect(policy).not.toMatch(/allow-scripts|frame-src|media-src/);
+    expect(response.headers.get("Permissions-Policy")).toContain("autoplay=()");
+    const html = await response.text();
+    expect(html).not.toMatch(/<iframe|<script|<header>/);
+    if (view.status !== 200) expect(html).not.toMatch(/<img|<article/);
+    else if (view.body.kind === "image") expect(html).toContain(`src="${url}?cover=1"`);
+    else expect(html).toContain("Hello");
+  }
+});
+
 test("immersive mode by metadata or query; language preference falls back by quality", async () => {
   for (const [hideHeader, query] of [
     [true, "?embed=0"],

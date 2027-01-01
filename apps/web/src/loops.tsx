@@ -1,6 +1,6 @@
 import type { HookTriggerSpec, LoopSpec } from "@cobo/protocol";
 import { Button, Toggle } from "@cobo/ui";
-import { CalendarClock, Play, Plus } from "lucide-react";
+import { CalendarClock, FolderSync, Play, Plus, Webhook } from "lucide-react";
 import { useId, useState } from "react";
 import { useAction, useCobo } from "./connection";
 import { Owner, PanelScope, useEditorTrigger, type Scope } from "./feed";
@@ -14,6 +14,7 @@ function Loop({ loop, team }: { loop: LoopSpec; team: boolean }) {
   const { busy, run, error } = useAction();
   const heading = useId();
   const { trigger } = loop;
+  const Icon = { schedule: CalendarClock, change: FolderSync, webhook: Webhook }[trigger.kind];
   const label =
     trigger.kind === "webhook"
       ? t("收到 Webhook 时", "On webhook receipt")
@@ -23,7 +24,8 @@ function Loop({ loop, team }: { loop: LoopSpec; team: boolean }) {
   return (
     <article className="loop panel-loop" aria-labelledby={heading}>
       {team && <Owner botId={loop.botId} />}
-      <div className="row">
+      <div className="caption">
+        <Icon size={20} aria-hidden="true" />
         <div>
           <h2 id={heading}>{loop.title}</h2>
           <p className="muted">
@@ -31,21 +33,22 @@ function Loop({ loop, team }: { loop: LoopSpec; team: boolean }) {
             {label}
           </p>
         </div>
-        <Toggle
-          label={`${loop.enabled ? t("暂停", "Pause") : t("启用", "Resume")} ${loop.title}`}
-          checked={loop.enabled}
-          disabled={busy}
-          onCheckedChange={(enabled) => run(() => updateLoop(loop.id, { enabled }))}
-        />
       </div>
-      <LatestRun loop={loop} locale={locale} />
+      <Toggle
+        label={`${loop.enabled ? t("暂停", "Pause") : t("启用", "Resume")} ${loop.title}`}
+        checked={loop.enabled}
+        disabled={busy}
+        onCheckedChange={(enabled) => run(() => updateLoop(loop.id, { enabled }))}
+      />
       <div className="actions loop-actions">
+        <LatestRun loop={loop} locale={locale} />
         <Button
+          tone="choice"
           disabled={!loop.enabled || busy}
           aria-label={`${t("立即试跑", "Run now")} ${loop.title}`}
           onClick={() => run(() => runLoop(loop.id))}
         >
-          <Play size={15} />
+          <Play size={15} aria-hidden="true" />
           {t("立即试跑", "Run now")}
         </Button>
         {trigger.kind === "webhook" && <WebhookSetup loop={loop} />}
@@ -92,7 +95,6 @@ function NewLoop({ close }: { close: () => void }) {
           disabled={busy}
           value={title}
           onChange={(event) => setTitle(event.target.value)}
-          placeholder={t("例如：汇总今天的待办", "For example: Summarize today's tasks")}
         />
       </label>
       <label>
@@ -138,14 +140,6 @@ function NewLoop({ close }: { close: () => void }) {
           </select>
         </label>
       )}
-      {kind === "webhook" && (
-        <p className="muted">
-          {t(
-            "创建后可获取专属接入地址和签名密钥。",
-            "Get a unique endpoint and signing key after creating this loop.",
-          )}
-        </p>
-      )}
       {error}
       <div className="actions">
         <Button tone="primary" type="submit" disabled={!title.trim() || busy}>
@@ -187,11 +181,8 @@ function BotLoops() {
       )}
       {!loops.length && !adding && (
         <p className="empty">
-          <CalendarClock />
-          {t(
-            "让 Cobo 定时跟进，或在文件变更、收到外部更新时跟进。",
-            "Have Cobo follow up on a schedule, file change or webhook.",
-          )}
+          <CalendarClock aria-hidden="true" />
+          {t("暂无盯办", "No loops yet")}
         </p>
       )}
       {loops.map((loop) => (

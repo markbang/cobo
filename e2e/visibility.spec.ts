@@ -36,7 +36,9 @@ function watchWorkbench(active: boolean) {
   const message = active
     ? document.querySelector<HTMLElement>(".messages article.user .bubble")
     : null;
-  const nav = document.querySelector("nav")!;
+  const nav = document.querySelector<HTMLElement>(
+    matchMedia("(min-width: 840px)").matches ? ".mast nav.tools" : ".desk > nav.dock",
+  )!;
   const input = document.querySelector<HTMLTextAreaElement>("main textarea")!;
   const draft = input.value;
   const events: string[] = [];

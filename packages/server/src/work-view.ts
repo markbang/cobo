@@ -133,19 +133,30 @@ function content(body: WorkBody, title: string, page: URL, lang: Language) {
     return null;
   // Port hosts contain a workspace ID. The redirect handler validates the exact destination.
   const sources = port ? "'self' https://*.cohub.live" : `'self' ${origin}`;
+  const cover = page.searchParams.get("cover") === "1";
+  if (cover) url.searchParams.set("cover", "1");
   if (body.kind === "web") url.searchParams.set("lang", lang);
   const src = url.pathname + url.search;
   switch (body.kind) {
     case "web":
       return {
         policy: `; frame-src ${sources}`,
-        markup: html`<iframe
-          title="${title}"
-          src="${src}"
-          referrerpolicy="no-referrer"
-          sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-downloads allow-modals allow-pointer-lock allow-popups-to-escape-sandbox allow-top-navigation-by-user-activation"
-          allow="fullscreen; clipboard-write; microphone; autoplay; encrypted-media; web-share"
-        ></iframe>`,
+        markup: cover
+          ? html`<iframe
+              inert
+              tabindex="-1"
+              title="${title}"
+              src="${src}"
+              referrerpolicy="no-referrer"
+              sandbox="allow-scripts allow-same-origin"
+            ></iframe>`
+          : html`<iframe
+              title="${title}"
+              src="${src}"
+              referrerpolicy="no-referrer"
+              sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-downloads allow-modals allow-pointer-lock allow-popups-to-escape-sandbox allow-top-navigation-by-user-activation"
+              allow="fullscreen; clipboard-write; microphone; autoplay; encrypted-media; web-share"
+            ></iframe>`,
       };
     case "image":
       return {
@@ -182,14 +193,19 @@ export async function renderWork(view: WorkView, request: Request): Promise<Resp
   const lang = language(page, request);
   const t = copy[lang];
   const title = view.status === 200 ? view.title : t[view.status][0];
+  const cover = page.searchParams.get("cover") === "1";
   const showHeader =
-    view.status === 200 && !view.hideHeader && page.searchParams.get("embed") !== "1";
+    view.status === 200 && !cover && !view.hideHeader && page.searchParams.get("embed") !== "1";
   const result =
     view.status === 200
       ? content(view.body, title, page, lang)
       : { policy: "", markup: unavailable(view.status, page, t) };
   if (!result) return renderWork({ status: 404 }, request);
   const imageSources = "imageSources" in result ? result.imageSources : "'self'";
+  const scripted = view.status === 200 && view.body.kind === "web";
+  const sandbox = scripted
+    ? "sandbox allow-scripts allow-same-origin"
+    : "sandbox allow-same-origin";
 
   const document = await html`<!doctype html>
     <html lang="${lang}">
@@ -213,7 +229,11 @@ export async function renderWork(view: WorkView, request: Request): Promise<Resp
     headers: {
       "Content-Type": "text/html; charset=utf-8",
       "Content-Language": lang,
-      "Content-Security-Policy": `default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; style-src 'sha256-${styleHash}'; img-src ${imageSources}${result.policy}`,
+      "Content-Security-Policy": `default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; style-src 'sha256-${styleHash}'; img-src ${imageSources}${result.policy}${cover ? `; ${sandbox}` : ""}`,
+      ...(cover && {
+        "Permissions-Policy":
+          "autoplay=(), microphone=(), camera=(), geolocation=(), clipboard-read=(), clipboard-write=(), fullscreen=(), encrypted-media=(), web-share=()",
+      }),
       "X-Content-Type-Options": "nosniff",
       "X-Frame-Options": "SAMEORIGIN",
       "Cache-Control": "no-store",

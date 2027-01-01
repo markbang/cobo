@@ -30,7 +30,7 @@ function CopyButton({ value, label }: { value: string; label: string }) {
       </Button>
       {result === "failed" && (
         <p role="alert">
-          {t("复制失败，请允许访问剪贴板。", "Allow clipboard access and try again.")}
+          {t("复制失败，请检查剪贴板权限。", "Copy failed. Check clipboard access.")}
         </p>
       )}
     </>
@@ -41,6 +41,7 @@ function AccessDetails({ id }: { id: string }) {
   const { api, t } = useCobo();
   const [config, setConfig] = useState<WebhookConfig | null>(null);
   const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   const [visible, setVisible] = useState(false);
   useEffect(() => {
     let active = true;
@@ -55,10 +56,20 @@ function AccessDetails({ id }: { id: string }) {
     return () => {
       active = false;
     };
-  }, [api, id]);
+  }, [api, id, attempt]);
   if (failed)
     return (
-      <p role="alert">{t("获取失败，请收起后重试。", "Could not load. Close and try again.")}</p>
+      <div className="row">
+        <p role="alert">{t("获取失败", "Could not load")}</p>
+        <Button
+          onClick={() => {
+            setFailed(false);
+            setAttempt(attempt + 1);
+          }}
+        >
+          {t("重试", "Retry")}
+        </Button>
+      </div>
     );
   if (!config) return <p role="status">{t("正在获取…", "Loading…")}</p>;
   return (
@@ -78,27 +89,7 @@ function AccessDetails({ id }: { id: string }) {
         </div>
       </div>
       <code translate="no">{visible ? config.secret : "••••••••••••"}</code>
-      <details>
-        <summary>{t("如何签名", "How to sign requests")}</summary>
-        <p>
-          {t(
-            "POST application/json，正文不超过 64 KiB，需包含唯一的 eventId（1–128 位英文字母、数字、下划线或短横线）。",
-            "POST application/json (up to 64 KiB) with a unique eventId (1–128 letters A–Z or a–z, digits, _ or -).",
-          )}
-        </p>
-        <p>
-          {t(
-            "X-Cobo-Timestamp 填 Unix 秒数，误差不超过 5 分钟。用密钥原文对「时间戳 + 英文句点 + 原始正文」计算 HMAC-SHA256。",
-            "Set X-Cobo-Timestamp to Unix seconds (within 5 minutes). Use the key as text to sign timestamp + '.' + raw body bytes with HMAC-SHA256.",
-          )}
-        </p>
-        <p>
-          {t(
-            "X-Cobo-Signature 填 sha256= 加小写十六进制结果。不要发送密钥。",
-            "Set X-Cobo-Signature to sha256= followed by the lowercase hex digest. Never send the key.",
-          )}
-        </p>
-      </details>
+      <p role="alert">{t("不要发送密钥。", "Never send the key.")}</p>
     </>
   );
 }
@@ -123,6 +114,7 @@ export function WebhookSetup({ loop }: { loop: LoopSpec }) {
   return (
     <>
       <Button
+        tone="choice"
         aria-expanded={open}
         aria-controls={id}
         aria-label={`${label} ${loop.title}`}

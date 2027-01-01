@@ -1,4 +1,5 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, type Page } from "@playwright/test";
+import { test } from "./demo-locale";
 
 const desktop = { width: 1440, height: 900 };
 const phone = { width: 390, height: 844 };
@@ -25,9 +26,17 @@ async function checkPage(page: Page) {
 test.afterEach(async ({ page }) => checkPage(page));
 
 async function checkWidth(page: Page) {
-  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
-    page.viewportSize()!.width,
-  );
+  expect(
+    await page.evaluate(() => [
+      document.documentElement.scrollWidth,
+      document.documentElement.clientWidth,
+    ]),
+  ).toEqual([page.viewportSize()!.width, page.viewportSize()!.width]);
+  expect(
+    await page
+      .locator("dialog[open], dialog[open] .drawer-content, .dock:visible")
+      .evaluateAll((nodes) => nodes.every((el) => el.scrollWidth === el.clientWidth)),
+  ).toBe(true);
 }
 
 async function capture(page: Page, view: string) {
@@ -38,6 +47,70 @@ async function capture(page: Page, view: string) {
     path: test.info().outputPath(`${device}-${view}.png`),
     animations: "disabled",
   });
+}
+
+async function switchPanels(page: Page) {
+  const draft = "只列今天的重点";
+  const composer = page.getByRole("textbox", { name: "消息" });
+  await composer.fill(draft);
+  const dock = page.locator(".dock:visible");
+  const titles = ["聊天", "动态", "交付物", "盯办", "记忆"];
+  const labels = ["聊天", "待拍板 1", "交付物", "盯办", "记忆"];
+  for (const index of [1, 2, 3, 4, 0]) {
+    await dock.getByRole("button", { name: labels[index], exact: true }).tap();
+    if (index) {
+      const panel = page.getByRole("dialog", { name: titles[index], exact: true });
+      await expect(page.locator("dialog:modal:focus-within")).toHaveAccessibleName(titles[index]);
+      await expect(panel.getByRole("button", { name: "关闭" })).toBeInViewport({ ratio: 1 });
+      await expect(panel.getByRole("navigation")).toBeInViewport({ ratio: 1 });
+      if (index === 1) await expect(panel).toContainText("工作日几点看晨报？");
+      if (index === 2) await expect(panel.locator(".empty")).toHaveText("暂无交付物");
+      if (index === 3) await expect(panel.locator(".empty")).toHaveText("暂无盯办");
+      if (index === 4) {
+        await expect(panel.getByText("晨报先看日程，再看待办。")).toBeVisible();
+        await panel.getByRole("radio", { name: /CoS/ }).check();
+        await expect(panel.locator(".panel-notes:visible .empty")).toHaveText("暂无记忆");
+      }
+    } else {
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      await expect(composer).toHaveValue(draft);
+      await expect(button(page, "08:00")).toBeInViewport();
+    }
+    await expect(dock).toHaveCount(1);
+    await expect(dock.locator('[aria-current="page"]')).toHaveAccessibleName(labels[index]);
+    const controls = dock.getByRole("button");
+    await expect(controls).toHaveCount(5);
+    for (const [i, label] of labels.entries())
+      await expect(controls.nth(i)).toHaveAccessibleName(label);
+    await expect(dock.locator(".badge")).toHaveText("1");
+    await expect(dock.locator(".badge")).toBeInViewport({ ratio: 1 });
+    await expect(dock).toHaveText("1");
+    const active = await controls.nth(index).evaluate((el) => getComputedStyle(el).color);
+    await expect(controls.nth((index + 1) % 5)).not.toHaveCSS("color", active);
+    await checkWidth(page);
+    await page.screenshot({
+      path: test.info().outputPath(`phone-dock-${index}.png`),
+      animations: "disabled",
+    });
+  }
+  await page.setViewportSize({ width: 320, height: 340 });
+  const history = page.locator(".scroll");
+  const first = history.getByRole("article", { name: "我", exact: true }).first();
+  await first.scrollIntoViewIfNeeded();
+  await expect(first).toBeInViewport({ ratio: 1 });
+  const top = await history.evaluate((el) => el.scrollTop);
+  expect(await history.evaluate((el) => el.scrollHeight - el.clientHeight)).toBeGreaterThan(top);
+  await button(page, "记忆").tap();
+  const memory = page.getByRole("dialog", { name: "记忆" });
+  await expect(memory.getByRole("navigation")).toBeInViewport({ ratio: 1 });
+  await expect(memory.getByRole("button", { name: "关闭" })).toBeInViewport({ ratio: 1 });
+  await checkWidth(page);
+  await page.keyboard.press("Escape");
+  await expect(button(page, "记忆")).toBeFocused();
+  await expect(composer).toHaveValue(draft);
+  await expect(first).toBeInViewport({ ratio: 1 });
+  expect(await history.evaluate((el) => el.scrollTop)).toBe(top);
+  await page.setViewportSize(phone);
 }
 
 async function observeConversation(page: Page) {
@@ -82,7 +155,11 @@ test("a weekday briefing streams to both screens and resolves once", async ({
     const [stream] = await Promise.all([screen.waitForResponse("/api/events"), login(screen)]);
     expect(stream.status()).toBe(200);
     expect(stream.headers()["content-type"]).toContain("text/event-stream");
-    await expect(screen.getByRole("heading", { name: "今天想一起做点什么？" })).toBeVisible();
+    await expect(screen.getByRole("heading", { name: "幕僚长" })).toBeVisible();
+    await expect(screen.locator(".welcome")).toHaveText("幕僚长");
+    await expect(screen.getByRole("group", { name: "快捷提问" }).getByRole("button")).toHaveCount(
+      3,
+    );
     await expect(screen.getByRole("status")).toHaveText("随时待命");
     await expect(button(screen, "发送")).toBeDisabled();
     await capture(screen, "welcome");
@@ -101,6 +178,7 @@ test("a weekday briefing streams to both screens and resolves once", async ({
     await expect(screen.getByRole("textbox", { name: "消息" })).toHaveValue("");
     await expect(screen.getByRole("status")).toHaveText("等你拍板");
     await expect(button(screen, "待拍板 1")).toBeVisible();
+    await expect(screen.getByRole("group", { name: "快捷提问" })).toHaveCount(0);
     await expect(button(screen, "08:00")).toBeInViewport();
     await expect(button(screen, "09:00")).toBeInViewport();
     await capture(screen, "light");
@@ -112,7 +190,9 @@ test("a weekday briefing streams to both screens and resolves once", async ({
       "card",
     ]);
   }
-  await button(mobile, "设置").click();
+  await switchPanels(mobile);
+  await button(mobile, "切换成员，当前 CoS").tap();
+  await button(mobile, "设置").tap();
   await mobile.getByRole("combobox", { name: "外观" }).selectOption("dark");
   await button(mobile, "关闭").click();
   for (const screen of [page, mobile]) {
@@ -127,6 +207,8 @@ test("a weekday briefing streams to both screens and resolves once", async ({
     await expect(screen.getByText("工作日几点看晨报？ · 08:00")).toBeVisible();
     await expect(screen.getByText("选好了，工作日晨报时间是 08:00。")).toBeVisible();
     await expect(button(screen, "09:00")).toHaveCount(0);
+    await expect(button(screen, "动态 1")).toBeVisible();
+    await expect(button(screen, "待拍板 1")).toHaveCount(0);
   }
   for (const observer of observers)
     expect(await observer.evaluate(({ leaks }) => [...leaks])).toEqual([]);
@@ -179,7 +261,9 @@ test("memory edits and confirmed removal survive a refresh", async ({ page }) =>
   await expect(dialog.getByRole("article")).toHaveCount(0);
   await page.reload();
   await button(page, "记忆").click();
-  await expect(dialog.getByText(/告诉 Cobo 你的习惯/)).toBeVisible();
+  await expect(dialog.getByRole("radio", { name: "共享" })).toBeChecked();
+  await expect(dialog.locator(".panel-notes:visible .empty")).toHaveText("暂无记忆");
+  await expect(dialog.getByText(/告诉 Cobo 你的习惯/)).toHaveCount(0);
 });
 
 test("a weekday loop can be paused and resumed", async ({ page }) => {
@@ -205,6 +289,7 @@ test("a weekday loop can be paused and resumed", async ({ page }) => {
 test("language follows the viewer across a reload", async ({ page }) => {
   await page.setViewportSize(phone);
   await login(page);
+  await button(page, "切换成员，当前 CoS").click();
   await button(page, "设置").click();
   await page.getByRole("combobox", { name: "语言" }).selectOption("en");
   await expect(page.getByRole("dialog", { name: "Settings" })).toBeVisible();
@@ -213,6 +298,7 @@ test("language follows the viewer across a reload", async ({ page }) => {
   await expect(page.locator("html")).toHaveAttribute("lang", "en");
   await expect(page.getByRole("textbox", { name: "Message" })).toBeInViewport();
   await checkWidth(page);
+  await button(page, "Switch teammate, current: CoS").click();
   await button(page, "Settings").click();
   await page.getByRole("combobox", { name: "Language" }).selectOption("zh-CN");
   await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN");

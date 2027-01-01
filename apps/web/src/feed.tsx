@@ -124,18 +124,17 @@ export function Feed() {
           </article>
         ))}
       <section className="panel-updates">
-        <h2>{t("提醒", "Updates")}</h2>
         {notifications.length ? (
-          notifications.map((item) => <Notice key={item.id} item={item} />)
+          <>
+            <h2>{t("提醒", "Updates")}</h2>
+            {notifications.map((item) => (
+              <Notice key={item.id} item={item} />
+            ))}
+          </>
         ) : (
           <p className="empty">
-            <Bell />
-            {snapshot!.chatOnly
-              ? t("暂无提醒。", "No updates yet.")
-              : t(
-                  "暂无提醒。盯办有进展时，可以来这里查看。",
-                  "No updates yet. Check here for news from your loops.",
-                )}
+            <Bell aria-hidden="true" />
+            {t("暂无提醒", "No updates yet")}
           </p>
         )}
       </section>
@@ -143,7 +142,7 @@ export function Feed() {
   );
 }
 
-function ResetContext() {
+export function ResetContext() {
   const { snapshot, botId, t, resetContext } = useCobo();
   const { run, busy, error } = useAction();
   const [done, setDone] = useState(false);
@@ -157,10 +156,10 @@ function ResetContext() {
   function message() {
     if (busy) return t("正在重置…", "Resetting…");
     if (done) return t("上下文已重置。", "Context reset.");
-    if (active) return t("请等当前回复结束后再重置。", "Wait for the current reply to finish.");
+    if (active) return t("处理中…", "Working…");
     if (error)
       return t("未能确认重置结果，请刷新后重试。", "Couldn’t confirm reset. Refresh and retry.");
-    return t("保留聊天记录、记忆和进行中的任务。", "Keeps chat history, memory and ongoing tasks.");
+    return null;
   }
   return (
     <div className="panel-context">
@@ -170,7 +169,7 @@ function ResetContext() {
         </div>
         <Button
           tone="soft"
-          aria-describedby={`${id} ${id}-hint`}
+          aria-describedby={`${id} ${id}-status`}
           aria-busy={busy}
           pendingAnnouncement=""
           disabled={active || busy || done}
@@ -182,7 +181,7 @@ function ResetContext() {
           {t("重置上下文", "Reset context")}
         </Button>
       </div>
-      <p className="muted" id={`${id}-hint`} role={error && !active ? "alert" : "status"}>
+      <p className="muted" id={`${id}-status`} role={error && !active ? "alert" : "status"}>
         {message()}
       </p>
     </div>
@@ -224,29 +223,16 @@ export function Settings() {
           <option value="dark">{t("深色", "Dark")}</option>
         </select>
       </label>
-      {snapshot!.agent && (
+      {snapshot!.agent && agentAllowed && (
         <>
-          {agentAllowed && <ResetContext key={botId} />}
-          <p className="muted">
-            {t(
-              "成员共用你的工作区，可以互相派活。对话后，成员会整理长期偏好。记忆按角色区分，并非独立存储。你可以在「记忆」里查看、修改或忘记。",
-              "Teammates share your workspace and can delegate to each other. They review lasting preferences after each conversation. Notes are scoped by role, not stored separately. View, edit or forget them in Memory.",
-            )}
-          </p>
-          {agentAllowed && (
-            <Button tone="soft" onClick={revokeAgent}>
-              {t("撤销此浏览器的执行授权", "Revoke task access in this browser")}
-            </Button>
-          )}
+          <ResetContext key={botId} />
+          <Button tone="soft" onClick={revokeAgent}>
+            {t("撤销此浏览器的执行授权", "Revoke task access in this browser")}
+          </Button>
         </>
       )}
       {snapshot!.chatOnly ? (
-        <p className="muted">
-          {t(
-            "直聊模式：请分别联系各位成员。暂不支持自动盯办、外部触发或成员间派活。",
-            "Chat only. Message each teammate directly. Automatic follow-ups, external triggers and delegation are unavailable.",
-          )}
-        </p>
+        <p className="muted">{t("直聊模式", "Chat only")}</p>
       ) : (
         <div className="row panel-settings">
           {t("显示提醒横幅", "Show banners")}

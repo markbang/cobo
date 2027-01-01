@@ -22,10 +22,7 @@ function clean(parent: DefaultTreeAdapterTypes.Element, depth = 0) {
   });
 }
 
-export function htmlPreview(
-  source: string,
-  { locale, theme }: Pick<Preferences, "locale" | "theme">,
-) {
+export function htmlPreview(source: string) {
   const root = parse(source).childNodes.find(defaultTreeAdapter.isElementNode);
   const body = root?.childNodes.find((node) => node.nodeName === "body");
   if (!body || !defaultTreeAdapter.isElementNode(body)) throw new Error("Missing document body");
@@ -33,7 +30,10 @@ export function htmlPreview(
   const content = serialize(body).trim();
   if (!content) throw new Error("No previewable content");
   const nonce = crypto.randomUUID();
-  return `<!doctype html><html lang="${locale}"><head>
+  return ({
+    locale,
+    theme,
+  }: Pick<Preferences, "locale" | "theme">) => `<!doctype html><html lang="${locale}"><head>
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'nonce-${nonce}'">
 <title>${locale === "en" ? "Document preview" : "文档预览"}</title>
 <style nonce="${nonce}">
