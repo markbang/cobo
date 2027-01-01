@@ -1,6 +1,6 @@
 import { isAgentTurn, type CohubClient } from "@neta-art/cohub";
 import { z } from "zod";
-import { beforeAcceptance, requireUnarchived } from "./session-fault";
+import { rejectedSession, requireUnarchived } from "./session-fault";
 import type { PromptCache } from "./types";
 
 export async function readPromptCache(
@@ -11,7 +11,7 @@ export async function readPromptCache(
 ): Promise<PromptCache | null> {
   const target = client.space(spaceId).session(sessionId);
   const index = target.turns.index({ limit: 10 });
-  const { session, turns } = await (nativeOwner ? beforeAcceptance(target, index) : index);
+  const { session, turns } = await (nativeOwner ? index.catch(rejectedSession) : index);
   if (nativeOwner && session.userUuid !== nativeOwner)
     throw new Error("Unexpected native session owner");
   if (turns.some((turn) => turn.sessionId !== sessionId))

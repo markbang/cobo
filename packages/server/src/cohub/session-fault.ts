@@ -1,3 +1,4 @@
+import { ProductId } from "@cobo/protocol";
 import {
   HttpError,
   type CohubClient,
@@ -23,36 +24,40 @@ export function requireUnarchived(session: SessionTurnResponse["session"]) {
   throw new MainSessionFault("archived", true);
 }
 
-// Only for session reads and prompt rejection, never for a space, turn or tool request.
-// The SDK also uses 404 for session_context_mismatch; that is not a missing session.
-export async function beforeAcceptance<T>(
-  target: ReturnType<Space["session"]>,
-  request: Promise<T>,
-) {
+// Only GET /sessions/:id has this untagged 404. It can also mean the workspace is gone.
+export async function getMainSession(space: Space, user: string, sessionId: string) {
+  if (!ProductId.safeParse(sessionId).success) fail("forbidden");
   try {
-    return await request;
+    return await space.session(sessionId).get();
   } catch (error) {
     if (!(error instanceof HttpError)) throw error;
+    const body = error.body;
+    if (
+      error.status === 404 &&
+      (error.code === "session_not_found" ||
+        (body != null &&
+          typeof body === "object" &&
+          Object.keys(body).length === 1 &&
+          "message" in body &&
+          body.message === "session not found"))
+    ) {
+      const owner = await space.get();
+      if (owner.id !== space.id || owner.userUuid !== user) fail("forbidden");
+      throw new MainSessionFault("missing", true);
+    }
+    rejectedSession(error);
+  }
+}
+
+// Reject only explicit session codes before acceptance, never a generic 404 or a turn read.
+export function rejectedSession(error: unknown): never {
+  if (error instanceof HttpError) {
     if (error.status === 404 && error.code === "session_not_found")
       throw new MainSessionFault("missing", true);
     if (error.status === 409 && error.code === "session_archived")
       throw new MainSessionFault("archived", true);
-    if (error.status === 409 && error.code === "session_corrupt") {
-      // Confirm persistent corruption with a read, never a second prompt.
-      try {
-        await target.get();
-      } catch (confirmation) {
-        if (
-          confirmation instanceof HttpError &&
-          confirmation.status === 409 &&
-          confirmation.code === error.code
-        )
-          throw new MainSessionFault("corrupt", true);
-        throw confirmation;
-      }
-    }
-    throw error;
   }
+  throw error;
 }
 
 function unlinked(turn: SessionTurnRecord) {
@@ -65,30 +70,20 @@ function unlinked(turn: SessionTurnRecord) {
   );
 }
 
-// compactFirst is a request, not evidence that compaction actually happened.
-export function overflowAfterCompaction(turn: SessionTurnRecord) {
-  const count = turn.intermediateSummary?.compaction?.count ?? 0;
-  return (
-    turn.status === "failed" &&
-    turn.summary?.finishReason === "failed" &&
-    (turn.summary.reason === "context_overflow" ||
-      turn.summary.reason === "context_length_exceeded") &&
-    Number.isSafeInteger(count) &&
-    count > 0 &&
-    unlinked(turn)
-  );
-}
-
-export function noObservedEffects(turn: SessionTurnRecord) {
-  return (
-    unlinked(turn) &&
-    turn.intent !== "steer" &&
-    ["queued", "running", "failed"].includes(turn.status) &&
-    (turn.intermediateSummary?.toolCallCount ?? 0) === 0 &&
-    !turn.intermediateIndex?.toolCallsBaseObjectKey &&
-    !turn.summary?.text &&
-    !turn.assistantText &&
-    (turn.assistantContent == null ||
-      (Array.isArray(turn.assistantContent) && turn.assistantContent.length === 0))
-  );
+// The runtime persists these failures in both fields, not in a compaction counter.
+export function compactionFailure(turn: SessionTurnRecord) {
+  if (
+    turn.status !== "failed" ||
+    turn.summary?.finishReason !== "failed" ||
+    turn.summary.text !== turn.errorMessage ||
+    !unlinked(turn)
+  )
+    return;
+  switch (turn.errorMessage) {
+    case "Context overflow recovery failed: compaction_no_effect":
+    case "Context overflow recovery failed: compaction_still_over_budget":
+      return "overflow";
+    case `Compaction state recovery failed for session ${turn.sessionId}`:
+      return "corrupt";
+  }
 }

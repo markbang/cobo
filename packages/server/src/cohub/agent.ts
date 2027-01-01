@@ -2,7 +2,7 @@ import { ProductId } from "@cobo/protocol";
 import type { CohubClient } from "@neta-art/cohub";
 import { fail } from "../errors";
 import { verifyNative } from "./native";
-import { beforeAcceptance, requireUnarchived } from "./session-fault";
+import { getMainSession, requireUnarchived } from "./session-fault";
 
 type Space = ReturnType<CohubClient["space"]>;
 
@@ -51,12 +51,12 @@ export async function prepareAgent(
   allowFollowup = false,
 ) {
   const target = space.session(sessionId);
-  const { session } = await beforeAcceptance(target, target.get());
+  const { session } = await getMainSession(space, user, sessionId);
   if (session.id !== sessionId || session.spaceId !== space.id || session.userUuid !== user)
     fail("forbidden");
   requireUnarchived(session);
   if (session.activeTurn && !allowFollowup) fail("conflict");
-  if (allowFollowup && (session.activeTurn || busy)) {
+  if (session.activeTurn || busy) {
     if (!(await mounted(space, modSpaceId))) fail("conflict");
     if (session.activeTurn) {
       const { id } = session.activeTurn;
@@ -66,7 +66,6 @@ export async function prepareAgent(
     return;
   }
   if (!(await mounted(space, modSpaceId))) {
-    if (busy) fail("conflict");
     const files = client.space(modSpaceId).checkpoints.latest().files;
     const guide = await files.get("AGENTS.md");
     const instructions = await guide?.text();

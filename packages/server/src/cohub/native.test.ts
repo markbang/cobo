@@ -47,8 +47,12 @@ async function fixture() {
     },
     errors: new Map<string, Response[]>(),
     worker: { ...session, id: "worker" },
-    main: { ...session, id: "fresh" },
-    freshIndex: { session: { ...session, id: "fresh" }, turns: [] as unknown[], hasMore: false },
+    main: { ...session, id: "fresh", lastMessageAt: ago(0) },
+    freshIndex: {
+      session: { ...session, id: "fresh", lastMessageAt: ago(0) },
+      turns: [] as unknown[],
+      hasMore: false,
+    },
     accepted: { ...turn } as Record<string, unknown>,
     readback: {
       ...turn,
@@ -101,6 +105,7 @@ async function fixture() {
         }
         case "GET /api/sessions/main":
           return Response.json({ session: state.session });
+        case "GET /api/sessions/main/turns":
         case "GET /api/sessions/main/turns/index":
           return Response.json({ session: state.session, turns: state.history });
         case "GET /api/models":
@@ -294,10 +299,37 @@ test("a verified archived session is unavailable before setup or prompt acceptan
   expect(prompts).toBeEmpty();
 });
 
+const missing = () => Response.json({ message: "session not found" }, { status: 404 });
+
+test("only exact session GET 404 with a still-owned workspace proves absence", async () => {
+  const { state, space, requests } = await fixture();
+  const readSpace = "GET /api/spaces/mine";
+  const prepare = () => space.prepareAgent!(sessionId, "mod", false);
+  state.errors.set(readSession, [missing()]);
+  await expect(prepare()).rejects.toMatchObject({ reason: "missing", retrySafe: true });
+  expect(requests.slice(-2)).toEqual([readSession, readSpace]);
+  for (const response of [
+    missing(),
+    rejected(403),
+    Response.json({ id: spaceId, userUuid: "foreign" }),
+    Response.json({ id: "foreign", userUuid }),
+  ]) {
+    state.errors.set(readSession, [missing()]);
+    state.errors.set(readSpace, [response]);
+    await expect(prepare()).rejects.not.toBeInstanceOf(MainSessionFault);
+  }
+  for (const request of [listTurns, sendPrompt, `${readSession}/turns/new`]) {
+    state.errors.set(request, [missing()]);
+    await expect(space.stream(prompt)[Symbol.asyncIterator]().next()).rejects.not.toBeInstanceOf(
+      MainSessionFault,
+    );
+  }
+});
+
 test.each([readSession, listTurns, sendPrompt])(
   "only session-specific hard rejection before acceptance can trigger rotation: %s",
   async (request) => {
-    const { space, state, requests } = await fixture();
+    const { space, state } = await fixture();
     const run = () =>
       request === readSession
         ? space.prepareAgent!(sessionId, "mod", false)
@@ -308,6 +340,9 @@ test.each([readSession, listTurns, sendPrompt])(
     await expect(run()).rejects.toMatchObject({ reason: "archived", retrySafe: true });
     for (const error of [
       rejected(404),
+      Response.json({ message: "session not found" }, { status: 403 }),
+      Response.json({ message: "session not found!" }, { status: 404 }),
+      Response.json({ message: "session not found", code: "space_not_found" }, { status: 404 }),
       rejected(404, "session_context_mismatch"),
       rejected(404, "space_not_found"),
       rejected(404, "turn_not_found"),
@@ -322,14 +357,6 @@ test.each([readSession, listTurns, sendPrompt])(
       state.errors.set(request, error.status === 401 ? [error, error.clone()] : [error]);
       await expect(run()).rejects.not.toBeInstanceOf(MainSessionFault);
     }
-    const before = requests.length;
-    state.errors.set(request, [rejected(409, "session_corrupt")]);
-    state.errors.set(readSession, [
-      ...(state.errors.get(readSession) ?? []),
-      rejected(409, "session_corrupt"),
-    ]);
-    await expect(run()).rejects.toMatchObject({ reason: "corrupt", retrySafe: true });
-    expect(requests.slice(before).slice(-2)).toEqual([request, readSession]);
   },
 );
 
@@ -348,21 +375,21 @@ test("neither a missing active turn nor a read failure after acceptance is a ses
   expect(ids).toEqual(["new"]);
 });
 
-const compaction = { count: 1 };
+const overflowError = "Context overflow recovery failed: compaction_no_effect";
 const overflow = {
   ...turn,
   status: "failed",
   intent: "followup",
   userContent: [{ type: "text", text: prompt.text }],
   userText: prompt.text,
-  summary: { finishReason: "failed", reason: "context_overflow" },
-  intermediateSummary: { toolCallCount: 0, compaction },
+  errorMessage: overflowError,
+  summary: { finishReason: "failed", text: overflowError },
   assistantText: null,
   assistantContent: null,
 };
 
 test.each(["queued", "running", "failed"])(
-  "a %s native prompt needs a verified post-compaction failure before replay",
+  "a %s native prompt rechecks a hard compaction failure but never replays an accepted turn",
   async (status) => {
     const { space, state, requests, prompts } = await fixture();
     state.accepted = status === "failed" ? overflow : { ...turn, status };
@@ -375,7 +402,7 @@ test.each(["queued", "running", "failed"])(
     });
     await expect(stream[Symbol.asyncIterator]().next()).rejects.toMatchObject({
       reason: "overflow",
-      retrySafe: true,
+      retrySafe: false,
     });
     expect(ids).toEqual(["new"]);
     expect(requests.at(-1)).toBe(`${readSession}/turns/new`);
@@ -392,8 +419,15 @@ test("an overflow with uncertain effects is not safe to replay, even if the last
   const run = () => space.stream(prompt)[Symbol.asyncIterator]().next();
   const unsafe = { reason: "overflow", retrySafe: false };
   for (const patch of [
-    { intermediateSummary: { compaction } },
-    { intermediateSummary: { compaction, toolCallCount: 1 } },
+    { intermediateSummary: { toolCallCount: 0 } },
+    { intermediateSummary: { toolCallCount: 1 } },
+    {
+      errorMessage: "Context overflow recovery failed: compaction_still_over_budget",
+      summary: {
+        finishReason: "failed",
+        text: "Context overflow recovery failed: compaction_still_over_budget",
+      },
+    },
     { intermediateIndex: { toolCallsBaseObjectKey: "calls" } },
     { assistantContent: [{ type: "tool_result", text: "receipt" }] },
     { assistantText: "draft" },
@@ -417,8 +451,14 @@ test("compactFirst alone, prose, mismatched or non-terminal evidence cannot trig
     { summary: { finishReason: "failed", reason: "context_overflow after compaction" } },
     { summary: { ...overflow.summary, finishReason: "completed" } },
     { summary: { ...overflow.summary, mergedIntoTurnId: "other" } },
-    { intermediateSummary: { toolCallCount: 0 } },
-    { intermediateSummary: { toolCallCount: 0, compaction: { count: 0, attemptCountTotal: 1 } } },
+    { errorMessage: null, assistantText: overflowError },
+    { errorMessage: `${overflowError} ` },
+    { summary: { finishReason: "failed", text: "something else" } },
+    {
+      errorMessage: null,
+      summary: { finishReason: "failed", reason: "context_overflow" },
+      intermediateSummary: { toolCallCount: 0, compaction: { count: 1 } },
+    },
     { userContent: [{ type: "text", text: "other" }] },
     { userUuid: "other" },
     { sourceSessionId: "foreign" },
@@ -432,6 +472,47 @@ test("compactFirst alone, prose, mismatched or non-terminal evidence cannot trig
   state.readback = overflow;
   await expect(run()).rejects.not.toBeInstanceOf(MainSessionFault);
   expect(prompts[0].compactFirst).toBeTrue();
+});
+
+test("only consecutive verified failures to recover this session's compaction state are hard", async () => {
+  const { space, state, requests } = await fixture();
+  const run = () => space.stream(prompt)[Symbol.asyncIterator]().next();
+  const message = `Compaction state recovery failed for session ${sessionId}`;
+  const current = {
+    ...overflow,
+    sequence: 3,
+    errorMessage: message,
+    summary: { finishReason: "failed", text: message },
+  };
+  const prior = { ...current, id: "previous", sequence: 2 };
+  state.readback = current;
+  state.history = [current];
+  await expect(run()).rejects.not.toBeInstanceOf(MainSessionFault);
+  for (const patch of [
+    { sequence: 1 },
+    { id: current.id },
+    { status: "completed" },
+    { userUuid: "other" },
+    { sessionId: "other" },
+    { errorMessage: `${message}1` },
+    { summary: { finishReason: "failed", text: "other" } },
+    { intent: "compact" },
+    { meta: { mode: "chat" } },
+  ]) {
+    state.history = [current, { ...prior, ...patch }];
+    await expect(run()).rejects.not.toBeInstanceOf(MainSessionFault);
+  }
+  state.history = [prior, current];
+  await expect(run()).rejects.toMatchObject({ reason: "corrupt", retrySafe: false });
+  expect(requests.at(-1)).toBe(`${readSession}/turns`);
+  const forged = `${message}1`;
+  state.readback = {
+    ...current,
+    errorMessage: forged,
+    summary: { finishReason: "failed", text: forged },
+  };
+  await expect(run()).rejects.not.toBeInstanceOf(MainSessionFault);
+  expect(requests.at(-1)).toBe(`${readSession}/turns/new`);
 });
 
 test("private web turn never subscribes to drafts, reads tool logs, or infers a file", async () => {
@@ -895,7 +976,21 @@ test("webhook readiness waits for the authorized registry, not a successful file
   expect(requests.every((request) => request.startsWith("GET "))).toBeTrue();
 });
 
-test("only followups in a verified busy workspace skip setup without mounting anything", async () => {
+test("rotation skips setup for a verified idle target when other work is pending", async () => {
+  const { space, state, requests } = await fixture();
+  const prepare = () => space.prepareAgent!(sessionId, "mod", true, false);
+  await prepare();
+  expect(requests.slice(-2)).toEqual([readSession, "GET /api/spaces/mine/mods"]);
+  state.session.activeTurn = { id: "active" };
+  await expect(prepare()).rejects.toThrow("conflict");
+  state.session.activeTurn = null;
+  await expect(space.prepareAgent!(sessionId, "foreign", true, false)).rejects.toThrow("conflict");
+  state.mounted = false;
+  await expect(prepare()).rejects.toThrow("conflict");
+  expect(requests.every((request) => request.startsWith("GET "))).toBeTrue();
+});
+
+test("followups in a verified busy workspace skip setup without mounting anything", async () => {
   const { space, state, requests } = await fixture();
   const prepare = (busy: boolean) => space.prepareAgent!(sessionId, "mod", busy, true);
   await prepare(true);

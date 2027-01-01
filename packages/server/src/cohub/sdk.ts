@@ -223,14 +223,18 @@ function bind(client: CohubClient, space: Space, user: string): AssistantSpace {
         item.archivedAt == null &&
         !item.activeTurn &&
         !item.lastMessageId &&
-        !item.lastMessageAt &&
         !item.lastTurnIssue &&
         !item.totalMessages &&
         !item.totalToolCalls;
       if (!ProductId.safeParse(session.id).success || !fresh(session))
         throw new Error("Unexpected main session");
       const index = await space.session(session.id).turns.index({ limit: 1 });
-      if (!fresh(index.session) || index.hasMore !== false || index.turns.length !== 0)
+      if (
+        !fresh(index.session) ||
+        index.hasMore !== false ||
+        !Array.isArray(index.turns) ||
+        index.turns.length !== 0
+      )
         throw new Error("Unexpected main session");
       return session.id;
     },

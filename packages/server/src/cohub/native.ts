@@ -7,12 +7,7 @@ import {
   type SessionTurnResponse,
 } from "@neta-art/cohub";
 import { readPromptCache } from "./prompt-cache";
-import {
-  beforeAcceptance,
-  MainSessionFault,
-  noObservedEffects,
-  overflowAfterCompaction,
-} from "./session-fault";
+import { compactionFailure, MainSessionFault, rejectedSession } from "./session-fault";
 import { sourceText } from "./stream";
 import type { Prompt, Reply, Steering } from "./types";
 
@@ -77,7 +72,7 @@ function accepted(
     (liveFollowup && !ProductId.safeParse(turn.id).success) ||
     (!linked &&
       !["queued", "running", "completed"].includes(turn.status) &&
-      !(observeFailure && overflowAfterCompaction(turn))) ||
+      !(observeFailure && compactionFailure(turn))) ||
     ((turn.userText != null || turn.userContent != null) && sourceText(turn) !== text)
   )
     throw new Error("Native prompt rejected");
@@ -109,7 +104,7 @@ export async function submitNative(
       cache !== null && Date.now() - cache.completedAtMs >= (cache.ttlMs ?? 45 * 60_000),
     content: [{ type: "text", text }],
   });
-  const result = await beforeAcceptance(space.session(sessionId), request);
+  const result = await request.catch(rejectedSession);
   const { turn } = accepted(
     result,
     space,
@@ -119,10 +114,31 @@ export async function submitNative(
     input.liveFollowup,
     observeFailure,
   );
-  return { turnId: turn.id, status: turn.status, noEffects: noObservedEffects(turn) };
+  return { turnId: turn.id, status: turn.status };
 }
 
-type ExpectedTurn = { text: string; status: SessionTurnRecord["status"]; noEffects: boolean };
+type ExpectedTurn = { text: string; status: SessionTurnRecord["status"] };
+
+async function repeatedCorruption(
+  space: Space,
+  user: string,
+  current: SessionTurnRecord,
+  signal: AbortSignal,
+) {
+  const { sessionId, sequence } = current;
+  if (!Number.isSafeInteger(sequence)) return false;
+  const { session, turns } = await space
+    .session(sessionId)
+    .turns.listPaginated({ limit: 2, direction: "older" }, { signal });
+  signal.throwIfAborted();
+  if (session.activeTurn || turns.length !== 2) return false;
+  const latest = turns.find((turn) => turn.sequence === sequence);
+  const prior = turns.find((turn) => turn.sequence === sequence - 1);
+  if (!latest || !prior || prior.id === current.id) return false;
+  verifyNative({ session, turn: latest }, space, user, sessionId, current.id);
+  verifyNative({ session, turn: prior }, space, user, sessionId, prior.id);
+  return compactionFailure(latest) === "corrupt" && compactionFailure(prior) === "corrupt";
+}
 
 async function waitTurn(
   space: Space,
@@ -133,14 +149,12 @@ async function waitTurn(
   expected?: ExpectedTurn,
 ) {
   const target = space.session(sessionId);
-  let noEffects = expected?.noEffects ?? false;
   for (;;) {
     signal.throwIfAborted();
     const result = await target.turns.get(turnId, { signal });
     signal.throwIfAborted();
     verifyNative(result, space, user, sessionId, turnId);
     const { turn } = result;
-    noEffects &&= noObservedEffects(turn);
     if (
       (expected?.status === "completed" || expected?.status === "failed") &&
       turn.status !== expected.status
@@ -148,10 +162,14 @@ async function waitTurn(
       throw new Error("Unexpected native status");
     if (SETTLED_TURN_STATUSES.some((status) => status === turn.status)) {
       if (expected && sourceText(turn) !== expected.text) throw new Error("Unexpected native task");
-      if (expected && !result.session.activeTurn && overflowAfterCompaction(turn)) {
-        const retrySafe =
-          noEffects && turn.userContent != null && turn.intermediateSummary?.toolCallCount === 0;
-        throw new MainSessionFault("overflow", retrySafe);
+      if (expected && !result.session.activeTurn) {
+        const fault = compactionFailure(turn);
+        // Accepted turns can have effects even when no tool counter was persisted.
+        if (
+          fault === "overflow" ||
+          (fault === "corrupt" && (await repeatedCorruption(space, user, turn, signal)))
+        )
+          throw new MainSessionFault(fault);
       }
       return turn;
     }
@@ -239,7 +257,6 @@ async function steerUserFollowup(space: Space, user: string, input: Prompt, turn
   )
     return;
   await target.steerTurn(turnId);
-  return true;
 }
 
 export async function* privateStream(
@@ -254,19 +271,12 @@ export async function* privateStream(
   signal.throwIfAborted();
   if (outputDir !== undefined && (!outputDir || (await space.files.stat(outputDir, { signal }))))
     throw new Error("Invalid delivery target");
-  const { turnId, status, noEffects } = await submitNative(
-    client,
-    space,
-    user,
-    { ...input, signal },
-    true,
-  );
+  const { turnId, status } = await submitNative(client, space, user, { ...input, signal }, true);
   input.onAccepted?.(turnId);
-  // A failed steer request can still have interrupted another turn. Never replay it.
-  const steered =
-    input.liveFollowup &&
-    status === "queued" &&
-    (await steerUserFollowup(space, user, input, turnId).catch(() => true));
+  if (input.liveFollowup && status === "queued") {
+    // Steering is best effort: the accepted prompt may already have become its own turn.
+    await steerUserFollowup(space, user, input, turnId).catch(() => {});
+  }
   const root = await completedNativeTurn(
     space,
     user,
@@ -274,7 +284,7 @@ export async function* privateStream(
     turnId,
     signal,
     input.liveFollowup,
-    { text: input.text, status, noEffects: noEffects && !steered },
+    { text: input.text, status },
   );
   if (!root) throw new Error("Native turn did not complete");
   yield { done: true, turnId, text: "", ...(root !== turnId && { mergedIntoTurnId: root }) };
