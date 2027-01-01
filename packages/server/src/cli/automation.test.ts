@@ -268,6 +268,21 @@ test("failed schedule staging (including lost create acknowledgments) and SQLite
   expect(findLoop(pm, paused).cohubCronJobId).toBe(before[1].id);
 });
 
+test("rollback never revives a concurrently suspended job or leaves two checks active", async () => {
+  const { pm, space, create } = await fixture();
+  const id = await create(schedule);
+  const [old] = await space.listCronJobs();
+  const staged = await prepareEpochLoops(pm, await space.createSession("main"));
+  spyOn(space, "deleteCronJob").mockRejectedValueOnce(new Error("cleanup failed"));
+  await expect(staged.rollback()).rejects.toThrow("unavailable");
+  expect((await space.listCronJobs()).filter((job) => job.enabled)).toEqual([old]);
+  const retry = await prepareEpochLoops(pm, await space.createSession("main"));
+  pm.db.update(loops).set({ enabled: false }).where(eq(loops.id, id)).run();
+  expect(() => pm.db.transaction(retry.commit)).toThrow("conflict");
+  await retry.rollback();
+  expect((await space.listCronJobs()).some((job) => job.enabled)).toBeFalse();
+});
+
 test("wrong schedule ownership fails closed; a deleted main's missing job is rebuilt", async () => {
   const { ctx, pm, space, create } = await fixture();
   const id = await create(schedule);

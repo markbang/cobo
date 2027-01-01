@@ -1,8 +1,8 @@
-import { and, eq, sql } from "drizzle-orm";
-import type { CronJob, CronSpec } from "./cohub";
+import { and, eq, ne, sql } from "drizzle-orm";
+import type { AssistantSpace, CronJob, CronSpec } from "./cohub";
 import { loops } from "./db";
 import { fail } from "./errors";
-import { loopPrompt } from "./loops";
+import { findLoop, loopPrompt } from "./loops";
 import { verifyCron } from "./provision";
 import type { Workspace } from "./service";
 import { forBot } from "./team";
@@ -20,6 +20,21 @@ function matches(job: CronJob, spec: CronSpec) {
     job.cronExpression === spec.cronExpression &&
     job.timezone === spec.timezone
   );
+}
+
+async function discard(space: AssistantSpace, job: CronJob, spec: CronSpec) {
+  if (!matches(job, spec)) fail("conflict");
+  // A failed DELETE may have committed remotely. Confirm the destination is
+  // absent or disabled before restoring its predecessor.
+  await space.deleteCronJob(job.id).catch(() => {});
+  const leftover = (await space.listCronJobs()).find((item) => item.id === job.id);
+  if (!leftover) return true;
+  if (!matches(leftover, spec)) fail("conflict");
+  if (leftover.enabled) {
+    await space.toggleCronJob(job.id, false);
+    await verifyCron(space, job.id, spec, false);
+  }
+  return false;
 }
 
 export async function prepareEpochLoops(ctx: Workspace, nextId: string) {
@@ -41,7 +56,12 @@ export async function prepareEpochLoops(ctx: Workspace, nextId: string) {
       !id ||
       trigger.kind !== "schedule" ||
       scheduleCron !== trigger.cron ||
-      timezone !== trigger.timezone
+      timezone !== trigger.timezone ||
+      db
+        .select({ id: loops.id })
+        .from(loops)
+        .where(and(eq(loops.userId, userId), eq(loops.cohubCronJobId, id), ne(loops.id, loop.id)))
+        .get()
     )
       fail("conflict");
     const spec = {
@@ -65,7 +85,7 @@ export async function prepareEpochLoops(ctx: Workspace, nextId: string) {
 
   async function rollback() {
     let failed = false;
-    for (const { before, replacement, spec } of staged.toReversed()) {
+    for (const { loop, before, replacement, spec } of staged.toReversed()) {
       try {
         // Creation can succeed upstream even when its response is lost. Only the fresh,
         // previously empty target and this exact schedule are eligible for compensation.
@@ -75,14 +95,12 @@ export async function prepareEpochLoops(ctx: Workspace, nextId: string) {
         );
         if (created.length > 1) fail("conflict");
         const [job] = created;
-        if (job) {
-          if (!matches(job, spec)) fail("conflict");
-          if (job.enabled) {
-            await space.toggleCronJob(job.id, false);
-            await verifyCron(space, job.id, spec, false);
-          }
-        }
+        if (job && !(await discard(space, job, spec))) failed = true;
+        // A concurrent run observer may have suspended this loop while we staged it.
         if (before?.enabled) {
+          const binding = findLoop(ctx, loop.id);
+          if (binding.cohubCronJobId !== before.id) fail("conflict");
+          if (!binding.enabled) continue;
           const old = { ...spec, sessionId: mainSessionId };
           if (!current.find((row) => row.id === before.id)?.enabled) {
             await verifyCron(space, before.id, old, false);
@@ -90,7 +108,6 @@ export async function prepareEpochLoops(ctx: Workspace, nextId: string) {
           }
           await verifyCron(space, before.id, old);
         }
-        if (job) await space.deleteCronJob(job.id);
       } catch {
         failed = true;
       }
@@ -125,6 +142,7 @@ export async function prepareEpochLoops(ctx: Workspace, nextId: string) {
   return {
     rollback,
     commit() {
+      if (!db.$client.inTransaction) fail("conflict");
       for (const { loop, replacement } of moves) {
         const saved = db
           .update(loops)
