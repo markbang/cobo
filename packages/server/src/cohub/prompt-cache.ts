@@ -1,5 +1,6 @@
 import {
   isAgentTurn,
+  SETTLED_TURN_STATUSES,
   type CohubClient,
   type SessionTurnIndexResponse,
   type SessionTurnsPaginatedResponse,
@@ -12,8 +13,14 @@ type Space = ReturnType<CohubClient["space"]>;
 
 export async function recentTurnIndex(
   target: ReturnType<Space["session"]>,
-  { limit, owner, skipActive }: { limit: number; owner?: string; skipActive?: boolean },
+  {
+    limit,
+    owner,
+    skipActive,
+    signal,
+  }: { limit: number; owner?: string; skipActive?: boolean; signal?: AbortSignal },
 ) {
+  let activeId: string | undefined;
   function usable({ session, turns }: SessionTurnIndexResponse | SessionTurnsPaginatedResponse) {
     if (session.id !== target.id || session.spaceId !== target.spaceId)
       throw new Error("Unexpected native session");
@@ -21,7 +28,11 @@ export async function recentTurnIndex(
     if (turns.some((turn) => turn.sessionId !== target.id))
       throw new Error("Unexpected cache history");
     if (owner) requireUnarchived(session);
-    return !skipActive || !session.activeTurn;
+    const active = session.activeTurn;
+    if (!active) return true;
+    if (skipActive || !active.id || (active.status && active.status !== "running")) return false;
+    activeId ??= active.id;
+    return active.id === activeId;
   }
 
   const first = await target.turns.index({ limit });
@@ -34,23 +45,34 @@ export async function recentTurnIndex(
   const [tip] = probe.turns;
   if (!tip || !Number.isSafeInteger(tip.sequence) || tip.sequence <= limit) return null;
   const cursor = tip.sequence - limit;
+  const settled = (turn: SessionTurnIndexResponse["turns"][number]) =>
+    SETTLED_TURN_STATUSES.some((status) => status === turn.status);
+  if (first.turns.some((turn) => turn.sequence <= cursor && !settled(turn))) return null;
+
+  // Only overlapping submissions check the gap. Read the live tail last to catch a moving tip.
+  if (!skipActive) {
+    let covered = first.turns.at(-1)?.sequence ?? 0;
+    if (!Number.isSafeInteger(covered) || covered < 1) return null;
+    while (covered < cursor) {
+      signal?.throwIfAborted();
+      const size = Math.min(limit, cursor - covered);
+      const page = await target.turns.index({ cursor: covered, limit: size });
+      if (
+        !usable(page) ||
+        page.turns.length !== size ||
+        page.turns.some((turn, i) => turn.sequence !== covered + i + 1 || !settled(turn))
+      )
+        return null;
+      covered += size;
+    }
+  }
+  signal?.throwIfAborted();
   const recent = await target.turns.index({ cursor, limit });
   if (!usable(recent) || recent.hasMore) return null;
   if (!recent.turns.some((turn) => turn.id === tip.id && turn.sequence === tip.sequence))
     return null;
   const running = recent.turns.find((turn) => turn.status === "running");
-  if (
-    [first.session, probe.session].some(
-      ({ activeTurn }) => activeTurn && activeTurn.id !== running?.id,
-    )
-  )
-    return null;
-  if (
-    first.turns.some(
-      (turn) => turn.sequence <= cursor && (turn.status === "running" || turn.status === "queued"),
-    )
-  )
-    return null;
+  if (activeId && activeId !== running?.id) return null;
   return recent;
 }
 

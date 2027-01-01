@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { createCohubClient } from "@neta-art/cohub";
 import { ownerReportTask } from "../cli/native";
 import { loopPrompt } from "../loops";
+import { steeringTask } from "./native";
 import { SdkCohubAdapter } from "./sdk";
 import { MainSessionFault } from "./session-fault";
 
@@ -756,31 +757,35 @@ test("worker wait returns only verified outcomes and honours abort while queued"
   await expect(wait()).rejects.toThrow("Unverified");
 });
 
-async function live(withTask = false) {
+async function live(active = true) {
   const fixtureState = await fixture();
   const { state, space } = fixtureState;
-  state.history = [{ ...state.active }, { ...turn }];
+  state.history = [{ ...state.active }];
   state.active.status = "completed";
-  const users = new Set(["new", "active", "middle"]);
+  const users = new Set(["active", "middle"]);
   const outputDir = "bots/cos/deliverables/new";
+  const envelope = { delivery: "cli", bot: { slug: "cos" }, task: prompt.text, outputDir };
   const text = JSON.stringify({
-    delivery: "cli",
-    bot: { slug: "cos" },
-    task: prompt.text,
-    outputDir,
+    ...envelope,
+    task: active ? steeringTask(prompt.text) : prompt.text,
   });
   state.readback.userContent = [{ type: "text", text }];
   state.readback.userText = text;
   const events: unknown[] = [];
   async function consume(signal?: AbortSignal) {
+    state.history = state.history.filter((item) => item.id !== turn.id);
     for await (const reply of space.stream({
       ...prompt,
-      ...(withTask && { task: prompt.text, outputDir }),
-      text,
+      task: prompt.text,
+      outputDir,
+      text: JSON.stringify(envelope),
       signal,
       liveFollowup: true,
       isUserTurn: (id) => users.has(id),
-      onAccepted: (id) => events.push(id),
+      onAccepted(id) {
+        state.history.push(turn);
+        events.push(id);
+      },
     }))
       events.push(reply);
     return events;
@@ -972,7 +977,7 @@ test.each([
   "uncertain",
   "conflicting active",
 ])("a queued user follows but never interrupts %s work", async (kind) => {
-  const { state, users, consume, requests, prompts, text } = await live(true);
+  const { state, users, consume, requests, prompts, text } = await live(false);
   if (kind === "internal") users.delete("active");
   if (kind === "queued internal") state.history.push({ ...turn, id: "report" });
   if (kind === "raced") state.history[0].status = "completed";
@@ -1006,7 +1011,7 @@ test.each([true, false])(
         intent: "followup",
       },
     ]);
-    expect(requests.slice(2)).toEqual([
+    expect(requests.slice(3)).toEqual([
       "POST /api/spaces/mine/prompt",
       "GET /api/sessions/main/turns/index",
       "POST /api/spaces/mine/sessions/main/turns/new/steer",

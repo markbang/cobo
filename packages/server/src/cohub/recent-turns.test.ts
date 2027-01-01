@@ -26,6 +26,7 @@ function fixture(count: number) {
   const queued = { ...history[count - 1], id: "new", status: "queued", sequence: count + 1 };
   const reads: string[] = [];
   const compact: boolean[] = [];
+  const sent: string[] = [];
   const steered: string[] = [];
   const sessions = new Map<
     number,
@@ -59,8 +60,12 @@ function fixture(count: number) {
             { id: "custom", provider: "cohub", model: { promptCache: { short: 300, long: 3600 } } },
           ],
         });
+      if (pathname === "/api/spaces/mine/fs/stat")
+        return Response.json({ code: "path_not_found" }, { status: 404 });
       if (pathname === "/api/spaces/mine/prompt") {
-        compact.push(JSON.parse(String(init.body)).compactFirst);
+        const body = JSON.parse(String(init.body));
+        sent.push(body.content[0].text);
+        compact.push(body.compactFirst);
         history.push(queued);
         return Response.json({ mode: "immediate", session, turn: queued });
       }
@@ -71,7 +76,7 @@ function fixture(count: number) {
       if (pathname === `${turns}/new`)
         return Response.json({
           session,
-          turn: { ...queued, userText: prompt.text, status: "completed" },
+          turn: { ...queued, userText: sent.at(-1), status: "completed" },
         });
       throw new Error(`Unexpected request: ${pathname}`);
     }) as typeof fetch,
@@ -79,13 +84,18 @@ function fixture(count: number) {
   cleanups.push(() => client.dispose());
   const space = client.space(session.spaceId);
   const submit = () => submitNative(client, space, session.userUuid, prompt);
-  const follow = () =>
+  const outputDir = `bots/cos/deliverables/${crypto.randomUUID()}`;
+  const follow = (onAccepted?: () => void, overlap = true) =>
     privateStream(client, space, session.userUuid, {
       ...prompt,
+      text: JSON.stringify({ delivery: "cli", task: prompt.text, outputDir }),
+      task: prompt.text,
+      outputDir,
       liveFollowup: true,
-      isUserTurn: (id) => id === `t${count}`,
+      isUserTurn: overlap ? (id) => id === `t${count}` || id === "next-user" : undefined,
+      onAccepted,
     }).next();
-  return { history, reads, sessions, compact, steered, submit, follow };
+  return { history, reads, sessions, compact, sent, steered, submit, follow };
 }
 
 test("a complete cache index needs no extra reads", async () => {
@@ -137,6 +147,18 @@ test.each([1, 2, 3])(
   },
 );
 
+test("a non-overlapping live user prompt still uses only the bounded cache reads", async () => {
+  const { follow, reads, sent, steered } = fixture(1010);
+  await follow(undefined, false);
+  expect(reads).toEqual([
+    "/index?limit=10",
+    "?limit=1&direction=older",
+    "/index?cursor=1000&limit=10",
+  ]);
+  expect(JSON.parse(sent[0]).task).toBe(prompt.text);
+  expect(steered).toBeEmpty();
+});
+
 test("a live follow-up after 200 turns steers only the verified queued ID", async () => {
   const { follow, history, reads, steered, compact } = fixture(200);
   history.at(-1)!.status = "running";
@@ -146,9 +168,69 @@ test("a live follow-up after 200 turns steers only the verified queued ID", asyn
   expect(reads.slice(3)).toEqual([
     "/index?limit=100",
     "?limit=1&direction=older",
+    "/index?cursor=100&limit=1",
     "/index?cursor=101&limit=100",
   ]);
 });
+
+test.each([21, 56, 100, 301, 1010])(
+  "frame and steer a verified user after %i turns",
+  async (count) => {
+    const { follow, history, sent, steered, reads } = fixture(count);
+    history.at(-1)!.status = "running";
+    await follow();
+    expect(JSON.parse(sent[0]).task).toStartWith("<system-reminder>");
+    expect(steered).toEqual(["new"]);
+    if (count < 100) expect(reads).toHaveLength(2);
+  },
+);
+
+test("a running user in the middle of the index can take another verified queued follow-up", async () => {
+  const { follow, history, sent, steered } = fixture(21);
+  Object.assign(history[10], { id: "next-user", status: "running" });
+  history.at(-1)!.status = "queued";
+  await follow();
+  expect(JSON.parse(sent[0]).task).toStartWith("<system-reminder>");
+  expect(steered).toEqual(["new"]);
+});
+
+test.each(["queued", "suspended", "abort_requested", "running"])(
+  "an unresolved %s outside the old cache tail blocks framing and steering",
+  async (status) => {
+    for (const [count, position] of [
+      [21, 11],
+      [100, 40],
+      [200, 1],
+      [410, 201],
+    ]) {
+      const { follow, history, sent, steered } = fixture(count);
+      history[position - 1].status = status;
+      history.at(-1)!.status = "running";
+      await follow(() => {
+        history[position - 1].status = "completed";
+      });
+      expect(JSON.parse(sent[0]).task).toBe(prompt.text);
+      expect(steered).toBeEmpty();
+    }
+  },
+);
+
+test.each(["idle", "changed user", "new blocker", "not queued"])(
+  "never promote a stale steering decision when acceptance races: %s",
+  async (kind) => {
+    const { follow, history, sent, steered } = fixture(410);
+    const active = history.at(-1)!;
+    if (kind !== "idle") active.status = "running";
+    await follow(() => {
+      if (kind === "idle") active.status = "running";
+      if (kind === "changed user") active.id = "next-user";
+      if (kind === "new blocker") history[200].status = "suspended";
+      if (kind === "not queued") history.at(-1)!.status = "cancelled";
+    });
+    expect(JSON.parse(sent[0]).task.startsWith("<system-reminder>")).toBe(kind !== "idle");
+    expect(steered).toBeEmpty();
+  },
+);
 
 test.each(["foreign", "internal", "chat", "earlier queue", "changed active"])(
   "never steer on unsafe long-session history: %s",
