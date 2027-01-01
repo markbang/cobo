@@ -73,6 +73,28 @@ async function checkContents(surface: Locator, kind: string, name: string, headi
   }
 }
 
+async function previewCountAfterScroll(page: Page, previews: string[], beforeScroll: number) {
+  const cards = page.locator(".artifact:has(> .artifact-open)");
+  const visible = await cards.evaluateAll((nodes: Element[]) => {
+    if (!nodes.length) return [];
+    return new Promise<number[]>((resolve) => {
+      const observer = new IntersectionObserver((entries) => {
+        observer.disconnect();
+        resolve(entries.filter((e) => e.isIntersecting).map((e) => nodes.indexOf(e.target)));
+      });
+      for (const node of nodes) observer.observe(node);
+    });
+  });
+  expect(visible.length).toBeGreaterThan(0);
+  for (const index of visible) {
+    const excerpt = cards.nth(index).locator(".artifact-excerpt > :is(.prose, pre, img, iframe)");
+    await expect(excerpt).toHaveCount(1);
+  }
+  const requests = previews.slice(beforeScroll);
+  expect(requests).toEqual([...new Set(requests)]);
+  return previews.length;
+}
+
 async function checkCard(
   card: Locator,
   kind: string,
@@ -325,6 +347,7 @@ for (const mobile of [false, true]) {
             await expect(card.locator(".byline")).toHaveCount(0);
             await expect(card).toHaveAttribute("data-continued", String(index > 0));
           }
+          const beforeScroll = previews.length;
           const { button, inline } = await checkCard(card, kind, name, heading, mobile);
           const response = responses.get(preview)!;
           expect(response.ok()).toBe(true);
@@ -332,7 +355,7 @@ for (const mobile of [false, true]) {
           if (kind === "html") expect(response.headers()["content-type"]).toContain("text/plain");
           const prefix = inPanel ? `${device}-panel` : device;
           await capture(page, `${prefix}-inline-${kind}`);
-          const count = previews.length;
+          const count = await previewCountAfterScroll(page, previews, beforeScroll);
           const initial = await inline.boundingBox();
           const top = await scroll();
           if (index === 0) await button.press("Space");
@@ -380,9 +403,10 @@ for (const mobile of [false, true]) {
       await expect(draft).toHaveValue(unsent);
       const first = articles.nth(start + 1);
       const direct = first.getByRole("button", { name: /^(打开|Open) / });
+      const beforeScroll = previews.length;
       await direct.scrollIntoViewIfNeeded();
       await checkContents(first, "markdown", `${heading}.md`, heading);
-      const count = previews.length;
+      const count = await previewCountAfterScroll(page, previews, beforeScroll);
       const reading = await scroll();
       await direct.press("Enter");
       const modal = page.getByRole("dialog", { name: `${heading}.md` });
