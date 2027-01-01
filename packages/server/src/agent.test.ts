@@ -183,17 +183,21 @@ function fixture() {
           run: {
             id: `check-${userUuid}`,
             spaceId,
-            status: "completed",
-            result: observed.probeResult ?? {
-              ok: fault !== "probe",
-              output: observed.probeOutput,
-              content: [],
-              exitCode: fault === "probe" ? 1 : 0,
-              truncated: false,
-              durationMs: 12,
-              termination: null,
-              outputTruncated: false,
-            },
+            status: fault === "probe-failed" ? "failed" : "completed",
+            errorMessage: fault === "probe-error" ? "setup failed" : null,
+            result:
+              fault === "probe-legacy"
+                ? undefined
+                : (observed.probeResult ?? {
+                    ok: fault !== "probe",
+                    output: observed.probeOutput,
+                    content: [],
+                    exitCode: fault === "probe" ? 1 : 0,
+                    truncated: false,
+                    durationMs: 12,
+                    termination: { reason: "exited", exitCode: fault === "probe" ? 1 : 0 },
+                    outputTruncated: false,
+                  }),
           },
         });
       if (path === `${root}/fs/file`) {
@@ -591,7 +595,7 @@ test("installation is opt-in, non-destructive, idle-only, verified and retryable
         "test -f /mods/cobo/.agents/SYSTEM.md",
         "test ! -L /mods/cobo/.agents/SYSTEM.md",
         "test -s /mods/cobo/.agents/SYSTEM.md",
-        "/bin/bash /mods/cobo/.cohub/setup.sh >/dev/null",
+        "/bin/bash /mods/cobo/.cohub/setup.sh",
         "test ! -L /workspace/.agents",
         "test -f /workspace/.agents/SYSTEM.md",
         "test ! -L /workspace/.agents/SYSTEM.md",
@@ -629,21 +633,36 @@ test("the actual preflight isolates setup output and reads the Mod with a system
     .replaceAll("/mods/cobo", '"$MOD"')
     .replaceAll("/home/node", '"$HOME"')
     .replaceAll("/workspace", '"$PWD"');
-  function probe() {
-    const result = Bun.spawnSync(["/bin/sh", "-c", command], {
+  function probe(code = 0) {
+    const result = Bun.spawnSync(["/bin/sh", "-c", `{ ${command}; } 2>&1`], {
       cwd: home,
       env: { HOME: home, MOD: mod, PATH: `${home}/.local/bin:${process.env.PATH}` },
     });
-    expect(result.exitCode).toBe(0);
+    expect(result.exitCode).toBe(code);
     return result.stdout.toString();
   }
   expect(probe()).toBe("");
   writeFileSync(join(home, ".local/bin/grep"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
   const setup = join(mod, ".cohub/setup.sh");
-  writeFileSync(setup, `echo ${marker}\n${readFileSync(setup, "utf8")}`);
+  const original = readFileSync(setup, "utf8");
+  writeFileSync(setup, `echo ${marker} >&2\n${original}`);
+  expect(probe()).toBe("");
+  writeFileSync(setup, `echo ${marker}\n${original}`);
+  const cmp = join(home, ".local/bin/cmp");
+  writeFileSync(cmp, `#!/bin/sh\necho ${marker} >&2\ncommand -p cmp "$@"\n`, { mode: 0o755 });
+  const cli = join(mod, "tools/cli.ts");
+  appendFileSync(cli, `\nconsole.error("${marker}");\n`);
   expect(probe()).toBe("");
   appendFileSync(guide, `\n${marker}\n`);
   expect(probe()).toBe(`${marker}\n`);
+  writeFileSync(cli, `console.error("${marker}"); process.exit(7);`);
+  expect(probe(7)).toBe("");
+  writeFileSync(cmp, "#!/bin/sh\nexit 8\n");
+  expect(probe(8)).toBe("");
+  const system = join(home, ".agents/SYSTEM.md");
+  writeFileSync(system, "handwritten");
+  expect(probe(1)).toBe("");
+  expect(readFileSync(system, "utf8")).toBe("handwritten");
 });
 
 test("failed probes log only a fixed category without changing the public error", async () => {
@@ -843,6 +862,7 @@ test("SDK command output and legacy stdout require exact, complete and consisten
     { stdout: marker, stderr: "private output" },
     { stdout: `${marker}\n` },
     { output: marker, stdout: marker },
+    { output: marker, termination: null },
   ]) {
     observed.probeResult = { exitCode: 0, ...evidence };
     expect(await full()).toBeFalse();
@@ -859,14 +879,46 @@ test("SDK command output and legacy stdout require exact, complete and consisten
     { output: marker, stdout: [marker] },
     { output: marker, truncated: true },
     { output: marker, outputTruncated: true },
-    { stdout: marker, ok: false },
-    { output: marker, exitCode: undefined },
+    { output: marker, stderr: marker },
+    { output: marker, termination: { reason: "exited", exitCode: 0, outputTruncated: true } },
   ]) {
     observed.probeResult = { exitCode: 0, ...evidence };
     expect(await full()).toBeTrue();
     observed.probeResult = undefined;
     expect(await full()).toBeTrue();
   }
+  observed.fault = "probe-legacy";
+  expect(await full()).toBeTrue();
+});
+
+test("failed or contradictory command receipts never start the agent", async () => {
+  const { start, observed } = fixture();
+  const { alice } = start();
+  const owner = (await alice.workbench()).viewer.id;
+  const submit = () => alice.sendMessage({ text: "Start" }, owner);
+  const success = { ok: true, exitCode: 0, output: "cobo-context-delta-v1\n" };
+  for (const evidence of [
+    {},
+    { ok: false },
+    { ...success, exitCode: undefined },
+    { ...success, ok: false },
+    { ...success, exitCode: 1 },
+    { ...success, exitCode: "0" },
+    { ...success, termination: "exited" },
+    { ...success, termination: { reason: "exited" } },
+    { ...success, termination: { reason: "exited", exitCode: 1 } },
+    { ...success, termination: { reason: "timed_out", exitCode: 0 } },
+    { ...success, termination: { reason: "aborted", exitCode: 0 } },
+  ]) {
+    observed.probeResult = evidence;
+    await expect(submit()).rejects.toMatchObject({ status: 503, code: "unavailable" });
+  }
+  observed.probeResult = success;
+  for (const fault of ["probe-failed", "probe-error"]) {
+    observed.fault = fault;
+    await expect(submit()).rejects.toMatchObject({ status: 503, code: "unavailable" });
+  }
+  expect(observed.prompts).toBeEmpty();
 });
 
 test("accepted failures can seed a delta but hashed user turns never offer file retry, even after recovery", async () => {

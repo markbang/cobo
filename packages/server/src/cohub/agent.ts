@@ -1,5 +1,6 @@
 import { ProductId } from "@cobo/protocol";
 import { SETTLED_TURN_STATUSES, type CohubClient, type SessionTurnResponse } from "@neta-art/cohub";
+import { z } from "zod";
 import { fail } from "../errors";
 import { verifyNative } from "./native";
 import { getMainSession, MainSessionFault, requireUnarchived } from "./session-fault";
@@ -151,10 +152,17 @@ export async function prepareAgent(
   }
 }
 
+const successfulCommand = z.looseObject({
+  exitCode: z.literal(0),
+  ok: z.literal(true).optional(),
+  termination: z.looseObject({ reason: z.literal("exited"), exitCode: z.literal(0) }).nullish(),
+});
+
 async function probe(client: CohubClient, space: Space) {
   const { taskRunId } = await space.runCommand({
+    // Cohub merges stdout and stderr. Only the capability check may emit output.
     command: [
-      "test ! -e /mods/cobo/bin/cobo",
+      "{ test ! -e /mods/cobo/bin/cobo",
       ...["AGENTS.md", ".cohub/APPEND_SYSTEM.md", ".agents/skills/cobo-delivery/SKILL.md"].flatMap(
         (path) =>
           ["v2", "v3"].map(
@@ -164,40 +172,43 @@ async function probe(client: CohubClient, space: Space) {
       "test -r /mods/cobo/tools/cobo.ts",
       "command -p grep -Fq cobo-memory-v1 /mods/cobo/tools/cobo.ts",
       "test -r /mods/cobo/tools/memory-state.ts",
-      "command -v flock >/dev/null",
-      "command -v node >/dev/null",
+      "command -v flock",
+      "command -v node",
       "command -p grep -Fq cobo-memory-v1 /mods/cobo/.agents/skills/cobo-memory/SKILL.md",
       "test -f /mods/cobo/.agents/SYSTEM.md",
       "test ! -L /mods/cobo/.agents/SYSTEM.md",
       "test -s /mods/cobo/.agents/SYSTEM.md",
-      "/bin/bash /mods/cobo/.cohub/setup.sh >/dev/null",
+      "/bin/bash /mods/cobo/.cohub/setup.sh",
       "test ! -L /workspace/.agents",
       "test -f /workspace/.agents/SYSTEM.md",
       "test ! -L /workspace/.agents/SYSTEM.md",
       "cmp -s /mods/cobo/.agents/SYSTEM.md /workspace/.agents/SYSTEM.md",
       'test "$(command -v cobo)" = /home/node/.local/bin/cobo',
-      "cobo --help >/dev/null",
-      `if test ! -L /mods/cobo/AGENTS.md && command -p grep -Fq ${deltaMarker} /mods/cobo/AGENTS.md; then echo ${deltaMarker}; fi`,
+      "cobo --help; } >/dev/null 2>&1",
+      `if test ! -L /mods/cobo/AGENTS.md && command -p grep -Fq ${deltaMarker} /mods/cobo/AGENTS.md; then echo ${deltaMarker}; else test "$?" -eq 1; fi 2>/dev/null`,
     ].join(" && "),
   });
   const run = await client.tasks.wait(taskRunId, { timeoutMs: 60_000 });
-  const { result } = run;
-  const command = result && typeof result === "object" && "exitCode" in result ? result : null;
   if (
     run.id !== taskRunId ||
     run.spaceId !== space.id ||
     run.status !== "completed" ||
-    (command && command.exitCode !== 0)
+    run.errorMessage
   )
     fail("unavailable");
+  // Legacy completed tasks may omit the result entirely, never proving delta support.
+  if (run.result === undefined) return false;
+  const command = successfulCommand.safeParse(run.result).data;
+  if (!command) fail("unavailable");
+  const { termination } = command;
   if (
-    !command ||
-    ("ok" in command && command.ok !== true) ||
     ("truncated" in command && command.truncated !== false) ||
-    ("outputTruncated" in command && command.outputTruncated !== false)
+    ("outputTruncated" in command && command.outputTruncated !== false) ||
+    (termination && "outputTruncated" in termination && termination.outputTruncated !== false) ||
+    ("output" in command && command.stderr)
   )
     return false;
-  const output = "output" in command ? command.output : "stdout" in command ? command.stdout : null;
+  const output = "output" in command ? command.output : command.stdout;
   return (
     (output === deltaMarker || output === `${deltaMarker}\n`) &&
     (!("stdout" in command) || command.stdout === output)

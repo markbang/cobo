@@ -63,9 +63,9 @@ export function sandbox(workspace: string, origin: string, legacyMod = false) {
           assert.ok(readFileSync(join(mod, file), "utf8").includes(marker));
         }
       }
-      assert.ok(command.includes("/bin/bash /mods/cobo/.cohub/setup.sh >/dev/null && "));
+      assert.ok(command.startsWith("{ test ! -e /mods/cobo/bin/cobo && "));
+      assert.ok(command.includes("/bin/bash /mods/cobo/.cohub/setup.sh && "));
       assert.match(command, /command -v cobo/);
-      assert.ok(command.includes("cobo --help >/dev/null && "));
       const options = { cwd: workspace, env, encoding: "utf8" } as const;
       execFileSync("/bin/bash", [join(mod, ".cohub/setup.sh")], options);
       const system = join(workspace, ".agents/SYSTEM.md");
@@ -75,15 +75,23 @@ export function sandbox(workspace: string, origin: string, legacyMod = false) {
       const resolved = execFileSync("/bin/bash", ["-c", "command -v cobo"], options).trim();
       assert.equal(resolved, join(bin, "cobo"));
       assert.match(execFileSync(resolved, ["--help"], options), /cobo say/);
-      const detect = `if test ! -L /mods/cobo/AGENTS.md && command -p grep -Fq ${delta} /mods/cobo/AGENTS.md; then echo ${delta}; fi`;
-      assert.ok(command.endsWith(detect));
+      const detect = `if test ! -L /mods/cobo/AGENTS.md && command -p grep -Fq ${delta} /mods/cobo/AGENTS.md; then echo ${delta}; else test "$?" -eq 1; fi 2>/dev/null`;
+      assert.ok(command.endsWith(`cobo --help; } >/dev/null 2>&1 && ${detect}`));
+      const check = detect.replaceAll("/mods/cobo/AGENTS.md", '"$1"');
       const output = execFileSync(
         "/bin/bash",
-        ["-c", detect.replaceAll("/mods/cobo/AGENTS.md", '"$1"'), "probe", guide],
+        ["-c", `{ ${check}; } 2>&1`, "probe", guide],
         options,
       );
       assert.equal(output, legacyMod ? "" : `${delta}\n`);
-      return { ok: true, output, exitCode: 0, truncated: false, outputTruncated: false };
+      return {
+        ok: true,
+        output,
+        exitCode: 0,
+        termination: { reason: "exited", exitCode: 0 },
+        truncated: false,
+        outputTruncated: false,
+      };
     },
     async run(token: string, args: string[], denied?: Denial) {
       const child = Bun.spawn([join(bin, "cobo"), ...args], {

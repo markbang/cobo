@@ -227,7 +227,14 @@ function envelope(text: string, main?: string) {
     assert.ok(!trace.some(({ envelope }) => envelope.outputDir === outputDir));
     if (!bot) {
       assert.deepEqual(value, { delivery: "cli", task, outputDir });
-      assert.equal(probe?.output, "cobo-context-delta-v1\n");
+      assert.deepEqual(probe, {
+        ok: true,
+        output: "cobo-context-delta-v1\n",
+        exitCode: 0,
+        termination: { reason: "exited", exitCode: 0 },
+        truncated: false,
+        outputTruncated: false,
+      });
       assert.equal(trace.at(-1)?.sessionId, main);
       const last = trace.findLast((item) => item.sessionId === main && item.envelope.bot);
       assert.ok(last);
