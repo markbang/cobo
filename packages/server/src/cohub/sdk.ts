@@ -9,7 +9,7 @@ import {
   type CohubClient,
   type SessionTurnResponse,
 } from "@neta-art/cohub";
-import { prepareAgent } from "./agent";
+import { checkScheduledTurns, prepareAgent } from "./agent";
 import {
   completedNativeTurn,
   nativeDefaults,
@@ -243,6 +243,8 @@ function bind(client: CohubClient, space: Space, user: string): AssistantSpace {
       if (session.id !== id || session.spaceId !== space.id)
         throw new Error("Unexpected session owner");
     },
+    checkScheduledTurns: (sessionId, prompts) =>
+      checkScheduledTurns(space, user, sessionId, prompts),
     prepareAgent: (sessionId, modSpaceId, busy, allowFollowup) =>
       prepareAgent(client, space, user, sessionId, modSpaceId, busy, allowFollowup),
     publishWork: (input, ownsWork) => publishWork(client.apps, space, user, input, ownsWork),

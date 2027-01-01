@@ -590,6 +590,62 @@ test.each(["handoff", "report", "worker-report"] as const)(
   },
 );
 
+test("reset checks original scheduled prompts, including a tick queued behind a handoff", async () => {
+  const { space, state, requests } = await fixture();
+  const text = loopPrompt({ id: "weekly", botId: "cos", title: "Review  changes" }, true);
+  const check = () => space.checkScheduledTurns!(sessionId, new Set([text]));
+  state.session.activeTurn = { id: "new" };
+  state.readback = {
+    ...state.readback,
+    status: "running",
+    userContent: [{ type: "text", text }],
+    userText: text.replace(/\s+/g, " "),
+  };
+  await expect(check()).rejects.toThrow("conflict");
+  const assignment = `[cobo-handoff] Review\n${text}`;
+  Object.assign(state.active, {
+    userText: assignment,
+    userContent: [{ type: "text", text: assignment }],
+  });
+  state.session.activeTurn = { id: "active" };
+  state.history = [{ ...turn }];
+  state.readback.status = "queued";
+  await expect(check()).rejects.toThrow("conflict");
+  state.readback.status = "completed";
+  await check();
+  expect(requests.every((request) => request.startsWith("GET "))).toBeTrue();
+});
+
+test("reset never treats a failed probe or unknown active turn as idle", async () => {
+  const { space, state } = await fixture();
+  const check = () => space.checkScheduledTurns!(sessionId, new Set([prompt.text]));
+  const lookup = "GET /api/sessions/main";
+  state.errors.set(lookup, [Response.json({ message: "session not found" }, { status: 404 })]);
+  await check();
+  state.session.archivedAt = ago(1);
+  await check();
+  state.session.userUuid = "other";
+  await expect(check()).rejects.toThrow();
+  state.session.userUuid = userUuid;
+  state.session.archivedAt = null;
+  for (const status of [403, 404, 503]) {
+    state.errors.set(lookup, [Response.json({}, { status })]);
+    await expect(check()).rejects.toThrow();
+  }
+  state.session.activeTurn = { id: "new" };
+  const original = { ...state.readback, status: "running" };
+  for (const patch of [
+    { userUuid: "other" },
+    { sessionId: "other" },
+    { userContent: null },
+    { userText: "wrong" },
+    { status: "unknown" },
+  ]) {
+    state.readback = { ...original, ...patch };
+    await expect(check()).rejects.toThrow();
+  }
+});
+
 test("agent loop settlement preserves the original multiline prompt and excludes private output", async () => {
   const { space, state } = await fixture();
   const original = loopPrompt({ id: "weekly", botId: "cos", title: "Review  changes" }, true);

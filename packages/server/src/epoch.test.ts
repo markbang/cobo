@@ -10,7 +10,9 @@ import { MainSessionFault } from "./cohub/session-fault";
 import { assistants, handoffBindings, handoffs, loops, messages, workers } from "./db";
 import { prepareMain, rotateMain } from "./epoch";
 import { needsBootstrap } from "./epoch-store";
+import { fail } from "./errors";
 import { createApiRuntime } from "./index";
+import { loopPrompt } from "./loops";
 import type { Workspace } from "./service";
 import { botForSession, forBot } from "./team";
 import { addMessage } from "./thread";
@@ -452,27 +454,78 @@ test("only the exact failed submission may rotate while streaming; recheck after
   expect(forBot(ctx, "cos").mainSessionId).toBe(ctx.mainSessionId);
 });
 
-test("failure committing the new binding restores the previous schedule", async () => {
-  const { ctx, db, space } = await fixture();
+async function scheduled() {
+  const runtime = await fixture();
+  const { ctx, db, space } = runtime;
+  const loop = { id: "daily", botId: ctx.botId, title: "Daily" };
   const spec = {
     sessionId: ctx.mainSessionId,
-    text: "daily",
+    text: loopPrompt(loop, true),
     cronExpression: "0 9 * * *",
     timezone: "UTC",
   };
   const job = await space.createCronJob(spec);
   db.insert(loops)
     .values({
-      id: "daily",
+      ...loop,
       userId: ctx.userId,
-      botId: ctx.botId,
-      title: "Daily",
       triggerJson: { kind: "schedule", cron: spec.cronExpression, timezone: spec.timezone },
       scheduleCron: spec.cronExpression,
       timezone: spec.timezone,
       cohubCronJobId: job,
     })
     .run();
+  space.checkScheduledTurns = async () => {};
+  return { ...runtime, job, spec };
+}
+
+test("manual reset waits for this teammate's native tick, but not another bot or delegation", async () => {
+  const { ctx, space, post, created, spec } = await scheduled();
+  const check = spyOn(space, "checkScheduledTurns").mockImplementationOnce(async () =>
+    fail("conflict"),
+  );
+  const prepare = spyOn(space, "prepareAgent");
+  expect((await post(reset)).status).toBe(409);
+  expect(check.mock.calls).toEqual([[ctx.mainSessionId, new Set([spec.text])]]);
+  expect(created).toBeEmpty();
+  expect(prepare).not.toHaveBeenCalled();
+  startHandoff(ctx);
+  startWorker(ctx);
+  expect((await post("/api/bots/pm/reset-context")).status).toBe(200);
+  expect(check).toHaveBeenCalledTimes(1);
+  expect((await post(reset)).status).toBe(200);
+  expect(check).toHaveBeenCalledTimes(3);
+  expect(() => botForSession(ctx, ctx.mainSessionId)).toThrow("forbidden");
+  expect((await space.listCronJobs())[0].sessionId).toBe(created[1]);
+});
+
+test("a tick starting during reset rolls back the staged schedule before switching", async () => {
+  const { ctx, db, space, post, job } = await scheduled();
+  const before = await space.listCronJobs();
+  const checks: boolean[] = [];
+  space.checkScheduledTurns = async () => {
+    const jobs = await space.listCronJobs();
+    checks.push(jobs.find(({ id }) => id === job)!.enabled);
+    if (jobs.length === 2) fail("conflict");
+  };
+  expect((await post(reset)).status).toBe(409);
+  expect(checks).toEqual([true, false]);
+  expect(await space.listCronJobs()).toEqual(before);
+  expect(db.select().from(loops).get()?.cohubCronJobId).toBe(job);
+  expect(forBot(ctx, "cos").mainSessionId).toBe(ctx.mainSessionId);
+});
+
+test("a hard fault still moves schedules without consulting the broken main", async () => {
+  const { ctx, space, created } = await scheduled();
+  const check = spyOn(space, "checkScheduledTurns");
+  const next = await rotateMain(ctx, new MainSessionFault("overflow"));
+  expect(check).not.toHaveBeenCalled();
+  expect(next.mainSessionId).toBe(created[0]);
+  expect((await space.listCronJobs())[0].sessionId).toBe(created[0]);
+});
+
+test("failure committing the new binding restores the previous schedule", async () => {
+  const { ctx, db, space, job } = await scheduled();
   const before = await space.listCronJobs();
   db.$client.exec(`CREATE TRIGGER refuse_swap BEFORE UPDATE OF main_session_id ON assistants
     BEGIN SELECT RAISE(ABORT, 'blocked'); END`);

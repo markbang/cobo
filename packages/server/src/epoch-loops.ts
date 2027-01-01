@@ -37,17 +37,33 @@ async function discard(space: AssistantSpace, job: CronJob, spec: CronSpec) {
   return false;
 }
 
+function loopOwner({ userId, botId }: Workspace) {
+  return and(eq(loops.userId, userId), eq(loops.botId, botId));
+}
+
+function scheduledLoops(ctx: Workspace) {
+  return ctx.db
+    .select()
+    .from(loops)
+    .where(and(loopOwner(ctx), sql`json_extract(${loops.triggerJson}, '$.kind') = 'schedule'`))
+    .all();
+}
+
+export async function checkEpochSchedules(ctx: Workspace) {
+  const schedules = scheduledLoops(ctx).filter((loop) => loop.enabled && loop.cohubCronJobId);
+  if (!schedules.length) return;
+  if (!ctx.space.checkScheduledTurns) fail("unavailable");
+  const prompts = new Set(schedules.map((loop) => loopPrompt(loop, true)));
+  await ctx.space.checkScheduledTurns(ctx.mainSessionId, prompts);
+}
+
 export async function prepareEpochLoops(ctx: Workspace, nextId: string) {
   const { db, userId, botId, mainSessionId, space } = ctx;
   if (ctx.feed.integration !== "agent" || forBot(ctx, botId).mainSessionId !== mainSessionId)
     fail("forbidden");
   if (!nextId || nextId === mainSessionId || nextId === ctx.memorySessionId) fail("conflict");
-  const owner = and(eq(loops.userId, userId), eq(loops.botId, botId));
-  const schedules = db
-    .select()
-    .from(loops)
-    .where(and(owner, sql`json_extract(${loops.triggerJson}, '$.kind') = 'schedule'`))
-    .all();
+  const owner = loopOwner(ctx);
+  const schedules = scheduledLoops(ctx);
   const jobs = schedules.length ? await space.listCronJobs() : [];
   if (jobs.some((job) => job.sessionId === nextId)) fail("conflict");
   const moves: Move[] = schedules.map((loop) => {

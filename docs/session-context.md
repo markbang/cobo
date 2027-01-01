@@ -26,6 +26,10 @@ After verifying a fresh idle session in the same workspace, the server switches 
 
 ### Interrupted schedule changes
 
+Native schedules can enter the main session without a local `received` or `submitted` row. For a teammate with enabled schedules, manual reset checks the old session before creating a replacement and again after disabling the old jobs, before commit. It verifies the owner and original input of the active turn and unsettled turns in the latest 50 index entries, including queued checks behind a handoff. An exact match to a managed schedule returns 409 and undoes any staged job changes. A confirmed missing or archived session can still be replaced; hard recovery skips this guard.
+
+This is a snapshot, not a scheduler lock. It cannot cover a dispatch not yet visible as a turn, a queued turn outside that window, or a turn first published after the final read. Retired sessions still cannot deliver late results.
+
 Remote schedule changes and SQLite updates cannot commit atomically. The server disables old jobs before staging and verifying replacements, attempts to undo staged changes on failure and cleans up retired jobs after commit. A crash can leave a disabled original, an unbound replacement or a new empty session whose binding never committed.
 
 Before resuming automation, manually compare each scheduled Loop and its current binding with the remote job ID, owner, target session, schedule, time zone and enabled state. Inspect unbound candidates separately. Never delete a job or session based only on timing or a matching schedule.

@@ -336,7 +336,7 @@ test("history retries return new visible text and no private turn content", asyn
 
 test("automation turns are restricted before dispatch to every CLI domain, including replay", async () => {
   const loop = { id: "daily", title: "Check arrivals", botId: "cos" };
-  const { db, post, owner, feed } = await fixture(loopPrompt(loop, true));
+  const { db, post, owner, feed, service } = await fixture(loopPrompt(loop, true));
   db.insert(loops)
     .values({
       ...loop,
@@ -362,6 +362,14 @@ test("automation turns are restricted before dispatch to every CLI domain, inclu
   expect((await say()).status).toBe(200);
   db.update(loops).set({ enabled: false }).run();
   expect((await say()).status).toBe(403);
+  db.update(loops).set({ enabled: true }).run();
+  await service.run(
+    { ...owner, accessToken: "browser" },
+    (ctx) => db.transaction(() => commitEpoch(ctx, "next-main")),
+    { existingOnly: true },
+  );
+  expect((await say()).status).toBe(403);
+  expect((await post("say", { text: "Late tick" }, crypto.randomUUID())).status).toBe(403);
   expect(feed.snapshot().thread).toHaveLength(1);
 });
 

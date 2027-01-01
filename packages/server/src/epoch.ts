@@ -3,7 +3,7 @@ import { refreshAgentMemory } from "./agent-memory";
 import { setupAutomation } from "./cli/automation";
 import { MainSessionFault } from "./cohub/session-fault";
 import { messages, workers } from "./db";
-import { prepareEpochLoops } from "./epoch-loops";
+import { checkEpochSchedules, prepareEpochLoops } from "./epoch-loops";
 import { commitEpoch } from "./epoch-store";
 import { fail } from "./errors";
 import { rememberHandoffs } from "./handoffs";
@@ -113,12 +113,14 @@ function checkRotation(ctx: Workspace, recovery?: Recovery) {
 export async function rotateMain(ctx: Workspace, recovery?: Recovery): Promise<Workspace> {
   const mod = checkRotation(ctx, recovery);
   if (!ctx.space.createMain) fail("forbidden");
+  if (recovery === undefined) await checkEpochSchedules(ctx);
   const active = busy(ctx, true);
   const nextId = await ctx.space.createMain();
   await ctx.space.prepareAgent!(nextId, mod, active);
   await prepareWorkspace(ctx, active);
   const loops = await prepareEpochLoops(ctx, nextId);
   try {
+    if (recovery === undefined) await checkEpochSchedules(ctx);
     ctx.db.transaction(() => {
       checkRotation(ctx, recovery);
       rememberHandoffs(ctx);
