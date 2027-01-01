@@ -1,0 +1,83 @@
+.work-card {
+  inline-size: min(100%, 460px);
+  padding: 16px;
+  background: var(--soft);
+  border-radius: var(--panel-radius);
+  line-height: 1.5;
+}
+.work-format,
+.work-card a,
+.work-copy button {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.work-format {
+  margin-block-end: 10px;
+}
+.work-format svg,
+.work-card a {
+  color: var(--accent);
+}
+.work-card > p {
+  margin-block-start: 6px;
+  font-size: 0.9375rem;
+  color: var(--muted);
+}
+.work-card .actions {
+  margin-block-start: 16px;
+}
+.work-card a,
+.work-copy button {
+  min-block-size: 44px;
+  padding-inline: 6px;
+  font-size: 0.875rem;
+  font-weight: 550;
+  text-decoration: none;
+  border-radius: var(--radius);
+}
+@media (hover: hover) {
+  .work-card a:hover,
+  .work-copy button:hover {
+    background: var(--line);
+  }
+}
+.work-copy {
+  position: relative;
+  margin-inline-start: auto;
+}
+.work-copy [role="status"]:not(:empty) {
+  position: absolute;
+  inset-inline-end: 0;
+  inset-block-end: 100%;
+  inline-size: max-content;
+  max-inline-size: min(15rem, 64vw);
+  padding: 6px 10px;
+  background: var(--ink);
+  color: var(--surface);
+  border-radius: 8px;
+  font-size: 0.8125rem;
+  pointer-events: none;
+}
+.work-card dialog {
+  inline-size: min(100%, 960px);
+  block-size: 100dvh;
+}
+.work-card dialog > header > form {
+  flex: none;
+}
+.work-card dialog h1 {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.work-card .drawer-content {
+  flex: 1;
+  padding: 0 0 env(safe-area-inset-bottom);
+}
+.work-card iframe {
+  flex: 1;
+  min-block-size: 0;
+  inline-size: 100%;
+  border: 0;
+}

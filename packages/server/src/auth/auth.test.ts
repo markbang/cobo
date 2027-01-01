@@ -48,6 +48,25 @@ test("offline auth defaults to the Vite origin and respects an explicit origin",
   expect(createAuth(db, { ...local, COBO_ORIGIN: origin }).origin).toBe(origin);
 });
 
+test("login accepts only literal work paths and preserves the query", async () => {
+  const app = createAuth(db, dev).routes;
+  const target = `/w/${crypto.randomUUID()}?embed=1&lang=zh-CN&value=a%2Fb`;
+  const login = async (path: string) =>
+    (await app.request(`/login?returnTo=${encodeURIComponent(path)}`)).headers.get("location");
+  expect(await login(target)).toBe(target);
+  for (const path of [
+    `https://outside.test${target}`,
+    `//outside.test${target}`,
+    "/api/auth/login",
+    "/w/user/../api",
+    "/w/%75ser/project/title",
+    "/w/user/project/title#other",
+    "/w/user/project/title?x=\r\nHeader: value",
+  ]) {
+    expect(await login(path)).toBe("/");
+  }
+});
+
 test("offline login uses only a revocable opaque session; user and preferences survive logout", async () => {
   const auth = createAuth(db, dev);
   const app = new Hono().route("/api/auth", auth.routes);
@@ -157,8 +176,10 @@ test("real Logto SDK performs PKCE, state and ID verification, resource exchange
   try {
     const auth = createAuth(db, production);
     const app = new Hono().route("/api/auth", auth.routes);
-    const login = await app.request("/api/auth/login");
+    const target = "/w/user/project/title?lang=en&next=1";
+    const login = await app.request(`/api/auth/login?returnTo=${encodeURIComponent(target)}`);
     expect(login.status).toBe(302);
+    expect(login.headers.get("location")).not.toContain("project");
     const pending = cookieOf(login);
     expect(await auth.readPrincipal(withCookie(pending))).toBeNull();
     const authUrl = new URL(login.headers.get("location")!);
@@ -184,6 +205,7 @@ test("real Logto SDK performs PKCE, state and ID verification, resource exchange
     expect(await auth.readPrincipal(withCookie(pending))).toBeNull();
     const response = await callback(state);
     expect(response.status).toBe(302);
+    expect(response.headers.get("location")).toBe(target);
     expect(exchanges[1].get("code_verifier")).toBeTruthy();
     expect(exchanges[2].get("resource")).toBe("https://api.talesofai");
     const cookie = cookieOf(response);

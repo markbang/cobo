@@ -88,6 +88,10 @@ export async function serverOptions(
     error: internalError,
     fetch(request: Request, server: Pick<Bun.Server<undefined>, "timeout">) {
       const path = new URL(request.url).pathname;
+      if (path === "/w" || path.startsWith("/w/") || /^\/api\/works\/[^/]+\/content$/.test(path)) {
+        if (request.method === "GET" || request.method === "HEAD") server.timeout(request, 60);
+        return api.fetch(request);
+      }
       if (path === "/api" || path.startsWith("/api/")) {
         if (request.method === "GET" && path === "/api/events") server.timeout(request, 0);
         if (request.method === "GET" && path === "/api/workbench") server.timeout(request, 180);
@@ -99,7 +103,10 @@ export async function serverOptions(
             /^\/api\/messages\/[\w-]+\/recheck$/.test(path))
         )
           server.timeout(request, 180);
-        if (request.method === "POST" && path === "/api/internal/agent/artifact")
+        if (
+          request.method === "POST" &&
+          (path === "/api/internal/agent/artifact" || path === "/api/internal/cli/work")
+        )
           server.timeout(request, 90);
         if (
           (request.method === "GET" || request.method === "HEAD") &&

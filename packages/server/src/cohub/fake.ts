@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { HttpError } from "@neta-art/cohub";
+import { fakePublish } from "./fake-works";
 import type {
   AssistantSpace,
   CohubAdapter,
@@ -109,6 +110,7 @@ function fakeSpace(
       return sessionId;
     },
     checkSession,
+    publishWork: async (input) => fakePublish(input),
     async *stream(input: Prompt & { simulate?: (turnId: string) => AsyncIterable<string> }) {
       input.signal?.throwIfAborted();
       await checkSession(input.sessionId);

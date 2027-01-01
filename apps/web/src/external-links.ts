@@ -1,22 +1,37 @@
+import { isWorkPath } from "@cobo/protocol";
 import type { ExtraProps } from "react-markdown";
 
 type Element = NonNullable<ExtraProps["node"]>;
 type Children = Element["children"];
 
-function external(href: unknown): href is string {
-  if (typeof href !== "string" || !/^https?:\/\/[^/]/i.test(href) || /[\s\\]/.test(href))
-    return false;
+export const hasLink = /https?:\/\/|\/w\//i;
+
+function publicHref(href: unknown) {
+  if (typeof href !== "string" || /[\s\\\p{Cc}]/u.test(href)) return;
   try {
-    const url = new URL(href);
-    return !url.username && !url.password && url.origin !== globalThis.location?.origin;
+    let local = href;
+    if (!local.startsWith("/w/")) {
+      if (!/^https?:\/\/[^/]/i.test(href)) return;
+      const url = new URL(href);
+      if (url.username || url.password) return;
+      if (url.origin !== globalThis.location?.origin)
+        return isWorkPath(url.pathname) ? undefined : href;
+      if (href.slice(0, url.origin.length) !== url.origin) return;
+      local = href.slice(url.origin.length);
+    }
+    const path = local.split(/[?#]/, 1)[0];
+    if (!isWorkPath(path)) return;
+    const tail = decodeURIComponent(local.slice(path.length));
+    if (/[\\\p{Cc}]|(?:javascript|data|vbscript):|\/\/|\/api\//iu.test(tail)) return;
+    return local;
   } catch {
-    return false;
+    return;
   }
 }
 
 function linkify(text: string): Children {
   const parts: Children = [];
-  const links = /(?<![\w@/:\\])https?:\/\/[^\s<>"`“”‘’。，、；：！？（）【】]+/gi;
+  const links = /(?<![\w@/:\\.+%-])(?:https?:\/\/|\/w\/)[^\s<>"`“”‘’。，、；：！？（）【】]+/gi;
   let start = 0;
   for (const match of text.matchAll(links)) {
     let href = match[0].replace(/[.,!?:;'}]+$/, "");
@@ -45,10 +60,15 @@ function linkify(text: string): Children {
 export function externalLinks(cardTitle?: string) {
   return (tree: { children: Children }) => {
     const references = new Map<string, Element>();
-    const inTitle = cardTitle ? linkify(cardTitle) : [];
+    const inTitle = new Set<string>();
+    for (const part of cardTitle ? linkify(cardTitle) : []) {
+      if (part.type !== "element") continue;
+      const href = publicHref(part.properties.href);
+      if (href) inTitle.add(href);
+    }
     function visit(parent: { children: Children }) {
       parent.children = parent.children.flatMap((node) =>
-        node.type === "text" && /https?:\/\//i.test(node.value) ? linkify(node.value) : node,
+        node.type === "text" && hasLink.test(node.value) ? linkify(node.value) : node,
       );
       for (const node of parent.children) {
         if (node.type !== "element" || node.tagName === "code" || node.tagName === "pre") continue;
@@ -56,16 +76,13 @@ export function externalLinks(cardTitle?: string) {
           visit(node);
           continue;
         }
-        const { href } = node.properties;
-        if (!external(href)) {
+        const href = publicHref(node.properties.href);
+        if (!href) {
           delete node.properties.href;
           continue;
         }
-        if (
-          cardTitle !== undefined &&
-          !references.has(href) &&
-          !inTitle.some((part) => part.type === "element" && part.properties.href === href)
-        )
+        node.properties.href = href;
+        if (cardTitle !== undefined && !references.has(href) && !inTitle.has(href))
           references.set(href, node);
       }
     }

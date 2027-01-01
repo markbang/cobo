@@ -20,6 +20,7 @@ import {
 import { readPromptCache } from "./prompt-cache";
 import { recheckDelivery, sourceText, streamReply, textOf } from "./stream";
 import type { AssistantSpace, CohubAdapter, Prompt, SpaceFiles } from "./types";
+import { publishWork } from "./work-publish";
 
 type Space = ReturnType<CohubClient["space"]>;
 
@@ -193,6 +194,7 @@ function bind(client: CohubClient, space: Space, user: string): AssistantSpace {
     },
     prepareAgent: (sessionId, modSpaceId, busy, allowFollowup) =>
       prepareAgent(client, space, user, sessionId, modSpaceId, busy, allowFollowup),
+    publishWork: (input, ownsWork) => publishWork(client.apps, space, user, input, ownsWork),
     recheckFile: (turnId, input) => recheckDelivery(space, input, user, turnId),
     stream: (input) =>
       input.privateNotes || input.native || input.liveFollowup || input.outputDir !== undefined

@@ -1,10 +1,46 @@
-import type { BotProfile, InteractionAction } from "@cobo/protocol";
+import { workPath, type BotProfile, type InteractionAction } from "@cobo/protocol";
+import { morningWalk } from "./cohub/fake-works";
 import { executive, label } from "./demo-chief";
 import { delegate, direct, isProject } from "./demo-project";
 import { confirmReview } from "./demo-review";
+import { fail, unwrap } from "./errors";
 import { defaultPersona } from "./personas";
 import type { Workspace } from "./service";
-import { cardFor } from "./thread";
+import { updateDeliverable } from "./space-fs";
+import { addMessage, cardFor } from "./thread";
+
+async function demoWork(ctx: Workspace, turnId: string, zh: boolean, privateWork: boolean) {
+  if (!ctx.offline || !ctx.space.publishWork) fail("forbidden");
+  const slug = privateWork ? "private-walk" : "morning-walk";
+  const targetRef = `bots/${ctx.botId}/deliverables/${crypto.randomUUID()}/${slug}.txt`;
+  unwrap(await updateDeliverable(ctx.space.files, targetRef, () => morningWalk, ctx.botId));
+  const component = await ctx.space.publishWork({
+    slug,
+    targetType: "file",
+    targetRef,
+    title: zh ? "清晨散步" : "Morning walk",
+    subtitle: zh ? "河畔三行诗 · 中英双语" : "Three lines by the river · Chinese and English",
+    visibility: privateWork ? "space" : "public",
+  });
+  const fallback = `[${component.title}](${workPath(component.workId)})`;
+  addMessage(
+    ctx,
+    "assistant",
+    [
+      {
+        type: "interaction",
+        blockId: crypto.randomUUID(),
+        spec: { version: 1, fallback, component },
+      },
+    ],
+    turnId,
+  );
+  return [
+    zh
+      ? "我把过桥时看到的风景写成了三行诗。"
+      : "I wrote three lines about the view from the bridge.",
+  ];
+}
 
 function specialist(bot: BotProfile, text: string, zh: boolean) {
   const focus = `${bot.role} ${bot.instructions}`;
@@ -81,6 +117,8 @@ async function answer(
     }
     return [zh ? "收到你的选择了。" : "Got your choice."];
   }
+  if (/^(作品|私密作品|work|private work)$/i.test(text))
+    return demoWork(ctx, turnId, zh, /^(私密|private )/i.test(text));
   const bot = state.bots!.find((item) => item.slug === botId)!;
   const identity = `${label(bot.name)} · ${label(bot.role)}\n\n`;
   if (botId !== "cos" && botId !== "pm") return [identity, specialist(bot, text, zh)];

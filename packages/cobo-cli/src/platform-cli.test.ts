@@ -111,6 +111,7 @@ test("read-only Mod installs an executable on PATH, survives repeat setup and su
   for (const command of [
     "say",
     "card",
+    "work <slug>",
     "wake",
     "preferences set",
     "loop create",
@@ -181,6 +182,111 @@ test("artifact help describes private delivery and package registration sends on
     expect(help.out).toContain(suffix);
   const path = "bots/pm/deliverables/ed27decf-47fa-40f1-bc68-500777777777/试用包 1.2.3.APK";
   await submit(["artifact", path], "artifact", { path });
+});
+
+const workReceipt = {
+  messageId: "m1",
+  blockId: "b1",
+  workId: "11d83714-5d24-4d54-a809-36cbe11b1dd4",
+};
+
+test("work publishes a single target through the pinned callback; updates omit visibility", async () => {
+  const help = await cli(["work", "--help"], "", { COHUB_EXECUTION_TOKEN: "" });
+  expect(help.code).toBe(0);
+  expect(help.out).toContain("--visibility public|space");
+  expect(help.out).toMatch(/New: choose --visibility space.*--visibility public only for explicit/);
+  expect(help.out).toMatch(/Update:.*omit visibility to keep access/);
+  expect(help.out).toMatch(/anyone with a direct static asset URL.*Never publish private/);
+  expect(help.out).toContain("cobo artifact");
+  expect(help.out).toContain("outputDir");
+  const dir = "bots/pm/deliverables/ed27decf-47fa-40f1-bc68-500777777777";
+  const slug = "demo_1";
+  const title = "试用工具 · Demo";
+  const subtitle = "Change the count";
+  for (const { args, payload } of [
+    {
+      args: ["--file", `${dir}/计数 器.html`],
+      payload: { targetType: "file", targetRef: `${dir}/计数 器.html` },
+    },
+    {
+      args: [
+        "--dir",
+        `${dir}/site`,
+        "--visibility",
+        "space",
+        "--hide-header",
+        "--subtitle",
+        subtitle,
+      ],
+      payload: {
+        targetType: "directory",
+        targetRef: `${dir}/site`,
+        visibility: "space",
+        hideHeader: true,
+        subtitle,
+      },
+    },
+    {
+      args: ["--port", "3000", "--visibility", "public"],
+      payload: { targetType: "port", targetRef: "3000", visibility: "public" },
+    },
+    { args: ["--port", "5173"], payload: { targetType: "port", targetRef: "5173" } },
+  ]) {
+    const count = calls.length;
+    responses.push(Response.json(workReceipt));
+    const result = await cli(["work", slug, ...args, "--title", title]);
+    expect(result).toEqual({ code: 0, out: `${JSON.stringify(workReceipt)}\n`, err: "" });
+    expect(calls.slice(count)).toEqual([
+      { action: "work", payload: { slug, title, ...payload }, deliveryKey: expect.any(String) },
+    ]);
+  }
+});
+
+test("work rejects ambiguous targets, bad options and unsafe paths before sending", async () => {
+  const count = calls.length;
+  const args = ["demo", "--title", "Demo"];
+  for (const input of [
+    args,
+    ["demo", "--file", "app.html"],
+    ["Bad-Slug", "--title", "Demo", "--port", "5173"],
+    [...args, "--port", "8080"],
+    [...args, "--file", "app.html", "--dir", "site"],
+    [...args, "--file", "app.html", "--file", "app.html"],
+    [...args, "--dir", "."],
+    [...args, "--file", "/workspace/app.html"],
+    [...args, "--file", "site/../config"],
+    [...args, "--port", "3000", "--visibility", "private"],
+    [...args, "--port", "3000", "--hide-header=false"],
+    [...args, "--port", "3000", "--hide-header", "--hide-header"],
+    [...args, "--port", "3000", "--url", "other"],
+  ]) {
+    const result = await cli(["work", ...input]);
+    expect(result.code).toBe(1);
+    expect(result.out).toBe("");
+    expect(JSON.parse(result.err).error).toBeTruthy();
+  }
+  expect(calls).toHaveLength(count);
+});
+
+test("work reuses one delivery key on retry and requires the full card receipt", async () => {
+  const args = ["work", "demo", "--port", "3000", "--title", "Demo"];
+  const count = calls.length;
+  responses.push(new Response(null, { status: 503 }), Response.json(workReceipt));
+  expect((await cli(args)).code).toBe(0);
+  expect(calls).toHaveLength(count + 2);
+  expect(calls[count]).toEqual(calls[count + 1]);
+  for (const patch of [
+    { messageId: "" },
+    { blockId: null },
+    { workId: undefined },
+    { workId: "../elsewhere" },
+  ]) {
+    responses.push(Response.json({ ...workReceipt, ...patch }));
+    const result = await cli(args);
+    expect(result.code).toBe(1);
+    expect(result.out).toBe("");
+    expect(result.err).toContain("invalid_work_receipt");
+  }
 });
 
 test("workbench JSON and scoped memory commands map to distinct operations", async () => {

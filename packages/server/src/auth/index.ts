@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { isWorkPath } from "@cobo/protocol";
 import { Hono } from "hono";
 import { deleteCookie, setCookie } from "hono/cookie";
 import { parse } from "hono/utils/cookie";
@@ -28,6 +29,12 @@ const devProfile: Profile = {
   avatarUrl: null,
   email: null,
 };
+
+function afterLogin(path: string | undefined) {
+  if (!path || path.length > 8192 || !isWorkPath(path.split("?", 1)[0])) return "/";
+  const url = new URL(path, "https://local.invalid");
+  return url.pathname + url.search === path ? path : "/";
+}
 
 function configuration(env: Environment) {
   const mode = env.COBO_AUTH_MODE ?? "logto";
@@ -108,15 +115,16 @@ export function createAuth(db: CoboDatabase, env: Environment = process.env) {
   routes.onError((_error, c) => c.json({ error: "unavailable" }, 503));
 
   routes.get("/login", async (c) => {
+    const returnTo = afterLogin(c.req.query("returnTo"));
     const data = {};
-    const location = oidc ? await createOidc(oidc, data).login(callbackUrl) : "/";
+    const location = oidc ? await createOidc(oidc, data).login(callbackUrl) : returnTo;
     const ttl = oidc ? 10 * 60 * 1000 : SESSION_TTL_MS;
     store.prune();
     const previous = sessionId(c.req.raw);
     const session = db.transaction(() => {
       if (previous) store.remove(previous);
       if (!oidc) registerUser(db, devProfile);
-      return store.create(data, ttl);
+      return store.create(oidc && returnTo !== "/" ? { ...data, returnTo } : data, ttl);
     });
     setCookie(c, cookieName, session.sessionId, { ...cookie, maxAge: ttl / 1000 });
     return c.redirect(location);
@@ -132,6 +140,8 @@ export function createAuth(db: CoboDatabase, env: Environment = process.env) {
       .then(() => client.identity())
       .catch(authenticationFailure);
     if (!identity) return c.json({ error: "unauthorized" }, 401);
+    const returnTo = afterLogin(session.data.returnTo);
+    delete session.data.returnTo;
     const rotated = db.transaction(() => {
       const next = store.rotate(session);
       if (next) registerUser(db, identity.profile);
@@ -139,7 +149,7 @@ export function createAuth(db: CoboDatabase, env: Environment = process.env) {
     });
     if (!rotated) return c.json({ error: "unauthorized" }, 401);
     setCookie(c, cookieName, rotated.sessionId, { ...cookie, maxAge: SESSION_TTL_MS / 1000 });
-    return c.redirect("/");
+    return c.redirect(returnTo);
   });
 
   routes.post("/logout", async (c) => {

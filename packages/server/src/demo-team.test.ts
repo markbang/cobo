@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
-import type { WorkbenchSnapshot } from "@cobo/protocol";
+import { workPath, type WorkbenchSnapshot } from "@cobo/protocol";
 import { createCoboClient } from "../../sdk/src";
+import { fakeResolve } from "./cohub/fake-works";
 import { decisions, handoffs, messages } from "./db";
 import { productSpec } from "./demo-spec";
 import { createApiRuntime } from "./index";
@@ -56,6 +57,32 @@ for (const locale of ["zh-CN", "en"] as const) {
   const [daily, compare, delegate] = defaultPersona("cos", locale).starters;
   const [write, scope, track] = defaultPersona("pm", locale).starters;
   const plan = productSpec(write, locale);
+  test(`${locale}: an offline member delivers a readable work card without opening a decision`, async () => {
+    const { send } = await fixture(locale);
+    for (const [prompt, botId, visibility] of [
+      [zh ? "作品" : "Work", "cos", "public"],
+      [zh ? "私密作品" : "Private work", "pm", "space"],
+    ] as const) {
+      const { state } = await send(prompt, botId);
+      const cards = state.thread
+        .filter(
+          (item) => item.botId === botId && item.role === "assistant" && item.status === "complete",
+        )
+        .flatMap((item) => item.parts)
+        .filter((part) => part.type === "interaction");
+      expect(cards).toHaveLength(1);
+      const { component, fallback } = cards[0].spec;
+      if (component.kind !== "work") throw new Error("Missing work");
+      const path = workPath(component.workId);
+      expect(component).toMatchObject({ title: zh ? "清晨散步" : "Morning walk", visibility });
+      expect(fallback).toContain(component.title);
+      expect(fakeResolve(path, true)).toMatchObject({ status: 200, title: component.title });
+      expect(fakeResolve(path, false).status).toBe(visibility === "public" ? 200 : 401);
+      expect(state.decisions).toBeEmpty();
+      expect(state.artifacts).toBeEmpty();
+    }
+  });
+
   test(`${locale}: CoS sends one assignment; PM's three original cards, decision and returned report agree`, async () => {
     const { ctx, client, send, finish } = await fixture(locale);
     const pm = forBot(ctx, "pm");

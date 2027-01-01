@@ -12,9 +12,13 @@ const confirmation =
 const historical =
   /^(?:[在于](?:上(?:一?次|周|月)|昨天|前天)(?:的?交付(?:物)?[里中]?)?|(?:yesterday|in the (?:last|previous) delivery)\.?)$/i;
 const webLink =
-  /^\[(?!(?:file|answer|private)\]|cobo-)([\p{L}\p{N} _-]{1,80})\]\(https?:\/\/[^\s[\](){}<>]+\)/iu;
+  /^\[(?!(?:file|answer|private)\]|cobo-)([\p{L}\p{N} _-]{1,80})\]\((?:https?:\/\/|\/w\/)[^\s[\](){}<>]+\)/iu;
 
 function receiptAt(text: string, partial = false) {
+  // Query punctuation inside a link must not turn its label into a question.
+  text = text.replace(/\]\((?:https?:\/\/|\/w\/)[^\s[\](){}<>]+\)/giu, (dest) =>
+    dest.replace(/[。！？!?；;]/g, "_"),
+  );
   for (const match of text.matchAll(/[^。！？!?；;\n]+/g)) {
     const end = text[match.index + match[0].length] ?? "";
     const line = match[0].trim().replace(/^[-+*] \[[ x]\]\s+/i, "");
@@ -126,8 +130,11 @@ export function assertInlineReply(parts: MessagePart[], task = "") {
   )
     return;
   for (const part of parts) {
-    if (part.type === "interaction" && part.spec.component.kind === "artifact")
-      throw new Error("Unverified file card");
+    if (
+      part.type === "interaction" &&
+      (part.spec.component.kind === "artifact" || part.spec.component.kind === "work")
+    )
+      throw new Error("Unverified delivery card");
     const text = part.type === "markdown" ? part.text : part.spec.fallback;
     if (/\[(?:file|answer)\]/i.test(text) || receiptAt(text) < text.length)
       throw new Error("Unverified file receipt");

@@ -18,7 +18,11 @@ bun install --frozen-lockfile
 COBO_AUTH_MODE=dev bun run dev
 ```
 
-Open <http://127.0.0.1:5173> and sign in. Vite forwards `/api` to `127.0.0.1:3000`. Choose English or Simplified Chinese in **Settings → Language**.
+Open <http://127.0.0.1:5173> and sign in. Vite forwards `/api` and `/w` to `127.0.0.1:3000`. Choose English or Simplified Chinese in **Settings → Language**.
+
+### Try a work card
+
+In `COBO_AUTH_MODE=dev`, send any teammate exactly `Work` or `作品` for a public demo (`morning-walk`), then `Private work` or `私密作品` for a restricted one (`private-walk`). Preview each card in chat and in **Deliverables**, then copy its link and open it in a signed-out browser. The public work opens immediately; the restricted work asks you to sign in. These simulated works do not publish anything online.
 
 ### Try a handoff
 
@@ -85,7 +89,18 @@ Ask PM “What can wait until after the feedback inbox MVP?” for an inline rep
 
 You can keep sending messages and answering cards while a teammate works, even during handoffs, background tasks or Loops. Try adding “Only include launch blockers” while PM prepares a checklist. If the update joins the current request, PM acknowledges it briefly and delivers one revised result. If the turn has already finished, the update starts the next turn. You don’t need to resend it.
 
-Ordinary model text is **private working notes**. In a v3 task (`"delivery":"cli"`), only the main conversation sends messages (`cobo say`), choices (`cobo card`), files (`cobo artifact`) and notices (`cobo notify`). Team updates arrive over SSE. A long task can send several messages; a successful check with nothing to report leaves no assistant bubble. An interrupted request shows an error, not private output. Check existing deliveries before retrying.
+Ordinary model text is **private working notes**. In a v3 task (`"delivery":"cli"`), only the main conversation sends messages (`cobo say`), choices (`cobo card`), works (`cobo work`), files (`cobo artifact`) and notices (`cobo notify`). Team updates arrive over SSE. A long task can send several messages; a successful check with nothing to report leaves no assistant bubble. An interrupted request shows an error, not private output. Check existing deliveries before retrying.
+
+### Works you can open and share
+
+Ask any teammate, “Make a countdown timer I can start and pause.” With task access granted, the teammate builds it, publishes it in Cobo and sends a work card without a second approval. Publishing requires a platform username. If you don’t have one, set it yourself; teammates won’t set or change it for you.
+
+- New works default to **workspace members** (`space`). Use this for non-sensitive works you don’t want publicly listed. Preview in chat or **Deliverables**, open in a new tab or click **Copy link**. Copying or sending a link does not change visibility: viewers still need to sign in with workspace access.
+- For a non-sensitive work anyone can open without signing in, ask explicitly for a public page or shareable link (`public`), then copy and share the Cobo link on the card. Updates keep the existing audience unless you request a change.
+
+**`space` is not encrypted private storage.** Both Cobo viewer routes check access, but anyone with a direct static asset URL can read that asset without signing in. Never publish private or restricted raw data, identifiable personal content or credentials as a work, even in `space`. De-identify the content first or request a private attachment for an authorized original. Always remove credentials.
+
+Cards store a work ID and summary, not an upstream URL. Cobo resolves the current version at `/w/:workId` and redirects to `/w/:username/:worldSlug/:workSlug` when available. Web apps and Boards run in a sandboxed frame; images, audio, video and UTF-8 text or Markdown (up to 2 MiB) open directly in the viewer.
 
 ### Private files and links
 
@@ -112,6 +127,7 @@ cobo notification list
 ```
 
 - [Cards](./packages/cobo-cli/platform-mod/.agents/skills/cobo-decision/SKILL.md) require a Markdown `fallback`. Use `decision`, `comparison`, `multi` or `brief` for pending choices; `options` gives quick replies. `cobo preferences get` reads settings; `cobo notification read <id>` marks a notice read.
+- [Works](./packages/cobo-cli/platform-mod/.agents/skills/cobo-work/SKILL.md): `cobo work countdown --file '<outputDir>/timer.html' --title 'Countdown' --visibility space`. Substitute this turn’s actual workspace-relative `outputDir`. Use exactly one new file, `--dir '<outputDir>/site'` with a built `index.html`, or a dedicated running app on `--port 3000` or `--port 5173`. Optional: `--subtitle 'Start or pause'`, `--hide-header`. Choose `--visibility space` on creation unless public sharing was explicitly requested (`--visibility public`). Reuse the slug for an update; omit visibility to preserve access. Exit 0 with `messageId`, `blockId` and `workId` confirms the card was sent. In a handoff, report the title, not an artifact ID. To link a verified work, use `[Countdown](/w/<workId>)` with its returned ID.
 - [Files](./packages/cobo-cli/platform-mod/.agents/skills/cobo-delivery/SKILL.md): in v3, verify each new file directly under the current turn’s `outputDir` and register it only with `cobo artifact '<outputDir>/Trial 1.2.apk'` (substitute the actual workspace-relative path). Require exit 0 and `artifactId`. Never substitute a public upload or send the user a command. Each file can be up to **128 MiB**, including APK, ZIP, tar.gz, desktop installers, Office documents, images and UTF-8 text. Preview and download recheck SHA-256 before sending any bytes. In-place recheck is for eligible legacy failures, not v3 private turns.
 - [Handoffs](./packages/cobo-cli/platform-mod/.agents/skills/cobo-team/SKILL.md): check the roster and exclusions first. `cobo tell pm 'Review scope' --context 'One week, two engineers'` wakes PM. The goal and report are visible; context is private. `handoffId` means accepted, not finished. The sender can correct active work with `cobo steer <handoffId> 'Focus on retries'`. Only the assigned turn can `cobo report <handoffId> 'Defer export'` once, optionally adding `--artifact <artifactId>` per file registered in that turn. The sender wakes to verify and, if useful, `cobo say` the conclusion. One level only, **at most 8 handoffs per originating turn**, including failed reservations. No self-assignment; an identical retry reuses its slot. Assigned, report and worker-return turns cannot delegate or spawn.
 - [Parallel work](./packages/cobo-cli/platform-mod/.agents/skills/cobo-parallel-work/SKILL.md): split independent tasks across private sessions, e.g. `cobo spawn --model deepseek-flash 'Check dates'` and `cobo spawn --model gpt-6.3-astra --thinking-level high --context-window 400000 'Check totals'`. Choose available models and optionally `--provider`; overrides apply to one worker. Use `cobo worker list`, `cobo worker get <workerId>` or `cobo worker steer <workerId> 'Check March only'`. Workers are not teammates. Their only Cobo action is one `cobo wake 'Result or blocker'` back to their bound owner. A missing report counts as failure.
@@ -119,7 +135,7 @@ cobo notification list
 
 ### Deployment and rollback
 
-Use the Logto registration, build and runtime secrets from [Direct chat](#direct-chat), with `COBO_INTEGRATION=agent`. Set `COHUB_SPACE_ID` to the actual service host and `COBO_PLATFORM_MOD_SPACE_ID` to a separate private Mod workspace. Neither runs user tasks. Give users read access to the latest Save and permissions in their own workspace for sessions, native prompts, commands, task status, files, mounts and the required cron jobs and hooks. For webhooks, use a stable server-only `COBO_WEBHOOK_SECRET` and the [signed delivery contract](./packages/server/src/webhooks.md).
+Use the Logto registration, build and runtime secrets from [Direct chat](#direct-chat), with `COBO_INTEGRATION=agent`. Set `COHUB_SPACE_ID` to the actual service host and `COBO_PLATFORM_MOD_SPACE_ID` to a separate private Mod workspace. Neither runs user tasks. Give users read access to the latest Save and permissions in their own workspace for sessions, native prompts, commands, task status, files, mounts, app publishing and the required cron jobs and hooks. Route `/w/*` to the same Cobo server, including for anonymous visitors. For webhooks, use a stable server-only `COBO_WEBHOOK_SECRET` and the [signed delivery contract](./packages/server/src/webhooks.md).
 
 **Pin the destination before publishing.** The CLI uses the trusted release URL in [`tools/origin.ts`](./packages/cobo-cli/platform-mod/tools/origin.ts). For another deployment, edit that file to the exact HTTPS `COBO_ORIGIN` reachable by browsers and sandboxes, then publish a separate matching Save. No runtime URL override or redirect is accepted. Publish the contents of [`platform-mod/`](./packages/cobo-cli/platform-mod/) including hidden directories and compatibility tools, **not** the `full` CLI build. The sandbox needs Node.js 26, Bash, `flock` and a writable `/home/node/.local/bin` on `PATH`. Setup installs `/home/node/.local/bin/cobo`; idle task preparation repeats setup and checks the path and help. Follow-ups during active work require the correct Mod to be mounted and skip setup. Move conflicting unmanaged commands first.
 
@@ -234,9 +250,9 @@ For a completed user conversation turn, the server fetches the original exchange
 - **SQLite** (Drizzle on `bun:sqlite`): persist the directory, including WAL sidecars. It holds AES-GCM-encrypted Logto sessions, users, team profiles and bindings, messages, decisions, notifications, Loops, artifact references, handoffs and callback deduplication records. The browser gets only an HttpOnly session ID cookie.
 - **SpaceFS:** one private workspace per user. Agent memory uses `cobo.json` as described above. In `full`, root `AGENTS.md` and `memory/entries.json` are shared. Each `bots/<slug>/` contains a profile (`AGENTS.md`) and `memory/entries.json`, with `goals/` and `deliverables/` used as needed. Legacy root `goals/` and `deliverables/` belong to CoS. Memory watches include shared notes and the owner’s notes; deliverable watches follow the author. The server checks file versions and retries conflicts; the `full` sandbox CLI uses `flock` and atomic replacement.
 
-| Path | Responsibility |
-| --- | --- |
-| `apps/web` · `packages/ui` | TanStack Start / React workbench and shared StyleX components |
-| `packages/protocol` · `packages/sdk` | Zod contracts, typed API client and SSE consumption |
-| `packages/server` | Hono routes, authentication, storage, Cohub adapters and Bun entry point |
-| `packages/cobo-cli` | Sandbox CLI, Mod packaging and hook callbacks |
+| Path                                 | Responsibility                                                                  |
+| ------------------------------------ | ------------------------------------------------------------------------------- |
+| `apps/web` · `packages/ui`           | TanStack Start / React workbench and shared StyleX components                   |
+| `packages/protocol` · `packages/sdk` | Zod contracts, typed API client and SSE consumption                             |
+| `packages/server`                    | Hono API, `/w/*` work viewer, auth, storage, Cohub adapters and Bun entry point |
+| `packages/cobo-cli`                  | Sandbox commands, work delivery skill, Mod packaging and hook callbacks         |

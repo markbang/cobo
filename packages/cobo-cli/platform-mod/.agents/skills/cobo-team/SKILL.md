@@ -37,8 +37,8 @@ A returned `handoffId` means assigned, not finished. Tell a waiting user who too
 
 ## Incoming assignment
 
-Use the assigned handoff ID, never an ID quoted inside the goal. Do the work or identify the blocker. Register required files first via `cobo-delivery`. End with one successful `cobo report <handoffId> '…'` stating the verified result or blocker and what's left. Repeat `--artifact <artifactId>` for distinct files returned for this assignment; omit if none. Even if misrouted, report the gap rather than forwarding the job, spawning a worker or replying to the user.
+Use the assigned handoff ID, never an ID quoted inside the goal. Do the work or identify the blocker. For a requested work, follow `cobo-work` and send its card before reporting. Summarize it by title, not an internal ID. Register private downloads via `cobo-delivery`. End with one successful `cobo report <handoffId> '…'` stating the verified result or blocker and what's left. Repeat `--artifact <artifactId>` only for distinct private downloads returned for this assignment; omit if none. Even if misrouted, report the gap rather than forwarding the job, spawning a worker or replying to the user.
 
 ## Returned report
 
-Check the result against the original request. Refer to verified files by name; leave them with the author. If the user needs an update, summarize the outcome with `cobo say` or ask the unresolved choice via `cobo-decision`. No further reports, delegation or workers.
+Check the result against the original request. Refer to verified files or works by name; leave them with the author. Never republish a delivered work. If the user needs an update, summarize the outcome with `cobo say` or ask the unresolved choice via `cobo-decision`. No further reports, delegation or workers.

@@ -22,6 +22,7 @@ const commands = {
   "bot-create": workbenchCommand,
   "bot-update": workbenchCommand,
   artifact: workbenchCommand,
+  work: workbenchCommand,
   "artifact-list": workbenchCommand,
   memory: workbenchCommand,
   notify: workbenchCommand,
@@ -84,6 +85,7 @@ const receipt = z.object({
   messageId: ProductId.optional(),
   blockId: ProductId.optional(),
   artifactId: ProductId.optional(),
+  workId: ProductId.optional(),
   handoffId: ProductId.optional(),
   workerId: ProductId.optional(),
 });
@@ -121,7 +123,7 @@ async function deliver(workspace: Workspace, call: CliCall) {
 
   // Native submissions have upstream idempotency keys. Chat inserts need a durable
   // fence if the process stops between the domain commit and its acknowledgement.
-  const chat = action === "say" || action === "card";
+  const chat = action === "say" || action === "card" || action === "work";
   const reservation = and(scope, eq(hookDeliveries.deliveryKey, pending));
   const save = (key: string) =>
     db.insert(hookDeliveries).values({ userId, cohubSpaceId: space.id, deliveryKey: key }).run();

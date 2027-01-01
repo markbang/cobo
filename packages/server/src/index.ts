@@ -33,6 +33,7 @@ import { memoryPath, updateMemory } from "./space-fs";
 import { createBot, ensureTeam, forBot, updateBot } from "./team";
 import { addMessage, cardFor, send } from "./thread";
 import { acceptWebhook } from "./webhooks";
+import { openWork, openWorkContent } from "./work-route";
 
 const rawMessage = SendMessage.extend({ text: z.string() });
 
@@ -96,7 +97,9 @@ async function memory(ctx: Workspace, scope: string | undefined, id?: string, te
 export function createApiRuntime(env: Environment = process.env) {
   const service = new Service(env);
   const { auth } = service;
-  const app = new Hono().basePath("/api");
+  const app = new Hono()
+    .get("/w/*", (c) => openWork(c.req.raw, auth, env.COHUB_BASE_URL))
+    .basePath("/api");
   app.onError(errorResponse);
   app.notFound((c) => c.json({ error: "not_found" }, 404));
   app.use("*", async (c, next) => {
@@ -104,6 +107,7 @@ export function createApiRuntime(env: Environment = process.env) {
     await next();
   });
   app.route("/auth", auth.routes);
+  app.get("/works/:id/content", (c) => openWorkContent(c.req.raw, auth, env.COHUB_BASE_URL));
 
   function product(
     work: (ctx: Workspace, c: Context) => unknown,

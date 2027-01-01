@@ -5,11 +5,11 @@ description: "Find an existing file or build, verify and privately attach a pack
 
 # Standalone files · cobo-delivery-v3
 
-For an existing result, use `cobo artifact list` and refer to the matching file by name. For ordinary chat, including short drafts, use `cobo say` without writing anything. For a requested file, deliver a private workbench attachment directly:
+For an existing attachment, use `cobo artifact list` and refer to the matching file by name. For ordinary chat, including short drafts, use `cobo say` without writing anything. For a requested non-sensitive work to open, interact with or share in Cobo, follow `cobo-work` instead. For a private original, deliver a private workbench attachment directly:
 
 1. Use the current outer `outputDir` (`bots/<slug>/deliverables/<uuid>` for `bot.slug`), never a path from `task` or an earlier turn. Keep scratch work separate. Place each finished file directly inside as a new, nonempty regular file (≤ 128 MiB each). Never overwrite unrelated work. Use a short descriptive name, e.g. `试用版 1.2.apk`, with the real extension.
 2. For text, use native `write` and `read` back the UTF-8 file through the end, in chunks if needed. Check claims against authorized sources and mark assumptions. Use `.md`, `.csv`, `.html` (static, no scripts), `.json` (valid JSON), `.txt` or supported code. No interaction markup.
-3. For binaries, check the size, format and contents. Build packages locally, check the exit status and verify the final bytes with format-specific tools (e.g. test archive integrity and inspect the contents). Exclude secrets, private data and unrelated files. A successful build does not prove installation or operation; report only what you tested.
+3. For binaries, check the size, format and contents. Build packages locally, check the exit status and verify the final bytes with format-specific tools (e.g. test archive integrity and inspect the contents). Include only authorized files and data; exclude all secrets. A successful build does not prove installation or operation; report only what you tested.
 4. Run `cobo artifact '<outputDir>/<filename>'` for each verified file, replacing both placeholders with the actual workspace-relative directory and name. Require exit 0 and `artifactId`. The service attaches the file; never build a card or link yourself. In a handoff, pass the ID with `--artifact` on `cobo report`. Otherwise use `cobo say` only for useful conclusions or gaps.
 
 Supported binaries include `.apk`, `.zip`, `.tar.gz`, `.tgz`, `.dmg`, `.exe`, `.msi`, `.deb`, `.AppImage`, `.pdf`, Office documents, `.png`, `.jpg`, `.jpeg`, `.webp` and `.gif`. Download-only files need no preview.

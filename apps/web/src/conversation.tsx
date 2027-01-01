@@ -150,7 +150,7 @@ function Message({
 }
 
 function hasOpenPreview(viewport: HTMLElement) {
-  return viewport.querySelector(".artifact dialog[open]") !== null;
+  return viewport.querySelector("dialog[open]") !== null;
 }
 
 function History({

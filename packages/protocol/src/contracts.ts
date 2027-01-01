@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { workId, workLabel } from "./works";
 
 export const ProductId = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
 export const Cursor = z.int().nonnegative();
@@ -139,6 +140,22 @@ export const AuthViewer = z.strictObject({
 });
 export type AuthViewer = z.infer<typeof AuthViewer>;
 
+const workCardLabel = (limit: number) =>
+  z
+    .string()
+    .min(1)
+    .refine(cardText)
+    .refine((text) => text === workLabel(text, limit) && !/https?:\/\//i.test(text));
+export const WorkCard = z.strictObject({
+  kind: z.literal("work"),
+  workId,
+  title: workCardLabel(120),
+  subtitle: workCardLabel(240).optional(),
+  workType: z.enum(["web", "board", "text", "image", "audio", "video", "file"]),
+  visibility: z.enum(["public", "space"]),
+});
+export type WorkCard = z.infer<typeof WorkCard>;
+
 export const InteractionSpec = z.strictObject({
   version: z.literal(1),
   fallback: z
@@ -153,6 +170,7 @@ export const InteractionSpec = z.strictObject({
     multi,
     brief,
     z.strictObject({ kind: z.literal("artifact"), title, artifactId: ProductId }),
+    WorkCard,
   ]),
 });
 export type InteractionSpec = z.infer<typeof InteractionSpec>;

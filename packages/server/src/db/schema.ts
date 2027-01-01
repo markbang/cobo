@@ -11,6 +11,7 @@ import {
   text,
   uniqueIndex,
 } from "drizzle-orm/sqlite-core";
+import type { StoredWork } from "./message";
 
 const createdAt = () =>
   integer("created_at")
@@ -181,10 +182,15 @@ export const messages = sqliteTable(
     cohubTurnId: text("cohub_turn_id"),
     agentPromptHash: text("agent_prompt_hash"),
     itemJson: text("item_json", { mode: "json" }).$type<ThreadItem>().notNull(),
+    workJson: text("work_json", { mode: "json" }).$type<StoredWork>(),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
-  (t) => [botReference(t.userId, t.botId), index("messages_thread").on(t.userId, t.createdAt)],
+  (t) => [
+    botReference(t.userId, t.botId),
+    index("messages_thread").on(t.userId, t.createdAt),
+    check("messages_work_json", sql`${t.workJson} is null or json_valid(${t.workJson})`),
+  ],
 );
 
 type Brief = Extract<DecisionCard, { kind: "brief" }>;
