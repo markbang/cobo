@@ -6,7 +6,7 @@ import {
   type SessionTurnRecord,
   type SessionTurnResponse,
 } from "@neta-art/cohub";
-import { readPromptCache } from "./prompt-cache";
+import { readPromptCache, recentTurnIndex } from "./prompt-cache";
 import { compactionFailure, MainSessionFault, rejectedSession } from "./session-fault";
 import { sourceText } from "./stream";
 import type { Prompt, Reply, Steering } from "./types";
@@ -230,7 +230,9 @@ async function steerUserFollowup(space: Space, user: string, input: Prompt, turn
   if (!isUserTurn) return;
   const target = space.session(sessionId);
   // Active turns may be omitted from session.activeTurn even while the index shows running.
-  const { session, turns } = await target.turns.index({ limit: 100 });
+  const index = await recentTurnIndex(target, { limit: 100, owner: user });
+  if (!index) return;
+  const { session, turns } = index;
   const active = turns.filter((turn) => turn.status === "running");
   if (
     session.id !== sessionId ||

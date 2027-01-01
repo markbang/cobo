@@ -1,7 +1,56 @@
-import { isAgentTurn, type CohubClient } from "@neta-art/cohub";
+import {
+  isAgentTurn,
+  type CohubClient,
+  type SessionTurnIndexResponse,
+  type SessionTurnsPaginatedResponse,
+} from "@neta-art/cohub";
 import { z } from "zod";
 import { rejectedSession, requireUnarchived } from "./session-fault";
 import type { PromptCache } from "./types";
+
+type Space = ReturnType<CohubClient["space"]>;
+
+export async function recentTurnIndex(
+  target: ReturnType<Space["session"]>,
+  { limit, owner, skipActive }: { limit: number; owner?: string; skipActive?: boolean },
+) {
+  function usable({ session, turns }: SessionTurnIndexResponse | SessionTurnsPaginatedResponse) {
+    if (owner && session.userUuid !== owner) throw new Error("Unexpected native session owner");
+    if (turns.some((turn) => turn.sessionId !== target.id))
+      throw new Error("Unexpected cache history");
+    if (owner) requireUnarchived(session);
+    return !skipActive || !session.activeTurn;
+  }
+
+  const first = await target.turns.index({ limit });
+  if (!usable(first)) return null;
+  if (first.hasMore !== true) return first;
+
+  // Index pages run oldest first. Read one full turn only to locate the newest index window.
+  const probe = await target.turns.listPaginated({ limit: 1, direction: "older" });
+  if (!usable(probe)) return null;
+  const [tip] = probe.turns;
+  if (!tip || !Number.isSafeInteger(tip.sequence) || tip.sequence <= limit) return null;
+  const cursor = tip.sequence - limit;
+  const recent = await target.turns.index({ cursor, limit });
+  if (!usable(recent) || recent.hasMore) return null;
+  if (!recent.turns.some((turn) => turn.id === tip.id && turn.sequence === tip.sequence))
+    return null;
+  const running = recent.turns.find((turn) => turn.status === "running");
+  if (
+    [first.session, probe.session].some(
+      ({ activeTurn }) => activeTurn && activeTurn.id !== running?.id,
+    )
+  )
+    return null;
+  if (
+    first.turns.some(
+      (turn) => turn.sequence <= cursor && (turn.status === "running" || turn.status === "queued"),
+    )
+  )
+    return null;
+  return recent;
+}
 
 export async function readPromptCache(
   client: CohubClient,
@@ -10,15 +59,10 @@ export async function readPromptCache(
   nativeOwner?: string,
 ): Promise<PromptCache | null> {
   const target = client.space(spaceId).session(sessionId);
-  const index = target.turns.index({ limit: 10 });
-  const { session, turns } = await (nativeOwner ? index.catch(rejectedSession) : index);
-  if (nativeOwner && session.userUuid !== nativeOwner)
-    throw new Error("Unexpected native session owner");
-  if (turns.some((turn) => turn.sessionId !== sessionId))
-    throw new Error("Unexpected cache history");
-  if (nativeOwner) requireUnarchived(session);
-  if (session.activeTurn) return null;
-  const last = turns
+  const request = recentTurnIndex(target, { limit: 10, owner: nativeOwner, skipActive: true });
+  const index = await (nativeOwner ? request.catch(rejectedSession) : request);
+  if (!index) return null;
+  const last = index.turns
     .filter((turn) => isAgentTurn(turn) && turn.status !== "cancelled" && turn.status !== "merged")
     .sort((a, b) => b.sequence - a.sequence)[0];
   if (
