@@ -16,6 +16,41 @@ function work(body: Extract<WorkView, { status: 200 }>["body"], hideHeader = fal
   return { status: 200, title: '中文 "</title><script> &', hideHeader, body } as const;
 }
 
+test("work shells link same-origin icons and only image works allow remote images", async () => {
+  for (const view of [
+    work(web),
+    work(web, true),
+    work({ kind: "image", url }),
+    work({ kind: "audio", url }),
+    work({ kind: "video", url }),
+    work({ kind: "text", text: "hello", markdown: false }),
+    { status: 401 },
+    { status: 403 },
+    { status: 404 },
+    { status: 503 },
+  ] as const) {
+    const response = await renderWork(view, request());
+    const links: Record<string, string>[] = [];
+    new HTMLRewriter()
+      .on("head link", {
+        element(link) {
+          links.push(Object.fromEntries(link.attributes));
+        },
+      })
+      .transform(await response.text());
+    expect(links).toEqual([
+      { rel: "icon", href: "/favicon.ico", type: "image/x-icon", sizes: "16x16 32x32 48x48" },
+      { rel: "icon", href: "/favicon.svg", type: "image/svg+xml", sizes: "any" },
+      { rel: "apple-touch-icon", href: "/apple-touch-icon.png", sizes: "180x180" },
+    ]);
+    const policy = response.headers.get("Content-Security-Policy");
+    const image = view.status === 200 && view.body.kind === "image";
+    expect(policy?.match(/img-src[^;]*/g)).toEqual([
+      image ? "img-src 'self' https://works.cohub.live" : "img-src 'self'",
+    ]);
+  }
+});
+
 test("web shell keeps the content route local, forwards only language and delegates exact capabilities", async () => {
   const response = await renderWork(
     work({ ...web, url: url + "?version=5&lang=zh-CN" }),
@@ -173,7 +208,9 @@ test("Markdown never emits active tags, links, image sources or code-fence attri
   expect(page).toContain("说明 示例 标签");
   expect(page).not.toMatch(/<script|<img|<iframe|<a\s|hidden\.example|javascript:|onclick=/i);
   expect(page.match(/<\/article>/g)).toHaveLength(1);
-  expect(result.headers.get("Content-Security-Policy")).not.toMatch(/frame-src|img-src|media-src/);
+  const policy = result.headers.get("Content-Security-Policy");
+  expect(policy).not.toMatch(/frame-src|media-src/);
+  expect(policy?.match(/img-src[^;]*/g)).toEqual(["img-src 'self'"]);
 });
 
 test("2 MiB UTF-8 Markdown with many paragraphs and a long line renders intact within the test deadline", async () => {

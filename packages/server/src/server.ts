@@ -1,4 +1,4 @@
-import { readdirSync } from "node:fs";
+import { lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { BotId } from "@cobo/protocol";
 
@@ -19,11 +19,22 @@ async function loadBuild() {
     throw new Error("Missing web build. Run `bun run build` first.");
   const { default: ssr }: { default: App } = await import(entry);
   if (typeof ssr?.fetch !== "function") throw new Error("Invalid TanStack Start server entry");
-  return { ssr, dir: join(dist, "client/assets") };
+  return { ssr, clientDir: join(dist, "client") };
 }
 
-function webHandler({ ssr, dir }: { ssr: App; dir: string }) {
+const iconTypes = new Map([
+  ["/favicon.ico", "image/x-icon"],
+  ["/favicon.svg", "image/svg+xml"],
+  ["/apple-touch-icon.png", "image/png"],
+]);
+
+function webHandler({ ssr, clientDir }: { ssr: App; clientDir: string }) {
   const assets = new Map<string, Bun.BunFile>();
+  for (const path of iconTypes.keys()) {
+    const file = join(clientDir, path);
+    if (lstatSync(file, { throwIfNoEntry: false })?.isFile()) assets.set(path, Bun.file(file));
+  }
+  const dir = join(clientDir, "assets");
   for (const file of readdirSync(dir, { withFileTypes: true })) {
     if (
       !file.isFile() ||
@@ -34,7 +45,8 @@ function webHandler({ ssr, dir }: { ssr: App; dir: string }) {
   }
 
   return async (request: Request, path: string) => {
-    if (path === "/assets" || path.startsWith("/assets/")) {
+    const iconType = iconTypes.get(path);
+    if (iconType || path === "/assets" || path.startsWith("/assets/")) {
       const file = assets.get(path);
       if (!file) return new Response(null, { status: 404 });
       if (request.method !== "GET" && request.method !== "HEAD") {
@@ -42,11 +54,13 @@ function webHandler({ ssr, dir }: { ssr: App; dir: string }) {
       }
       return new Response(file, {
         headers: {
-          "Content-Type": file.type,
+          "Content-Type": iconType ?? file.type,
           "X-Content-Type-Options": "nosniff",
-          "Cache-Control": /-[\w-]{8}\.[\w]+$/.test(path)
-            ? "public, max-age=31536000, immutable"
-            : "no-cache",
+          "Cache-Control": iconType
+            ? "public, max-age=3600"
+            : /-[\w-]{8}\.[\w]+$/.test(path)
+              ? "public, max-age=31536000, immutable"
+              : "no-cache",
         },
       });
     }
