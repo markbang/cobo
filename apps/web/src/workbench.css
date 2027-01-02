@@ -252,7 +252,7 @@ nav button {
   color: var(--on-accent);
   background: var(--accent);
 }
-.mast ~ :is(.banner, .actions) {
+.chat-page > .mast ~ :is(.banner, .actions) {
   z-index: 1;
   align-self: center;
   min-block-size: var(--notice-height);
@@ -792,12 +792,14 @@ dialog textarea {
   .dock button[aria-current] {
     color: var(--accent);
   }
-  .dock button[aria-current] svg {
-    stroke-width: 2.5;
-    background: var(--tint);
+  .dock button svg {
     box-sizing: content-box;
     padding: 7px 11px;
     border-radius: 18px;
+  }
+  .dock button[aria-current] svg {
+    stroke-width: 2.5;
+    background-color: var(--tint);
   }
   .dock .badge {
     position: absolute;
@@ -807,10 +809,6 @@ dialog textarea {
     line-height: 17px;
     padding-inline: 4px;
   }
-  .desk:has(> .work-panel[open]) > .dock {
-    visibility: hidden;
-  }
-  dialog.work-panel,
   dialog.member-details {
     inline-size: 100%;
     block-size: 100dvh;
@@ -863,7 +861,7 @@ dialog textarea {
   .toggle span {
     transition: transform 150ms ease-out;
   }
-  dialog[open] {
+  dialog[open]:where(:modal) {
     animation: enter 180ms ease-out;
     --slide: translateX(14px);
   }
