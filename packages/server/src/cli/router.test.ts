@@ -4,7 +4,8 @@ import { AVATAR_MAX_BYTES } from "@cobo/protocol";
 import { eq } from "drizzle-orm";
 import { changeMemory, emptyMemory } from "../../../cobo-cli/platform-mod/tools/memory-state";
 import { findUser, registerUser } from "../auth/users";
-import { readAvatar } from "../avatar-store";
+import * as media from "../avatar-media";
+import * as store from "../avatar-store";
 import { SdkCohubAdapter } from "../cohub";
 import { assistants, decisions, handoffs, hookDeliveries, loops, messages, workers } from "../db";
 import { commitEpoch } from "../epoch-store";
@@ -292,7 +293,7 @@ test.each([false, true])(
     expect(await retry.json()).toEqual(ack);
     expect(feed.snapshot().cursor).toBe(before + 1);
     const id = appearance()!.still!.id;
-    expect(readAvatar(db, owner.userId, id)?.bytes).toEqual(
+    expect(store.readAvatar(db, owner.userId, id)?.bytes).toEqual(
       new Uint8Array(Buffer.from(png, "base64")),
     );
     expect((await post("avatar-set", { ...payload, slot: "idle" }, key)).status).toBe(409);
@@ -315,7 +316,7 @@ test.each([false, true])(
     expect(
       await (await post("avatar-reset", { slot: "still" }, crypto.randomUUID())).json(),
     ).toEqual(ack);
-    expect(readAvatar(db, owner.userId, id)).toBeUndefined();
+    expect(store.readAvatar(db, owner.userId, id)).toBeUndefined();
     expect(Object.keys(appearance()!)).toEqual(["idle"]);
     expect(await (await set()).json()).toEqual(ack);
     expect(appearance()?.still).toBeUndefined();
@@ -332,6 +333,47 @@ test.each([false, true])(
     expect((await set()).status).toBe(403);
   },
 );
+
+test("a retry queued during avatar validation gets the same receipt without rotating the UUID", async () => {
+  const {
+    session: { post, service, feed },
+    payload,
+  } = await avatarFixture();
+  const key = crypto.randomUUID();
+  const set = () => post("avatar-set", payload, key);
+  const validating = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const queued = Promise.withResolvers<void>();
+  const validate = media.validateAvatar;
+  using validation = spyOn(media, "validateAvatar").mockImplementationOnce(async (...args) => {
+    validating.resolve();
+    await release.promise;
+    return validate(...args);
+  });
+  using writes = spyOn(store, "putAvatar");
+  const before = feed.snapshot().cursor;
+  const first = set();
+  await validating.promise;
+  const exclusive = service.exclusive.bind(service);
+  using _queue = spyOn(service, "exclusive").mockImplementationOnce((userId, work) => {
+    const result = exclusive(userId, work);
+    queued.resolve();
+    return result;
+  });
+  const retry = set();
+  await queued.promise;
+  release.resolve();
+  const results = await Promise.all([first, retry]);
+  for (const response of results) {
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true, botId: "cos" });
+  }
+  expect(validation).toHaveBeenCalledTimes(1);
+  expect(writes).toHaveBeenCalledTimes(1);
+  const still = feed.snapshot().bots!.find(({ slug }) => slug === "cos")!.appearance!.still!;
+  expect(writes.mock.results[0].value).toEqual(still);
+  expect(feed.snapshot().cursor).toBe(before + 1);
+});
 
 test("avatar callbacks reject other principals, non-native turns, retirements and unbound prompts", async () => {
   const unbound = await fixture();
@@ -374,6 +416,10 @@ test("avatar writes reject target fields, nonlocal files and malformed bytes wit
   } = await avatarFixture();
   const before = feed.snapshot();
   const { path } = payload;
+  const other = path.replace("bots/cos/", "bots/pm/");
+  const cross = await post("avatar-set", { ...payload, path: other }, crypto.randomUUID());
+  expect(cross.status).toBe(403);
+  expect(await cross.json()).toEqual({ error: "forbidden" });
   for (const patch of [
     { botId: "cos" },
     { slug: "pm" },
@@ -386,7 +432,9 @@ test("avatar writes reject target fields, nonlocal files and malformed bytes wit
     { data: `${png.slice(0, -3)}h==` },
     { data: Buffer.alloc(AVATAR_MAX_BYTES + 1).toString("base64") },
     ...[
-      path.replace("cos", "pm"),
+      other.replace("头像.png", "nested/a.png"),
+      other.replace("头像.png", "a.svg"),
+      path.replace("bots/cos/", "bots/../"),
       path.replace(/deliverables\/[^/]+/, `deliverables/${crypto.randomUUID()}`),
       `/workspace/${path}`,
       ...[".a.png", "../a.png", "b/a.png", "b\\a.png", "a.svg"].map((name) =>

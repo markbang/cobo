@@ -446,6 +446,15 @@ test("compact grants bind the exact accepted prompt, Bot, turn and output root f
   const task = "I prefer short replies";
   for (const text of ["Hello", task, task]) send(ctx, text);
   await Promise.all(jobs);
+  for (const [index, wire] of requests.entries()) {
+    const turnId = `turn-${index + 1}`;
+    const row = ctx.db.select().from(messages).where(eq(messages.cohubTurnId, turnId)).get()!;
+    expect(row.agentPromptHash).toBe(index === 0 ? null : digest(wire));
+    expect(avatarRoot(ctx, turnId, wire)).toBe(JSON.parse(wire).outputDir);
+    expect(() => avatarRoot(ctx, turnId, requests[(index + 1) % requests.length])).toThrow(
+      "forbidden",
+    );
+  }
   const prompt = requests[1];
   const { outputDir } = JSON.parse(prompt);
   expect(JSON.parse(prompt)).toEqual({ delivery: "cli", task, outputDir });
