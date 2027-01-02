@@ -56,7 +56,9 @@ export function usePages(index: number, mobile: boolean) {
       const frame = (offset: number) => ({
         transform: `translateX(${100 * offset}%)`,
         visibility: "visible",
-        pointerEvents: "none",
+        contentVisibility: "visible",
+        // Only redirected slides can put a still-visible layer over the new page.
+        pointerEvents: i === index && positions.size === 2 ? "auto" : "none",
         zIndex,
       });
       const slide = pages[i].animate([frame(x), frame(Math.sign(i - index))], {
