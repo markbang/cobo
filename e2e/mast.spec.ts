@@ -31,24 +31,27 @@ const answer = [
   "19:00  收集摊位反馈，记录下次需要调整的动线。",
 ].join("\n\n");
 
-async function checkFade(page: Page, png: Buffer, left: number, height: number) {
-  const { start, middle, end, bleed } = await page.evaluate(
-    async ({ bytes, left, height }) => {
+async function checkFade(page: Page, png: Buffer, left: number, height: number, safe = 0) {
+  const { start, seam, middle, end, bleed } = await page.evaluate(
+    async ({ bytes, left, height, safe }) => {
       const bitmap = await createImageBitmap(new Blob([new Uint8Array(bytes)]));
       const ctx = new OffscreenCanvas(bitmap.width, bitmap.height).getContext("2d")!;
       ctx.drawImage(bitmap, 0, 0);
       const green = (x: number, y: number) => ctx.getImageData(x, y, 1, 1).data[1];
+      const center = (height + safe) / 2;
       return {
         start: green(left + 12, 2),
-        middle: green(left + 12, height / 2),
+        seam: green(left + 12, safe + 1),
+        middle: green(left + 12, center),
         end: green(left + 12, height - 8),
-        bleed: green(left - 2, height / 2) - green(left - 2, 2),
+        bleed: green(left - 2, center) - green(left - 2, 2),
       };
     },
-    { bytes: [...png], left, height },
+    { bytes: [...png], left, height, safe },
   );
   // Sample the bubble's text-free inset and just outside its edge. A tint alone has no bleed.
   const direction = Math.sign(end - start);
+  expect(Math.abs(seam - start)).toBeLessThan(15);
   expect(direction * (middle - start)).toBeGreaterThan(24);
   expect(direction * (end - middle)).toBeGreaterThan(24);
   expect(direction * bleed).toBeGreaterThan(5);
@@ -139,20 +142,91 @@ for (const width of [390, 1440]) {
           expect(
             await scroll.evaluate((node) => node.scrollHeight - node.clientHeight - node.scrollTop),
           ).toBeLessThan(1);
+          if (mobile) {
+            await page.setViewportSize({ width, height: 320 });
+            const cdp = await page.context().newCDPSession(page);
+            const safe = 59;
+            await cdp.send("Emulation.setSafeAreaInsetsOverride", {
+              insets: { top: safe, bottom: 0 },
+            });
+            const header = (await mast.boundingBox())!;
+            expect(header.height).toBeGreaterThanOrEqual(safe + 44);
+            await scroll.evaluate(
+              (node, delta) => node.scrollBy(0, delta),
+              (await bubble.boundingBox())!.y + 4,
+            );
+            await checkFade(
+              page,
+              await capture("safe-area"),
+              (await bubble.boundingBox())!.x,
+              header.height,
+              safe,
+            );
+          }
         },
       );
     }
   });
 }
 
+const map = "查看周六市集的场地图、摊位清单、进场路线以及每日工作分工";
+agentTest(
+  "opaque toolbar gaps shield links but the space between toolbars remains clickable",
+  [{ task, answer: `[${map}]({{origin}})\n\n${answer}` }],
+  async ({ page, settled, send }) => {
+    await page.setViewportSize({ width: 840, height: 580 });
+    await settled(await send(task));
+    const link = page.getByRole("link", { name: map });
+    const target = (await link.boundingBox())!;
+    const mast = page.locator(".mast");
+    const y = (await mast.boundingBox())!.height / 2;
+    await page
+      .locator(".history .scroll")
+      .evaluate((node, delta) => node.scrollBy(0, delta), target.y + target.height / 2 - y);
+    const [identity, space, tools] = await mast.evaluate((el) => {
+      const rect = (selector: string) => el.querySelector(selector)!.getBoundingClientRect();
+      const left = rect(".identity button");
+      const edit = rect(".edit-member button");
+      const first = rect(".tools button");
+      const second = rect(".tools button:nth-child(2)");
+      return [
+        (left.right + edit.left) / 2,
+        (edit.right + first.left) / 2,
+        (first.right + second.left) / 2,
+      ];
+    });
+    for (const x of [identity, tools, space]) {
+      const hit = await link.evaluate(
+        (el, { x, y }) => {
+          const stack = document.elementsFromPoint(x, y);
+          return { present: stack.includes(el), clickable: el.contains(stack[0]) };
+        },
+        { x, y },
+      );
+      expect(hit).toEqual({ present: true, clickable: x === space });
+    }
+    const [popup] = await Promise.all([page.waitForEvent("popup"), page.mouse.click(space, y)]);
+    await popup.close();
+  },
+);
+
+const noticeTitle = "明天上午九点公园市集改在东侧连廊举行，记得带雨具。";
 agentTest(
   "a notification remains actionable above history on a short screen",
-  [{ task, commands: [["notify", "周六天气有变", "--delivery", "banner"]], answer }],
+  [{ task, commands: [["notify", noticeTitle, "--delivery", "banner"]], answer }],
   async ({ page, settled, send }) => {
     await page.setViewportSize({ width: 320, height: 320 });
     await settled(await send(task));
     const banner = page.locator(".banner button");
-    await expect(banner).toContainText("周六天气有变");
+    await expect(banner).toHaveAccessibleName(`CoS · ${noticeTitle}`);
+    expect(
+      await banner
+        .locator("span")
+        .evaluate(
+          (node) =>
+            node.scrollWidth === node.clientWidth && node.scrollHeight === node.clientHeight,
+        ),
+    ).toBe(true);
     const mast = page.locator(".mast");
     await page.locator(".history .scroll").evaluate((node) => node.scrollTo(0, 0));
     const notice = (await banner.boundingBox())!;
@@ -165,6 +239,8 @@ agentTest(
     await checkWidth(page);
     await expect(page.locator(".composer")).toBeInViewport({ ratio: 1 });
     await banner.click();
-    await expect(page.getByRole("dialog", { name: "动态" })).toBeVisible();
+    await expect(
+      page.getByRole("dialog", { name: "动态" }).getByText(noticeTitle, { exact: true }),
+    ).toBeVisible();
   },
 );
