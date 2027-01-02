@@ -54,6 +54,69 @@ test("chat and inbox share one pending decision, its draft and its failed write 
   expect(chat.read()).toBeUndefined();
 });
 
+test("the last editor can detach during a write or after failure without losing the retry", async () => {
+  const owner = {};
+  const card = { ...origin };
+  const gate = Promise.withResolvers<void>();
+  const chat = cardAction(owner, "alice", origin);
+  const leave = chat.subscribe(() => {});
+  chat.edit("a", "a");
+  const attempts: WriteKey[] = [];
+  const send = (key: WriteKey) => {
+    attempts.push(key);
+    return gate.promise;
+  };
+  const first = chat.submit(selection, writer(), send);
+  chat.track(card);
+  leave();
+  const inbox = cardAction(owner, "alice", card);
+  const close = inbox.subscribe(() => {});
+  expect(inbox.read()?.pending?.action).toEqual(selection);
+  await inbox.submit(selection, writer(), send);
+  expect(attempts).toHaveLength(1);
+  close();
+  gate.reject(new Error("lost receipt"));
+  await first;
+  const other = cardAction(owner, "bob", card);
+  const logout = other.subscribe(() => {});
+  expect(other.read()).toEqual({});
+  logout();
+  const again = cardAction(owner, "alice", card);
+  const unmount = again.subscribe(() => {});
+  expect(again.read()?.failure?.cause).toEqual(new Error("lost receipt"));
+  expect(again.read()?.fields?.get("a")).toBe("a");
+  unmount();
+  const retry = cardAction(owner, "alice", card);
+  const finish = retry.subscribe(() => {});
+  const reply = Promise.withResolvers<void>();
+  const result = retry.submit(selection, writer(), (key) => {
+    attempts.push(key);
+    return reply.promise;
+  });
+  expect(attempts).toEqual([attempts[0], attempts[0]]);
+  finish();
+  reply.resolve();
+  await result;
+  const settled = cardAction(owner, "alice", card);
+  const release = settled.subscribe(() => {});
+  expect(settled.read()).toEqual({});
+  release();
+});
+
+test("a cancellation cannot mask a later synchronous error", async () => {
+  const action = cardAction({}, "alice", origin);
+  const leave = action.subscribe(() => {});
+  for (const reason of ["cancelled", "failed"]) {
+    const cause = new Error(reason);
+    await action.submit(selection, writer(), () => {
+      throw cause;
+    });
+    expect(action.read()?.pending).toBeUndefined();
+    expect(action.read()?.failure?.cause).toBe(cause);
+  }
+  leave();
+});
+
 test("independent options can overlap; a receipt supersedes a late failure and ends key reuse", async () => {
   const owner = {};
   const first = cardAction(owner, "alice", origin, "a");

@@ -1,10 +1,11 @@
 import type { DecisionCard, InteractionAction } from "@cobo/protocol";
+import { CoboError } from "@cobo/sdk";
 import { Button } from "@cobo/ui";
 import { ArrowRight, ChevronDown, LoaderCircle } from "lucide-react";
 import { useLayoutEffect, useMemo, useSyncExternalStore } from "react";
 import { cardAction } from "./card-action";
 import { actionError, useCobo, useWriteKey } from "./connection";
-import { briefActionLabel } from "./model";
+import { briefActionLabel, decisionAt } from "./model";
 import "./decision-cards.css";
 
 type Card<Kind extends DecisionCard["kind"]> = Extract<DecisionCard, { kind: Kind }>;
@@ -12,7 +13,8 @@ type Card<Kind extends DecisionCard["kind"]> = Extract<DecisionCard, { kind: Kin
 type Origin = Pick<DecisionCard, "messageId" | "blockId">;
 type Control = ReturnType<typeof useCardAction>;
 
-export function useCardAction({ messageId, blockId }: Origin, optionId?: string) {
+export function useCardAction(origin: Origin, optionId?: string) {
+  const { messageId, blockId } = origin;
   const { api, apply, interact, snapshot, t } = useCobo();
   const { viewer, thread, agent } = snapshot!;
   const keys = useWriteKey();
@@ -20,6 +22,7 @@ export function useCardAction({ messageId, blockId }: Origin, optionId?: string)
     () => cardAction(api, viewer.id, { messageId, blockId }, optionId),
     [api, viewer.id, messageId, blockId, optionId],
   );
+  useLayoutEffect(() => store.track(origin), [store, origin]);
   const state = useSyncExternalStore(store.subscribe, store.read, () => undefined);
   const pending = state?.pending?.action;
   const failure = state?.failure;
@@ -40,7 +43,18 @@ export function useCardAction({ messageId, blockId }: Origin, optionId?: string)
     selected: pending && "optionId" in pending ? pending.optionId : undefined,
     error: failure && actionError(failure.cause, t, agent),
     submit(action: InteractionAction) {
-      void store.submit(action, keys, (key) => apply(interact(action, key)));
+      void store.submit(action, keys, (key) => {
+        const request = interact(action, key);
+        if (action.type === "option.send") return apply(request);
+        return apply(
+          request.then((next) => {
+            const card = decisionAt(next.decisions, messageId, blockId);
+            if (!card || card.status === "pending" || next.cursor <= snapshot!.cursor)
+              throw new CoboError("invalid_response");
+            return next;
+          }),
+        );
+      });
     },
   };
 }
