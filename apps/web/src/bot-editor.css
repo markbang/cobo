@@ -77,8 +77,21 @@ dialog .portraits input {
   margin-block-start: -8px;
   padding-block: 12px max(20px, env(safe-area-inset-bottom));
 }
-.profile-submit button {
+.profile-submit button,
+.profile-preview {
   block-size: 46px;
+}
+.profile-preview {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+}
+.profile-preview > div > * {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 @media (max-width: 370px) {
   .portraits {
