@@ -87,7 +87,12 @@ agentTest(
     await page.getByRole("button", { name: "发送", exact: true }).click();
     const first = await gate.promise;
     for (const [i, text] of [long, next].entries()) {
-      if (i) await submit(page, text);
+      if (i) {
+        await field(page).fill(text);
+        await expect(page.getByRole("button", { name: "发送", exact: true })).toBeEnabled();
+        await expect(bubbles(page)).toHaveCount(1);
+        await field(page).press("Control+Enter");
+      }
       await expect(field(page)).toHaveValue("");
       await expect(bubbles(page)).toHaveCount(i + 1);
       await expect(bubbles(page).nth(i)).toHaveJSProperty("textContent", text);
