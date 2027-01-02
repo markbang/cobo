@@ -182,19 +182,28 @@ agentTest(
     expect(before.thread).toEqual([]);
     const id = key(original, before.viewer.id, next);
     expect(await pending(page)).toMatchObject([{ clientRequestId: id, text: next }]);
-    const [initial, resumed] = await Promise.all([
+    const recovery = await hold(page);
+    const [initial] = await Promise.all([
       page.waitForResponse("**/api/workbench"),
-      page.waitForResponse(messages, { timeout: 5000 }),
+      page.waitForRequest(messages, { timeout: 5000 }),
       agent.reload(),
     ]);
     expect((await initial.json()).thread).toEqual([]);
+    const replay = await recovery.promise;
+    const [resumed, late] = await Promise.all([
+      page.waitForResponse(messages, { timeout: 5000 }),
+      page.request.fetch(original),
+      replay.continue(),
+    ]);
     expect(resumed.status()).toBe(200);
     expect(key(resumed.request(), before.viewer.id, next)).toBe(id);
     const state: WorkbenchSnapshot = await resumed.json();
     expect(state.thread).toMatchObject([{ ...receipt(next, id), status: "streaming" }]);
-    const late = await page.request.fetch(original);
     expect(late.status()).toBe(200);
     expect((await late.json()).thread).toEqual(state.thread);
+    const streaming = await page.request.fetch(original);
+    expect(streaming.status()).toBe(200);
+    expect((await streaming.json()).thread).toEqual(state.thread);
     agent.advance("continue");
     await complete(agent, page, next, id);
     expect(posts).toHaveLength(2);
@@ -233,6 +242,113 @@ agentTest(
     await complete(agent, page, retry, id);
     expect(posts).toHaveLength(2);
     expect(key(posts[1], before.viewer.id, retry)).toBe(id);
+  },
+);
+
+agentTest(
+  "a disconnected head blocks the queued follow-up until retry, preserving both keys and turn order",
+  [
+    { task: retry, commands: [["say", "先核对。"]], hold: true },
+    { task: next, live: "race", answer },
+  ],
+  async ({ page, snapshot, trace, settled }) => {
+    const posts = observe(page);
+    const gate = await hold(page);
+    page.once("dialog", (dialog) => dialog.accept());
+    await submit(page, retry);
+    const first = await gate.promise;
+    await expect(field(page)).toHaveValue("");
+    await submit(page, next);
+    await expect(bubbles(page)).toHaveText([retry, next]);
+    const viewer = (await snapshot()).viewer.id;
+    const id = key(first.request(), viewer, retry);
+    const queue = await pending(page);
+    expect(queue).toMatchObject([
+      { clientRequestId: id, text: retry },
+      { clientRequestId: expect.any(String), text: next },
+    ]);
+    const secondId = queue[1].clientRequestId;
+    expect(secondId).not.toBe(id);
+    await first.abort("internetdisconnected");
+    const failed = page.locator("article.user").first();
+    await expect(failed.getByRole("alert")).toBeVisible();
+    await expect(bubbles(page)).toHaveText([retry, next]);
+    expect(await pending(page)).toEqual(queue);
+    expect((await snapshot()).thread).toEqual([]);
+    expect(posts).toHaveLength(1);
+
+    const retryGate = await hold(page);
+    await failed.getByRole("button", { name: /重试/ }).click();
+    const replay = await retryGate.promise;
+    expect(key(replay.request(), viewer, retry)).toBe(id);
+    const followUp = await hold(page);
+    await expect(bubbles(page)).toHaveText([retry, next]);
+    expect((await snapshot()).thread).toEqual([]);
+    expect(posts).toHaveLength(2);
+    await replay.continue();
+    const replies = page.locator("article.assistant .prose");
+    await expect(replies).toHaveText(["先核对。"]);
+    const second = await followUp.promise;
+    expect(key(second.request(), viewer, next)).toBe(secondId);
+    await second.continue();
+    await expect(replies).toHaveText(["先核对。", answer]);
+    const [head, , tail] = (await snapshot()).thread;
+    await settled(head.id);
+    const done = await settled(tail.id);
+    expect(done.thread).toMatchObject([
+      receipt(retry, id),
+      { role: "assistant" },
+      receipt(next, secondId),
+      { role: "assistant" },
+    ]);
+    const turns = await trace();
+    expect(turns).toHaveLength(2);
+    expect(turns[0].envelope.task).toBe(retry);
+    expect(turns[1].envelope.task).toContain(JSON.stringify(next));
+    await expect(bubbles(page)).toHaveText([retry, next]);
+    await expect(page.getByRole("alert")).toHaveCount(0);
+    await expect.poll(() => pending(page)).toEqual([]);
+    expect(posts).toHaveLength(3);
+  },
+);
+
+agentTest(
+  "retry after a lost receipt rejoins the accepted turn even before SSE reconnects",
+  [{ task: retry, hold: true, answer }],
+  async (agent) => {
+    const page = await agent.page.context().newPage();
+    const reconnect = Promise.withResolvers<void>();
+    await page.route("**/api/events", async (route) => {
+      await reconnect.promise;
+      await route.continue();
+    });
+    const gate = await hold(page);
+    const posts = observe(page);
+    await page.goto(agent.page.url());
+    page.once("dialog", (dialog) => dialog.accept());
+    await submit(page, retry);
+    const first = await gate.promise;
+    expect((await first.fetch()).status()).toBe(200);
+    const accepted = await agent.snapshot();
+    const id = key(first.request(), accepted.viewer.id, retry);
+    expect(accepted.thread).toMatchObject([{ ...receipt(retry, id), status: "streaming" }]);
+    await first.abort("connectionreset");
+    const user = page.locator("article.user");
+    await expect(user.getByRole("alert")).toBeVisible();
+    const [resumed] = await Promise.all([
+      page.waitForResponse(messages, { timeout: 5000 }),
+      user.getByRole("button", { name: /重试/ }).click(),
+    ]);
+    expect(resumed.status()).toBe(200);
+    expect(key(resumed.request(), accepted.viewer.id, retry)).toBe(id);
+    expect((await resumed.json()).thread).toEqual(accepted.thread);
+    await expect.poll(() => pending(page)).toEqual([]);
+    await expect(bubbles(page)).toHaveText([retry]);
+    await expect(user.getByRole("alert")).toHaveCount(0);
+    reconnect.resolve();
+    agent.advance("continue");
+    await complete(agent, page, retry, id);
+    expect(posts).toHaveLength(2);
   },
 );
 
