@@ -1,4 +1,5 @@
 import {
+  AvatarSlot,
   BotId,
   CreateBot,
   CreateLoop,
@@ -17,6 +18,9 @@ import { z } from "zod";
 import { changeAgentMemory, refreshAgentMemory } from "./agent-memory";
 import { openArtifact } from "./artifacts";
 import { readViewer, updatePreferences } from "./auth";
+import { avatarPrincipal, avatarResponse, readAvatarBody } from "./avatar-http";
+import { validateAvatar } from "./avatar-media";
+import { clearAvatar, putAvatar, readAvatar } from "./avatar-store";
 import { callback } from "./callbacks";
 import { agentWebhook } from "./cli/automation";
 import { publicContent } from "./cli/content";
@@ -212,6 +216,55 @@ export function createApiRuntime(env: Environment = process.env) {
       return updateBot(ctx, slug(c), input);
     }),
   );
+  app.get("/avatars/:id", async (c) => {
+    const req = c.req.raw;
+    const { userId } = await avatarPrincipal(auth, req);
+    const media = readAvatar(service.db, userId, id(c));
+    if (!media) fail("not_found");
+    return avatarResponse(req, media);
+  });
+  let uploads = 0;
+  const uploadsByViewer = new Map<string, number>();
+  async function changeAvatar(c: Context) {
+    const req = c.req.raw;
+    const principal = await avatarPrincipal(auth, req);
+    const botId = slug(c);
+    const commit = async (apply: (bot: Workspace) => void) => {
+      const state = await service.run(
+        principal,
+        (ctx) => {
+          if (req.signal.aborted || !auth.hasSession(req)) fail("unauthorized");
+          apply(forBot(ctx, botId));
+          return ctx.feed.publish();
+        },
+        { existingOnly: auth.integration === "agent" },
+      );
+      return c.json(state);
+    };
+    if (req.method === "DELETE") {
+      const slot = parse(AvatarSlot.optional(), c.req.param("slot"));
+      return commit((bot) => clearAvatar(bot, slot));
+    }
+    const slot = parse(AvatarSlot, c.req.param("slot"));
+    const { userId } = principal;
+    const active = uploadsByViewer.get(userId) ?? 0;
+    if (uploads >= 8 || active >= 4) fail("rate_limited");
+    uploads++;
+    uploadsByViewer.set(userId, active + 1);
+    try {
+      // Keep slow uploads and decoding outside the workspace's exclusive section.
+      const upload = await readAvatarBody(req);
+      const mime = await validateAvatar(slot, upload.mime, upload.bytes);
+      return await commit((bot) => putAvatar(bot, slot, mime, upload.bytes));
+    } finally {
+      uploads--;
+      const remaining = uploadsByViewer.get(userId)! - 1;
+      if (remaining) uploadsByViewer.set(userId, remaining);
+      else uploadsByViewer.delete(userId);
+    }
+  }
+  app.put("/bots/:slug/avatar/:slot", changeAvatar);
+  app.delete("/bots/:slug/avatar/:slot?", changeAvatar);
   app.get(
     "/events",
     product(({ feed }, c) => feed.subscribe(c.req.raw, () => auth.hasSession(c.req.raw))),

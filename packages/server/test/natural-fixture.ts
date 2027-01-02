@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import type { AvatarSlot } from "@cobo/protocol";
 import type { SessionFileRecord } from "@neta-art/cohub";
 import { eq } from "drizzle-orm";
 import { createApiRuntime } from "../src";
@@ -29,6 +30,8 @@ export type Step = MemoryStep & {
   work?: WorkStep;
   quoteBindings?: boolean;
   invalidCommands?: string[][];
+  forbiddenCommands?: string[][];
+  avatars?: { slot: AvatarSlot; ext: "png" | "gif" | "webm"; data: string; fromPm?: boolean }[];
   commands?: string[][];
   hold?: boolean;
   queuedStart?: boolean;
@@ -290,6 +293,17 @@ async function perform(turn: Turn) {
     await gate("continue").promise;
   }
   for (const args of step.invalidCommands ?? []) await run(args, 400);
+  for (const args of step.forbiddenCommands ?? []) await run(args, 403);
+  for (const { slot, ext, data, fromPm } of step.avatars ?? []) {
+    const dir = fromPm ? outputDir.replace("bots/cos/", "bots/pm/") : outputDir;
+    const path = `${dir}/${slot}.${ext}`;
+    assert.match(path, /^bots\/(cos|pm)\/deliverables\/[a-f0-9-]{36}\/[a-z]+\.(png|gif|webm)$/);
+    mkdirSync(join(workspace, dir), { recursive: true });
+    writeFileSync(join(workspace, path), Buffer.from(data, "base64"), { flag: "wx" });
+    const args = ["avatar", "set", slot, path];
+    if (fromPm) await run(args, 403);
+    else record.results.push(await run(args));
+  }
   if (step.quoteBindings) {
     const title = [spaceId, turn.sessionId, turn.id].join(" ");
     const fallback = `https://example.org/releases/${spaceId}/${turn.sessionId}/${turn.id}`;
@@ -315,7 +329,7 @@ async function perform(turn: Turn) {
     );
   }
   for (const args of step.commands ?? []) record.results.push(await run(args));
-  if (step.commands || step.readState) saveTrace();
+  if (step.avatars || step.commands || step.readState) saveTrace();
   if (step.mergedTasks) return;
   if (step.hold) await gate("continue").promise;
   if (step.work) {

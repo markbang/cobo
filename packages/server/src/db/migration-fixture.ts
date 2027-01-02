@@ -15,7 +15,8 @@ export function migrateLegacy(
     | "agent-v3"
     | "artifact-size"
     | "message-work"
-    | "history-index",
+    | "history-index"
+    | "write-receipts",
 ) {
   const migrations = join(import.meta.dir, "migrations");
   const journal = JSON.parse(readFileSync(join(migrations, "meta/_journal.json"), "utf8"));
@@ -30,6 +31,7 @@ export function migrateLegacy(
       "artifact-size": 6,
       "message-work": 7,
       "history-index": 9,
+      "write-receipts": 10,
     }[version],
   );
   mkdirSync(join(dir, "meta"));

@@ -1,0 +1,25 @@
+.member-avatar {
+  display: block;
+  position: relative;
+  flex: none;
+  inline-size: fit-content;
+  pointer-events: none;
+}
+.member-avatar > :is(img, video) {
+  position: absolute;
+  inset: 0;
+  inline-size: 100%;
+  block-size: 100%;
+  object-fit: cover;
+  border-radius: 50%;
+}
+.member-avatar > [data-ready="false"],
+.member-avatar > :has(~ [data-ready="true"]) {
+  visibility: hidden;
+}
+@media (height < 480px) {
+  .member-photo > .member-avatar > svg {
+    inline-size: 72px;
+    block-size: 72px;
+  }
+}

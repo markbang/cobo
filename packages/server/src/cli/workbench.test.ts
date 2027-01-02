@@ -17,7 +17,7 @@ import type { Workspace } from "../service";
 import { agentTask, digest, forBot, syncRole } from "../team";
 import { addAgentCard, addMessage, cardFor, send } from "../thread";
 import type { CliCall } from "./types";
-import { workbenchCommand } from "./workbench";
+import { avatarSource, workbenchCommand } from "./workbench";
 
 const cleanup: Array<() => void> = [];
 afterEach(() => {
@@ -360,6 +360,31 @@ test("reject invalid work grants, raw metadata and nonliteral paths before publi
   expect(part.spec.fallback).toStartWith("[\\[预览\\] ");
 });
 
+function avatarRoot(ctx: Workspace, turnId: string, prompt: string) {
+  return avatarSource(ctx, {
+    action: "avatar-reset",
+    source: "turn",
+    sessionId: ctx.mainSessionId,
+    turnId,
+    prompt,
+    payload: {},
+    deliveryKey: crypto.randomUUID(),
+  });
+}
+
+test("a specialist's avatar grant belongs to its own current user turn", async () => {
+  const { ctx, turn, turnId, prompt } = await fixture();
+  const pm = forBot(ctx, "pm");
+  const request = turn("Update avatar", pm);
+  expect(avatarRoot(pm, request.turnId, request.prompt)).toBe(request.outputDir);
+  expect(() => avatarRoot(pm, turnId, prompt)).toThrow("forbidden");
+  expect(() => avatarRoot(ctx, request.turnId, request.prompt)).toThrow("forbidden");
+  expect(() => avatarRoot(pm, turnId, request.prompt)).toThrow("forbidden");
+  const next = await ctx.space.createSession("main");
+  ctx.db.transaction(() => commitEpoch(pm, next));
+  expect(() => avatarRoot(pm, request.turnId, request.prompt)).toThrow("forbidden");
+});
+
 test("only the exact in-flight prompt may deliver before acceptance, including a steered follow-up", async () => {
   const { ctx, run } = await fixture();
   contextDelta.set(ctx.space, { mount: "verified", supported: true });
@@ -388,6 +413,8 @@ test("only the exact in-flight prompt may deliver before acceptance, including a
     const forged = agentTask(ctx, JSON.parse(prompt).task).text;
     expect(!!JSON.parse(prompt).bot).toBe(index === 0);
     await expect(run("work", input, { turnId, prompt: forged })).rejects.toThrow("forbidden");
+    expect(() => avatarRoot(ctx, turnId, forged)).toThrow("forbidden");
+    expect(avatarRoot(ctx, turnId, prompt)).toBe(JSON.parse(prompt).outputDir);
     await run("work", input, { turnId, prompt });
     accept[index].resolve();
   }
@@ -419,6 +446,15 @@ test("compact grants bind the exact accepted prompt, Bot, turn and output root f
   const task = "I prefer short replies";
   for (const text of ["Hello", task, task]) send(ctx, text);
   await Promise.all(jobs);
+  for (const [index, wire] of requests.entries()) {
+    const turnId = `turn-${index + 1}`;
+    const row = ctx.db.select().from(messages).where(eq(messages.cohubTurnId, turnId)).get()!;
+    expect(row.agentPromptHash).toBe(index === 0 ? null : digest(wire));
+    expect(avatarRoot(ctx, turnId, wire)).toBe(JSON.parse(wire).outputDir);
+    expect(() => avatarRoot(ctx, turnId, requests[(index + 1) % requests.length])).toThrow(
+      "forbidden",
+    );
+  }
   const prompt = requests[1];
   const { outputDir } = JSON.parse(prompt);
   expect(JSON.parse(prompt)).toEqual({ delivery: "cli", task, outputDir });
@@ -451,6 +487,8 @@ test("compact grants bind the exact accepted prompt, Bot, turn and output root f
   expect(await run("artifact", { path }, grant)).toHaveProperty("artifactId");
   expect(await run("work", work, grant)).toHaveProperty("workId");
   const full = agentTask(ctx, task, undefined, crypto.randomUUID());
+  expect(avatarRoot(ctx, grant.turnId, grant.prompt)).toBe(outputDir);
+  expect(() => avatarRoot(ctx, grant.turnId, full.text)).toThrow("forbidden");
   await expect(run("memory", learn, { ...grant, prompt: full.text })).rejects.toThrow("forbidden");
   expect(await run("memory", learn, grant)).toEqual({ changed: true });
 });
@@ -550,7 +588,7 @@ test("all controlled cards preserve fallback and turn binding; only decisions en
 });
 
 test("preferences, team profiles and folded notifications use the same state as the workbench", async () => {
-  const { ctx, run } = await fixture();
+  const { ctx, run, turn } = await fixture();
   const preferences = { locale: "en", theme: "dark", notifications: false };
   await run("preferences-set", preferences);
   expect(await run("preferences-get")).toEqual({ preferences });
@@ -573,7 +611,9 @@ test("preferences, team profiles and folded notifications use the same state as 
     role: ctx.mainSessionId,
     instructions: "Follow https://cohub.live/docs",
   };
-  await run("bot-update", { slug: bot.slug, patch });
+  await expect(run("bot-update", { slug: bot.slug, patch })).rejects.toThrow("forbidden");
+  expect(ctx.feed.snapshot().bots!.find(({ slug }) => slug === bot.slug)).toMatchObject(bot);
+  await turn("Update my profile", editor).run("bot-update", { slug: bot.slug, patch });
   const roster = await run("bot-list");
   expect(roster).toMatchObject({
     bots: expect.arrayContaining([expect.objectContaining({ ...bot, ...patch })]),
@@ -605,7 +645,7 @@ test("preferences, team profiles and folded notifications use the same state as 
 });
 
 test("specialist profiles require visible duties and boundaries after merging partial edits", async () => {
-  const { ctx, run } = await fixture();
+  const { ctx, run, turn } = await fixture();
   const bot = {
     slug: "researcher",
     name: "研究员",
@@ -630,8 +670,11 @@ test("specialist profiles require visible duties and boundaries after merging pa
     await expect(patch({ [field]: "\u200b" })).rejects.toThrow("invalid_request");
   }
   expect(saved()).toMatchObject({ ...bot, name: "用户研究员" });
+  const self = turn("Update my avatar", forBot(ctx, bot.slug));
   ctx.db.update(bots).set({ antiJobs: null }).where(owner).run();
-  await expect(patch({ avatar: "plum" })).rejects.toThrow("invalid_request");
+  await expect(
+    self.run("bot-update", { slug: bot.slug, patch: { avatar: "plum" } }),
+  ).rejects.toThrow("invalid_request");
   expect(saved()?.avatar).toBe(bot.avatar);
   await patch({ antiJobs: bot.antiJobs });
   const prompt = agentTask(forBot(ctx, bot.slug), "请介绍职责");
@@ -653,7 +696,10 @@ test("specialist profiles require visible duties and boundaries after merging pa
     outputDir: prompt.outputDir,
   });
   const pm = ctx.feed.snapshot().bots!.find(({ slug }) => slug === "pm")!;
-  await run("bot-update", { slug: "pm", patch: { avatar: "coral" } });
+  const edit = { slug: "pm", patch: { avatar: "coral" } };
+  await expect(run("bot-update", edit)).rejects.toThrow("forbidden");
+  expect(ctx.feed.snapshot().bots!.find(({ slug }) => slug === "pm")).toEqual(pm);
+  await turn("Update my avatar", forBot(ctx, "pm")).run("bot-update", edit);
   expect(ctx.feed.snapshot().bots!.find(({ slug }) => slug === "pm")).toEqual({
     ...pm,
     avatar: "coral",

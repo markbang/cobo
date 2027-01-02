@@ -1,3 +1,4 @@
+import { closeSync, constants, fstatSync, openSync, readlinkSync, readSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { learnedClause } from "./learn.ts";
 import { safeMemoryText } from "./memory-state.ts";
@@ -5,6 +6,17 @@ import { safeMemoryText } from "./memory-state.ts";
 export class CliError extends Error {}
 
 const scope = "[--scope personal|shared]";
+const avatarSlots = ["still", "idle", "thinking", "working", "waiting", "error"];
+const avatarTypes = new Map([
+  ["png", "image/png"],
+  ["apng", "image/apng"],
+  ["jpg", "image/jpeg"],
+  ["jpeg", "image/jpeg"],
+  ["webp", "image/webp"],
+  ["gif", "image/gif"],
+  ["webm", "video/webm"],
+  ["mp4", "video/mp4"],
+]);
 const responsibilities =
   "State what the Bot owns in role and instructions. In antiJobs, say what it must not do and which Bot takes over (see cobo bot list).";
 const usage = {
@@ -21,9 +33,14 @@ const usage = {
   "bot create": `[JSON]  {slug,name,role,instructions,antiJobs,avatar}; avatar: cos|pm|mint|plum|coral|indigo.
     ${responsibilities}
     cobo bot create '{"slug":"pm","name":"PM","role":"Project planning","instructions":"Plan milestones and track risks.","antiJobs":"Do not approve budgets. Refer budget requests to cos.","avatar":"pm"}'`,
-  "bot update": `<slug> [JSON]  Patch name, role, instructions, antiJobs or avatar.
+  "bot update": `<slug> [JSON]  Patch name, role, instructions, antiJobs or preset avatar (your own avatar only).
     ${responsibilities}
     cobo bot update pm '{"role":"Release planning","instructions":"Track launch dates and blockers.","antiJobs":"Do not deploy. Refer deployment requests to cos."}'`,
+  "avatar set": `<slot> <path>  Set your own avatar: ${avatarSlots.join("|")}.
+    Use a file directly in this turn's outputDir (workspace-relative; max 5 MiB).
+    Still: one static image. Other slots: images, animations or video without audio tracks (max 10 s).
+    Extensions: ${[...avatarTypes.keys()].join(", ")}.`,
+  "avatar reset": `[slot]  Clear one of ${avatarSlots.join("|")} or omit slot to restore your preset.`,
   tell: "<slug> [TEXT] [--context TEXT]  Delegate a goal; returns handoffId.",
   report: "<handoffId> [TEXT] [--artifact ID]...  Report back to the delegating Bot.",
   steer: "<handoffId> [TEXT]  Correct a running delegation.",
@@ -201,6 +218,85 @@ function hook(name: "hook fs" | "hook webhook" | "hook settled") {
   return { ...event, paths: list("FS_PATHS"), kinds: list("FS_KINDS"), changeCount };
 }
 
+export function avatarBotId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    /^[a-z][a-z0-9-]{0,30}[a-z0-9]$/.test(value) &&
+    !/^(constructor|prototype|system|root|admin|internal|api|bots|shared|memory|goals|deliverables)$/.test(
+      value,
+    )
+  );
+}
+
+function avatarSlot(slot: string) {
+  if (!avatarSlots.includes(slot)) throw new CliError("invalid_avatar_slot");
+  return slot;
+}
+
+function avatarFile(input: string) {
+  const path = input.replace(/^\/workspace\//, "");
+  const parts = path.split("/");
+  const [root, bot, directory, turn, name] = parts;
+  if (
+    parts.length !== 5 ||
+    root !== "bots" ||
+    !avatarBotId(bot) ||
+    directory !== "deliverables" ||
+    !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(turn) ||
+    !/^[\p{L}\p{N}_()-][\p{L}\p{N}_() .+-]*\.[a-zA-Z0-9]+$/u.test(name) ||
+    name.includes("..") ||
+    Buffer.byteLength(name) > 255
+  )
+    throw new CliError("invalid_avatar_path");
+  const mime = avatarTypes.get(name.slice(name.lastIndexOf(".") + 1).toLowerCase());
+  if (!mime) throw new CliError("invalid_avatar_format");
+
+  const workspace = import.meta.dirname.startsWith("/mods/") ? "/workspace" : process.cwd();
+  const descriptors: number[] = [];
+  try {
+    // Linux O_PATH pins each component without opening a device or following a link.
+    const pathOnly = 0o10000000;
+    let dir = workspace;
+    for (const [i, part] of parts.entries()) {
+      const flags =
+        pathOnly | constants.O_NOFOLLOW | (i < parts.length - 1 ? constants.O_DIRECTORY : 0);
+      const fd = openSync(`${dir}/${part}`, flags);
+      descriptors.push(fd);
+      dir = `/proc/self/fd/${fd}`;
+    }
+    const before = fstatSync(descriptors[descriptors.length - 1], { bigint: true });
+    if (!before.isFile() || before.nlink !== 1n) throw new CliError("unsafe_avatar_file");
+    if (before.size === 0n) throw new CliError("empty_avatar_file");
+    if (before.size > 5n * 1024n * 1024n) throw new CliError("avatar_too_large");
+    const fd = openSync(dir, constants.O_RDONLY | constants.O_NONBLOCK);
+    descriptors.push(fd);
+    const bytes = Buffer.alloc(Number(before.size));
+    let offset = 0;
+    while (offset < bytes.length) {
+      const count = readSync(fd, bytes, offset, bytes.length - offset, null);
+      if (!count) throw new CliError("avatar_file_changed");
+      offset += count;
+    }
+    const after = fstatSync(fd, { bigint: true });
+    if (
+      before.dev !== after.dev ||
+      before.ino !== after.ino ||
+      before.size !== after.size ||
+      before.mtimeNs !== after.mtimeNs ||
+      before.ctimeNs !== after.ctimeNs ||
+      after.nlink !== 1n ||
+      readlinkSync(dir) !== `${workspace}/${path}`
+    )
+      throw new CliError("avatar_file_changed");
+    return { path, mime, data: bytes.toString("base64") };
+  } catch (error) {
+    if (error instanceof CliError) throw error;
+    throw new CliError("cannot_read_avatar_file");
+  } finally {
+    for (const fd of descriptors) closeSync(fd);
+  }
+}
+
 type Call = { action: string; payload: object; deliveryKey?: string };
 
 export async function command(args: string[]): Promise<Call> {
@@ -259,6 +355,14 @@ export async function command(args: string[]): Promise<Call> {
       return send(await object());
     case "bot update":
       return send({ slug: id(), patch: await object() });
+    case "avatar set": {
+      const slot = avatarSlot(id());
+      const path = id();
+      if (positionals.length) throw new CliError("unexpected_argument");
+      return send({ slot, ...avatarFile(path) });
+    }
+    case "avatar reset":
+      return send(positionals.length ? { slot: avatarSlot(id()) } : {});
     case "tell":
       return send({ toBotId: id(), goal: await text(), context: option("context") });
     case "report":

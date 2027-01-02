@@ -7,6 +7,7 @@ import {
 } from "@cobo/protocol";
 import { and, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { readViewer, type Auth } from "./auth";
+import { avatarSets } from "./avatar-store";
 import {
   artifacts,
   assistants,
@@ -188,13 +189,17 @@ export class Feed {
     const { db, userId } = this;
     const viewer = readViewer(db, userId);
     const resetBlocked = [...this.resetBlocked()];
+    const appearances = avatarSets(db, userId);
     const state = WorkbenchSnapshot.parse({
       cursor,
       viewer,
       ...(this.integration === "direct" && { chatOnly: true }),
       ...(this.integration === "agent" && { agent: true }),
       ...(resetBlocked.length && { resetBlocked }),
-      bots: botProfiles(db, userId, this.integration),
+      bots: botProfiles(db, userId, this.integration).map((bot) => {
+        const appearance = appearances.get(bot.slug);
+        return appearance ? { ...bot, appearance } : bot;
+      }),
       handoffs: db
         .select({
           id: handoffs.id,

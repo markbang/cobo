@@ -77,6 +77,33 @@ export type BotId = z.infer<typeof BotId>;
 export const BotAvatarPreset = z.enum(["cos", "pm", "mint", "plum", "coral", "indigo"]);
 export type BotAvatarPreset = z.infer<typeof BotAvatarPreset>;
 
+export const AVATAR_MAX_BYTES = 5 * 1024 * 1024;
+export const AvatarMime = z.enum([
+  "image/png",
+  "image/apng",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+  "video/webm",
+  "video/mp4",
+]);
+export type AvatarMime = z.infer<typeof AvatarMime>;
+export const AvatarMedia = z.strictObject({ id: ProductId, mime: AvatarMime });
+export type AvatarMedia = z.infer<typeof AvatarMedia>;
+export const AvatarSet = z
+  .strictObject({
+    still: AvatarMedia,
+    idle: AvatarMedia,
+    thinking: AvatarMedia,
+    working: AvatarMedia,
+    waiting: AvatarMedia,
+    error: AvatarMedia,
+  })
+  .partial();
+export type AvatarSet = z.infer<typeof AvatarSet>;
+export const AvatarSlot = AvatarSet.keyof();
+export type AvatarSlot = z.infer<typeof AvatarSlot>;
+
 const line = z
   .string()
   .trim()
@@ -105,6 +132,7 @@ export const UpdateBot = CreateBot.omit({ slug: true })
   .refine((patch) => Object.values(patch).some((value) => value !== undefined));
 export type UpdateBot = z.infer<typeof UpdateBot>;
 export const BotProfile = CreateBot.extend({
+  appearance: AvatarSet.optional(),
   instructions: storedText(4000),
   antiJobs: storedText(4000),
   isPrimary: z.boolean(),

@@ -9,7 +9,15 @@ import { agentState, streamStates, translator, type Locale } from "./model";
 
 export type Member = Pick<
   BotProfile,
-  "slug" | "name" | "avatar" | "role" | "starters" | "status" | "pendingCount" | "isPrimary"
+  | "slug"
+  | "name"
+  | "avatar"
+  | "appearance"
+  | "role"
+  | "starters"
+  | "status"
+  | "pendingCount"
+  | "isPrimary"
 > & { active: boolean };
 
 export function teamMembers(snapshot: WorkbenchSnapshot): Member[] {
@@ -37,20 +45,31 @@ export function teamMembers(snapshot: WorkbenchSnapshot): Member[] {
     active.add(job.fromBotId);
     active.add(job.toBotId);
   }
-  return bots.map(({ slug, name, role, avatar, starters, pendingCount, isPrimary, status }) => {
-    // Deltas update message parts without refreshing the roster.
-    return {
-      slug,
-      name,
-      role,
-      avatar,
-      starters,
-      pendingCount,
-      isPrimary,
-      active: active.has(slug),
-      status: status === "working" ? status : (streams.get(slug) ?? status),
-    };
-  });
+  return bots.map(
+    ({ slug, name, role, avatar, appearance, starters, pendingCount, isPrimary, status }) => {
+      // Deltas update message parts without refreshing the roster.
+      return {
+        slug,
+        name,
+        role,
+        avatar,
+        ...(appearance && { appearance }),
+        starters,
+        pendingCount,
+        isPrimary,
+        active: active.has(slug),
+        status: status === "working" ? status : (streams.get(slug) ?? status),
+      };
+    },
+  );
+}
+
+export function statusAvatar(
+  { appearance, status }: Pick<Member, "appearance" | "status">,
+  size: number,
+) {
+  if (size < 40) return;
+  return appearance?.[status === "done" ? "idle" : status];
 }
 
 export function profileChanges(original: CreateBot, values: CreateBot): UpdateBot {

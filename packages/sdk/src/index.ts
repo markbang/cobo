@@ -1,5 +1,8 @@
 import {
+  AVATAR_MAX_BYTES,
   ArtifactOpen,
+  AvatarMime,
+  AvatarSlot,
   BotId,
   CreateBot,
   CreateLoop,
@@ -84,6 +87,33 @@ export function createCoboClient(options: ClientOptions = {}) {
     },
     async updateBot(slug: BotId, patch: UpdateBot) {
       return mutate("PATCH", botPath(slug), validate(UpdateBot, patch));
+    },
+    avatarUrl(mediaId: string) {
+      return `${origin}/api/avatars/${id(mediaId)}`;
+    },
+    async setAvatar(slug: BotId, slot: AvatarSlot, file: Blob, viewerId: string) {
+      if (!(file instanceof Blob) || !file.size || file.size > AVATAR_MAX_BYTES)
+        throw new CoboError("invalid_request");
+      return request(
+        `${botPath(slug)}/avatar/${validate(AvatarSlot, slot)}`,
+        {
+          method: "PUT",
+          headers: {
+            "X-Cobo-Avatar-Owner": id(viewerId),
+            "Content-Type": validate(AvatarMime, file.type),
+          },
+          body: file,
+        },
+        WorkbenchSnapshot,
+      );
+    },
+    async resetAvatar(slug: BotId, viewerId: string, slot?: AvatarSlot) {
+      const suffix = slot === undefined ? "" : `/${validate(AvatarSlot, slot)}`;
+      return request(
+        `${botPath(slug)}/avatar${suffix}`,
+        { method: "DELETE", headers: { "X-Cobo-Avatar-Owner": id(viewerId) } },
+        WorkbenchSnapshot,
+      );
     },
     async resetContext(botId: BotId, userId: string) {
       return mutate("POST", `${botPath(botId)}/reset-context`, {}, id(userId));

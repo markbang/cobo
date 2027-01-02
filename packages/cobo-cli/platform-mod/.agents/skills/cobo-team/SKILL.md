@@ -1,6 +1,6 @@
 ---
 name: cobo-team
-description: "Identify, create or update teammates, import/export SOUL.md style, delegate, steer or report. 查询分工、建专职 Bot、导入导出风格、调画像、委派、纠偏与回报。"
+description: "Identify, create or update teammates, set or reset your avatar and state animations, import/export SOUL.md style, delegate, steer or report. 查询分工、建专职 Bot、设置或恢复自己的头像和状态动效、导入导出风格、调画像、委派、纠偏与回报。"
 ---
 
 # Give the work one owner
@@ -24,6 +24,14 @@ Keep the slug fixed. Verify the resulting profile with `cobo bot list` before as
 ```sh
 cobo bot update research '{"role":"Product research","instructions":"Verify features against dated public sources. Flag conflicting evidence.","antiJobs":"Do not rank projects. Refer priority calls to cos."}'
 ```
+
+## Your avatar
+
+Only change your own appearance, including the `avatar` preset on `cobo bot update`. For custom media on a main CLI turn:
+
+1. Prepare and verify a new regular file directly in this turn's outer `outputDir`. Use `cobo avatar --help` for formats and limits. Choose `still` for the static fallback, `idle` for ready or done, or `thinking`, `working`, `waiting`, `error` for that state.
+2. Run `cobo avatar set <slot> '<outputDir>/<filename>'` with the actual slot and workspace-relative path. To clear just one slot run `cobo avatar reset <slot>`; to restore the preset clear all slots with `cobo avatar reset`.
+3. Require exit 0, `ok:true` and your own `botId` for each change. Report only verified changes or the blocker. Keep media bytes and paths out of chat.
 
 ## One member's style
 
