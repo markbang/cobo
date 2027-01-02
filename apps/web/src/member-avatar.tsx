@@ -18,41 +18,48 @@ export function MemberAvatar({ bot, size }: Props) {
 
 function Portrait({ bot, size, current }: Props & { current?: AvatarMedia }) {
   const ref = useRef<HTMLSpanElement>(null);
+  const [intersecting, setIntersecting] = useState(false);
   const [mode, setMode] = useState<"hidden" | "still" | "motion">("hidden");
   const still = bot.appearance?.still;
   const animated = !!current;
   useEffect(() => {
-    const node = ref.current!;
-    const motion = matchMedia("(prefers-reduced-motion: no-preference)");
-    let visible = false;
-    function update() {
-      if (!visible || document.hidden || node.closest("[inert], dialog:not([open])"))
-        return setMode("hidden");
-      const covered = !node.closest("dialog:modal") && document.querySelector("dialog:modal");
-      setMode(animated && !covered && motion.matches ? "motion" : "still");
-    }
     const viewport = new IntersectionObserver((entries) => {
-      visible = entries.at(-1)!.isIntersecting;
-      update();
+      setIntersecting(entries.at(-1)!.isIntersecting);
     });
-    viewport.observe(node);
-    document.addEventListener("visibilitychange", update);
-    const panels = new MutationObserver(update);
-    if (animated) {
-      panels.observe(document.body, { subtree: true, attributeFilter: ["open", "inert"] });
-      motion.addEventListener("change", update);
+    viewport.observe(ref.current!);
+    return () => viewport.disconnect();
+  }, []);
+  useLayoutEffect(() => {
+    if (!intersecting) return setMode("hidden");
+    const node = ref.current!;
+    const motion = animated ? matchMedia("(prefers-reduced-motion: no-preference)") : null;
+    function update() {
+      if (document.hidden || node.closest("[inert], dialog:not([open])")) return setMode("hidden");
+      if (!motion?.matches) return setMode("still");
+      const covered = !node.closest("dialog:modal") && document.querySelector("dialog:modal");
+      setMode(covered ? "still" : "motion");
     }
+    const panels = new MutationObserver(update);
+    const attributeFilter = ["open", "inert"];
+    if (animated) {
+      panels.observe(document.body, { subtree: true, attributeFilter });
+    } else {
+      for (let parent = node.parentElement; parent; parent = parent.parentElement)
+        panels.observe(parent, { attributeFilter });
+    }
+    document.addEventListener("visibilitychange", update);
+    motion?.addEventListener("change", update);
+    update();
     return () => {
-      viewport.disconnect();
       panels.disconnect();
       document.removeEventListener("visibilitychange", update);
-      motion.removeEventListener("change", update);
+      motion?.removeEventListener("change", update);
     };
-  }, [animated]);
+  }, [intersecting, animated]);
   return (
     <span ref={ref} className="member-avatar" aria-hidden="true">
       <BotAvatar preset={bot.avatar} size={size} />
-      {mode !== "hidden" && still && <Layers media={still} size={size} />}
+      {still && <Layers media={still} size={size} hidden={mode === "hidden"} />}
       {mode === "motion" && current && (
         <Layers
           key={bot.status === "error" || bot.status === "waiting" ? bot.status : "active"}
@@ -64,7 +71,7 @@ function Portrait({ bot, size, current }: Props & { current?: AvatarMedia }) {
   );
 }
 
-function Layers({ media, size }: { media: AvatarMedia; size: number }) {
+function Layers({ media, size, hidden }: { media: AvatarMedia; size: number; hidden?: boolean }) {
   const [shown, setShown] = useState<AvatarMedia>();
   const previous = shown && shown.id !== media.id ? shown : undefined;
   // Keep a decoded frame across quick switches, not for the duration of a slow request.
@@ -73,7 +80,9 @@ function Layers({ media, size }: { media: AvatarMedia; size: number }) {
     const timeout = setTimeout(() => setShown(undefined), 300);
     return () => clearTimeout(timeout);
   }, [previous, media.id]);
-  return (previous ? [previous, media] : [media]).map((item) => (
+  const layers = previous ? [previous] : [];
+  if (!hidden || shown?.id === media.id) layers.push(media);
+  return layers.map((item) => (
     <Layer key={item.id} media={item} size={size} retired={item === previous} show={setShown} />
   ));
 }
