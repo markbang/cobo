@@ -269,9 +269,37 @@ agentTest(
     ]);
     const secondId = queue[1].clientRequestId;
     expect(secondId).not.toBe(id);
+    const frames = await page.evaluateHandle(() => {
+      const label = (selector: string) => {
+        const node = document.querySelector<HTMLElement>(selector);
+        return node?.checkVisibility({ opacityProperty: true, visibilityProperty: true })
+          ? node.innerText
+          : null;
+      };
+      const read = () => ({
+        mast: label(".mast [role=status]"),
+        roster: label(".rail .roster [aria-current] .muted"),
+      });
+      const onAlert = (visible: boolean) =>
+        new Promise<ReturnType<typeof read>>((resolve) => {
+          function sample() {
+            if (!!label("article.user [role=alert]") === visible) resolve(read());
+            else requestAnimationFrame(sample);
+          }
+          requestAnimationFrame(sample);
+        });
+      const failed = onAlert(true);
+      return { queued: read(), failed, retried: failed.then(() => onAlert(false)) };
+    });
+    const thinking = { mast: "思考中", roster: "思考中" };
+    expect(await frames.evaluate(({ queued }) => queued)).toEqual(thinking);
     await first.abort("internetdisconnected");
     const failed = page.locator("article.user").first();
     await expect(failed.getByRole("alert")).toBeVisible();
+    expect(await frames.evaluate(({ failed }) => failed)).toEqual({
+      mast: "已完成",
+      roster: expect.stringMatching(/^已完成/),
+    });
     await expect(bubbles(page)).toHaveText([retry, next]);
     expect(await pending(page)).toEqual(queue);
     expect((await snapshot()).thread).toEqual([]);
@@ -281,6 +309,8 @@ agentTest(
     await failed.getByRole("button", { name: /重试/ }).click();
     const replay = await retryGate.promise;
     expect(key(replay.request(), viewer, retry)).toBe(id);
+    expect(await frames.evaluate(({ retried }) => retried)).toEqual(thinking);
+    await frames.dispose();
     const followUp = await hold(page);
     await expect(bubbles(page)).toHaveText([retry, next]);
     expect((await snapshot()).thread).toEqual([]);
