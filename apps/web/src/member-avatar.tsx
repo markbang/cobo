@@ -1,26 +1,37 @@
-import { AvatarSlot, type AvatarMedia, type AvatarSet, type BotProfile } from "@cobo/protocol";
+import { AvatarSlot, type AvatarMedia, type BotProfile } from "@cobo/protocol";
 import { BotAvatar } from "@cobo/ui";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useCobo } from "./connection";
-import { claimPlayback, watchMedia } from "./member-avatar-media";
+import { avatarMotion, claimPlayback, watchMedia } from "./member-avatar-media";
 import { statusAvatar } from "./team-model";
 import "./member-avatar.css";
 
 type Props = {
   bot: Pick<BotProfile, "slug" | "avatar" | "status" | "appearance">;
   size: number;
+  preview?: boolean;
 };
 
 const motionSlots = AvatarSlot.options.filter((slot) => slot !== "still");
 
-export function MemberAvatar({ bot, size }: Props) {
+export function MemberAvatar(props: Props) {
+  const { bot, size } = props;
   const viewer = useCobo()?.snapshot?.viewer.id;
   const animated = size >= 40 && motionSlots.some((slot) => bot.appearance?.[slot]);
   if (!bot.appearance?.still && !animated) return <BotAvatar preset={bot.avatar} size={size} />;
-  return <Portrait key={`${viewer}:${bot.slug}`} bot={bot} size={size} animated={animated} />;
+  return <Portrait key={`${viewer}:${bot.slug}`} {...props} animated={animated} />;
 }
 
-function Portrait({ bot, size, animated }: Props & { animated: boolean }) {
+function containsDialog(nodes: NodeList) {
+  for (const node of nodes) {
+    if (node instanceof HTMLDialogElement) return true;
+    if (node instanceof Element && node.childElementCount && node.querySelector("dialog"))
+      return true;
+  }
+  return false;
+}
+
+function Portrait({ bot, size, animated, preview }: Props & { animated: boolean }) {
   const ref = useRef<HTMLSpanElement>(null);
   const [intersecting, setIntersecting] = useState(false);
   const [mode, setMode] = useState<"hidden" | "still" | "motion">("hidden");
@@ -35,17 +46,27 @@ function Portrait({ bot, size, animated }: Props & { animated: boolean }) {
   useLayoutEffect(() => {
     if (!intersecting) return setMode("hidden");
     const node = ref.current!;
-    const motion = animated ? matchMedia("(prefers-reduced-motion: no-preference)") : null;
+    const motion = animated ? avatarMotion : null;
     function update() {
       if (document.hidden || node.closest("[inert], dialog:not([open])")) return setMode("hidden");
       if (!motion?.matches) return setMode("still");
       const covered = !node.closest("dialog:modal") && document.querySelector("dialog:modal");
       setMode(covered ? "still" : "motion");
     }
-    const panels = new MutationObserver(update);
+    const panels = new MutationObserver((records) => {
+      if (
+        records.some(
+          (record) =>
+            record.type === "attributes" ||
+            containsDialog(record.addedNodes) ||
+            containsDialog(record.removedNodes),
+        )
+      )
+        update();
+    });
     const attributeFilter = ["open", "inert"];
     if (animated) {
-      panels.observe(document.body, { subtree: true, attributeFilter });
+      panels.observe(document.body, { subtree: true, childList: true, attributeFilter });
     } else {
       for (let parent = node.parentElement; parent; parent = parent.parentElement)
         panels.observe(parent, { attributeFilter });
@@ -65,28 +86,19 @@ function Portrait({ bot, size, animated }: Props & { animated: boolean }) {
       {mode !== "hidden" && still && (
         <Layer key={still.id} media={still} size={size} selected visible retryOn={bot.status} />
       )}
-      {mode === "motion" && animated && (
-        <Motion appearance={bot.appearance!} current={statusAvatar(bot, size)} size={size} />
-      )}
+      {mode === "motion" && animated && <Motion bot={bot} size={size} preview={preview} />}
     </span>
   );
 }
 
-function Motion({
-  appearance,
-  current,
-  size,
-}: {
-  appearance: AvatarSet;
-  current?: AvatarMedia;
-  size: number;
-}) {
+function Motion({ bot, size, preview }: Props) {
+  const current = statusAvatar(bot, size);
   const [shown, setShown] = useState<string>();
   useLayoutEffect(() => {
     if (!current) setShown(undefined);
   }, [current]);
   return motionSlots.map((slot) => {
-    const media = appearance[slot];
+    const media = bot.appearance?.[slot];
     return (
       media && (
         <Layer
@@ -94,6 +106,7 @@ function Motion({
           media={media}
           size={size}
           selected={media === current}
+          preview={preview}
           visible={media.id === shown}
           show={setShown}
         />
@@ -107,6 +120,7 @@ function Layer({
   size,
   selected,
   visible,
+  preview,
   retryOn,
   show,
 }: {
@@ -114,6 +128,7 @@ function Layer({
   size: number;
   selected: boolean;
   visible: boolean;
+  preview?: boolean;
   retryOn?: BotProfile["status"];
   show?: (id?: string) => void;
 }) {
@@ -142,8 +157,8 @@ function Layer({
   }, [state, selected, id, show]);
   useLayoutEffect(() => {
     if (mounted && selected && video.current)
-      return claimPlayback(video.current, () => setState("failed"));
-  }, [mounted, selected]);
+      return claimPlayback(video.current, () => setState("failed"), preview);
+  }, [mounted, selected, preview]);
   if (!mounted) return null;
   const props = { src, width: size, height: size, "data-ready": visible && state === "ready" };
   return mime.startsWith("video/") ? (
