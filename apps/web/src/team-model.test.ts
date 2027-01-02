@@ -193,6 +193,15 @@ test("inbox decisions and concurrent options follow their origins, not the selec
   expect(isResetBlocked(snapshot, "cos", view)).toBeFalse();
   expect(isResetBlocked(snapshot, "pm", view)).toBeTrue();
   expect(view[1]).toMatchObject({ active: true, submitting: true, status: "thinking" });
+  const message = { botId: "cos", clientRequestId: "queued", text: "Plan", createdAt: 3 };
+  const blocked = [{ ...message, clientRequestId: "lost", failure: "uncertain" as const }, message];
+  const independent = presentTeam(snapshot, team, blocked, [decision]);
+  expect(independent.map((bot) => bot.status)).toEqual(["done", "thinking"]);
+  expect(isResetBlocked(snapshot, "cos", independent)).toBeFalse();
+  expect(isResetBlocked(snapshot, "pm", independent)).toBeTrue();
+  const concurrent = presentTeam(snapshot, team, blocked, [option, decision]);
+  expect(concurrent.map((bot) => bot.status)).toEqual(["thinking", "thinking"]);
+  expect(isResetBlocked(snapshot, "cos", concurrent)).toBeTrue();
   const dismissed: WorkbenchSnapshot = {
     ...snapshot,
     decisions: [{ ...card, status: "dismissed" }],
