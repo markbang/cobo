@@ -80,6 +80,88 @@ portraitTest(
 );
 
 portraitTest(
+  "the one-second WebM stays painted through native loop seeks",
+  async ({ page, ids, push, cdp }) => {
+    await page.setViewportSize({ width: 390, height: 600 });
+    push("working");
+    const video = await shown(portrait(page), ids.working);
+    await expectPlaying(video);
+    const { x, y } = (await video.boundingBox())!;
+    const images: string[] = [];
+    const timestamps: number[] = [];
+    cdp.on("Page.screencastFrame", ({ sessionId, data, metadata }) => {
+      images.push(data);
+      timestamps.push(metadata.timestamp! * 1000);
+      void cdp.send("Page.screencastFrameAck", { sessionId });
+    });
+    await record(page, async () => {
+      await cdp.send("Page.startScreencast", { format: "png", everyNthFrame: 1 });
+      const { times, seeks } = await video.evaluate((el: HTMLVideoElement) => {
+        const seeks: { time: number; ready: number; media: number; seeking: boolean }[] = [];
+        function seek() {
+          seeks.push({
+            time: performance.timeOrigin + performance.now(),
+            ready: el.readyState,
+            media: el.currentTime,
+            seeking: el.seeking,
+          });
+        }
+        el.addEventListener("seeking", seek);
+        el.addEventListener("seeked", seek);
+        return new Promise<{ times: number[]; seeks: typeof seeks }>((resolve) => {
+          const samples: number[] = [];
+          let loops = 0;
+          function observe(_: number, { mediaTime }: VideoFrameCallbackMetadata) {
+            if (mediaTime < samples.at(-1)!) loops++;
+            samples.push(mediaTime);
+            if (loops >= 3) resolve({ times: samples, seeks });
+            else el.requestVideoFrameCallback(observe);
+          }
+          el.requestVideoFrameCallback(observe);
+        });
+      });
+      await cdp.send("Page.stopScreencast");
+      const { png, pixels } = await page.evaluate(
+        async ({ images, x, y }) => {
+          const canvas = document.createElement("canvas");
+          canvas.width = 400;
+          canvas.height = Math.ceil(images.length / 10) * 40;
+          const context = canvas.getContext("2d", { willReadFrequently: true })!;
+          const pixels = [];
+          for (const [i, image] of images.entries()) {
+            const bytes = Uint8Array.from(atob(image), (char) => char.charCodeAt(0));
+            const bitmap = await createImageBitmap(new Blob([bytes]));
+            const left = (i % 10) * 40;
+            const top = Math.floor(i / 10) * 40;
+            context.drawImage(bitmap, x, y, 40, 40, left, top, 40, 40);
+            bitmap.close();
+            pixels.push([...context.getImageData(left + 20, top + 20, 1, 1).data]);
+          }
+          return { png: canvas.toDataURL().split(",")[1], pixels };
+        },
+        { images, x, y },
+      );
+      await writeFile(test.info().outputPath("loop.png"), Buffer.from(png, "base64"));
+      await writeFile(
+        test.info().outputPath("loop.json"),
+        JSON.stringify({ times, seeks, pixels, timestamps }),
+      );
+      expect(pixels.length).toBeGreaterThan(12);
+      const measured = seeks.filter(
+        ({ seeking, time }) =>
+          seeking &&
+          timestamps.some((stamp) => stamp <= time && stamp > time - 100) &&
+          timestamps.some((stamp) => stamp >= time && stamp < time + 100),
+      );
+      expect(measured.length).toBeGreaterThanOrEqual(2);
+      expect(
+        pixels.every(([r, g, b, a]) => r > 90 && r < 170 && g > 205 && b > 165 && a === 255),
+      ).toBe(true);
+    });
+  },
+);
+
+portraitTest(
   "rapid changes never resume stale video or reload a warm slot",
   async ({ page, ids, push, requests, hold }) => {
     const mast = portrait(page);
@@ -92,12 +174,36 @@ portraitTest(
       const release = hold(ids.working);
       const partial = page.waitForResponse(`**/api/avatars/${ids.working}`);
       push("working");
-      await partial;
+      const response = await partial;
       push("done");
       await shown(mast, ids.idle);
+      const stale = mast.locator(`video[src$="/${ids.working}"]`);
+      const attempted = await stale.evaluateHandle((video) => {
+        let plays = 0;
+        video.addEventListener("play", () => plays++);
+        return () => plays;
+      });
       release();
+      expect(await response.finished()).toBeNull();
       push("thinking");
       await shown(mast, ids.thinking);
+      await expect
+        .poll(() => stale.evaluate((el: HTMLVideoElement) => el.readyState))
+        .toBeGreaterThanOrEqual(2);
+      const inactive = await stale.evaluate(async (el: HTMLVideoElement) => {
+        for (let frame = 0; frame < 3; frame++) {
+          await new Promise(requestAnimationFrame);
+          if (
+            !el.isConnected ||
+            !el.paused ||
+            el.checkVisibility({ opacityProperty: true, visibilityProperty: true })
+          )
+            return false;
+        }
+        return true;
+      });
+      expect(inactive).toBe(true);
+      expect(await attempted.evaluate((count) => count())).toBe(0);
       push("working");
       const webm = await shown(mast, ids.working);
       await expectPlaying(webm);
@@ -148,45 +254,83 @@ portraitTest(
   },
 );
 
+for (const recovery of ["re-entry", "online"])
+  portraitTest(
+    `interrupted GIF and video fall back to still and recover on ${recovery}`,
+    async ({ page, ids, push, requests, cdp, hold }) => {
+      const mast = portrait(page);
+      await shown(mast, ids.idle);
+      await record(page, async () => {
+        for (const slot of ["thinking", "working"] as const) {
+          const url = new URL(`/api/avatars/${ids[slot]}`, page.url()).href;
+          const failed = page.waitForEvent("requestfailed", (req) => req.url() === url);
+          if (slot === "thinking" || recovery === "re-entry") {
+            const release = hold(ids[slot]);
+            const partial = page.waitForResponse(url);
+            push(slot);
+            const response = await partial;
+            expect(response.status()).toBe(slot === "thinking" ? 200 : 206);
+            // Chromium can retry a truncated Range. Keep the outage in effect until fallback.
+            await page.route(url, (route) => route.abort("connectionreset"));
+            release("interrupt");
+          } else {
+            await page.route(url, (route) => route.abort("connectionreset"), { times: 1 });
+            push(slot);
+          }
+          await failed;
+          await shown(mast, ids.still);
+          await capture(page, `failed-${slot}`);
+          await page.unroute(url);
+          if (recovery === "re-entry") {
+            push("done");
+            await shown(mast, ids.idle);
+            push(slot);
+          } else {
+            const conditions = { latency: 0, downloadThroughput: -1, uploadThroughput: -1 };
+            await cdp.send("Network.emulateNetworkConditions", { ...conditions, offline: true });
+            await page.waitForFunction(() => !navigator.onLine);
+            const stream = page.waitForResponse("**/api/events");
+            await cdp.send("Network.emulateNetworkConditions", { ...conditions, offline: false });
+            await page.waitForFunction(() => navigator.onLine);
+            await stream;
+          }
+          const media = await shown(mast, ids[slot]);
+          if (slot === "working") await expectPlaying(media);
+          expect(requests.filter(({ id }) => id === ids[slot])).toHaveLength(2);
+          await capture(page, `recovered-${slot}`);
+        }
+      });
+    },
+  );
+
 portraitTest(
-  "a failed download falls back to still and retries on re-entry and online",
-  async ({ page, ids, push, requests, cdp, hold }) => {
+  "a stalled native load times out and retries on the next visit",
+  async ({ page, ids, push, hold }) => {
     const mast = portrait(page);
     await shown(mast, ids.idle);
-    await record(page, async () => {
-      for (const slot of ["thinking", "working"] as const) {
-        const url = new URL(`/api/avatars/${ids[slot]}`, page.url()).href;
-        const failed = page.waitForEvent("requestfailed", (req) => req.url() === url);
-        if (slot === "thinking") {
-          const release = hold(ids[slot]);
-          const partial = page.waitForResponse(url);
-          push(slot);
-          await partial;
-          release("interrupt");
-        } else {
-          await page.route(url, (route) => route.abort("connectionreset"), { times: 1 });
-          push(slot);
-        }
-        await failed;
-        await shown(mast, ids.still);
-        await capture(page, `failed-${slot}`);
-        if (slot === "thinking") {
-          push("done");
-          await shown(mast, ids.idle);
-          push(slot);
-        } else {
-          const conditions = { latency: 0, downloadThroughput: -1, uploadThroughput: -1 };
-          await cdp.send("Network.emulateNetworkConditions", { ...conditions, offline: true });
-          await page.waitForFunction(() => !navigator.onLine);
-          await cdp.send("Network.emulateNetworkConditions", { ...conditions, offline: false });
-          await page.waitForFunction(() => navigator.onLine);
-        }
-        const media = await shown(mast, ids[slot]);
-        if (slot === "working") await expectPlaying(media);
-        expect(requests.filter(({ id }) => id === ids[slot])).toHaveLength(2);
-        await capture(page, `recovered-${slot}`);
-      }
-    });
+    await page.clock.install();
+    for (const slot of ["thinking", "working"] as const) {
+      const release = hold(ids[slot]);
+      const partial = page.waitForResponse(`**/api/avatars/${ids[slot]}`);
+      push(slot);
+      await partial;
+      await page.clock.fastForward(10_000);
+      await shown(mast, ids.idle);
+      await page.clock.fastForward(51_000);
+      await shown(mast, ids.still);
+      await capture(page, `stalled-${slot}`);
+      push("done");
+      await shown(mast, ids.idle);
+      release();
+      const retried = page.waitForResponse(`**/api/avatars/${ids[slot]}`);
+      push(slot);
+      await retried;
+      const media = await shown(mast, ids[slot]);
+      if (slot === "working") await expectPlaying(media);
+      await capture(page, `retry-${slot}`);
+      push("done");
+      await shown(mast, ids.idle);
+    }
   },
 );
 

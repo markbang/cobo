@@ -37,8 +37,6 @@ const fixtures = {
   "ponder.png": "image/png",
   "peek.gif": "image/gif",
   "orbit.webm": "video/webm",
-  // Six lossless repetitions of orbit.webm keep the handoff probe clear of native loop seeks.
-  "handoff.webm": "video/webm",
   "loop.mp4": "video/mp4",
 };
 
@@ -165,13 +163,31 @@ agentTest(
     await expectPlaying(await shown(detail, idle));
     const preview = panel(page).getByRole("button", { name: "预览空闲形象" });
     await preview.click();
-    await shown(preview, idle);
+    await expect(preview).toHaveAttribute("aria-pressed", "true");
+    const selected = await shown(preview, idle);
+    await expectPlaying(selected);
+    await expect(selected).toHaveJSProperty("width", 44);
+    await expect(detail.locator("video")).toHaveJSProperty("paused", true);
+    await expect
+      .poll(() =>
+        selected.evaluate((el: HTMLVideoElement) => el.getVideoPlaybackQuality().totalVideoFrames),
+      )
+      .toBeGreaterThan(1);
+    await capture(page, "playing-preview");
+    await preview.click();
     await expectPlaying(await shown(detail, idle));
-    await expect(preview.locator("video")).toHaveJSProperty("paused", true);
     await close(page);
     await expectPlaying(await shown(mast, idle));
     await expect(await shown(page.locator(".welcome"), idle)).toHaveJSProperty("paused", true);
     await capture(page, "shared-playback");
+    const players = await page.locator("video").elementHandles();
+    expect(players).toHaveLength(2);
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await expect(page.locator("video")).toHaveCount(0);
+    for (const player of players)
+      expect(await player.evaluate((el: HTMLVideoElement) => !el.isConnected && el.paused)).toBe(
+        true,
+      );
   },
 );
 
@@ -246,7 +262,7 @@ for (const [width, colorScheme] of [
         const still = await upload(page, "still", "ready.png");
         const idle = await upload(page, "idle", "peek.gif");
         const thinking = await upload(page, "thinking", "ponder.png");
-        const working = await upload(page, "working", "handoff.webm");
+        const working = await upload(page, "working", "orbit.webm");
         await close(page);
         const gif = await shown(mast, idle);
         const frame = await gif.screenshot();
@@ -254,8 +270,13 @@ for (const [width, colorScheme] of [
         await capture(page, "before-idle");
         const watch = await mast.evaluateHandle(watchPortrait);
         async function reduce() {
+          const players = await page.locator("video").elementHandles();
           await page.emulateMedia({ reducedMotion: "reduce" });
           await shown(mast, still);
+          for (const player of players)
+            expect(await player.evaluate((v: HTMLVideoElement) => !v.isConnected && v.paused)).toBe(
+              true,
+            );
           await expect(mast.locator(`:is(img,video):not([src$="/${still}"])`)).toHaveCount(0);
           await expect
             .poll(() =>
