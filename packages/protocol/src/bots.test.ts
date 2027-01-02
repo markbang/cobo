@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test";
 import {
+  AvatarMedia,
+  type AvatarSet,
+  AvatarSlot,
   BotHandoff,
   BotId,
   BotProfile,
@@ -95,6 +98,45 @@ test("roster entries only include public profile and runtime fields", () => {
     { memorySessionId: "private" },
   ])
     expect(BotProfile.safeParse({ ...bot, ...invalid }).success).toBeFalse();
+});
+
+test("only roster entries can carry sparse avatar references, never paths or media data", () => {
+  const still = { id: crypto.randomUUID(), mime: "image/png" } satisfies AvatarMedia;
+  const appearance = {
+    still,
+    working: { id: crypto.randomUUID(), mime: "video/webm" },
+  } satisfies AvatarSet;
+  const bot: BotProfile = {
+    ...profile,
+    isPrimary: false,
+    starters: [],
+    pendingCount: 0,
+    status: "done",
+  };
+  expect(BotProfile.parse({ ...bot, appearance })).toEqual({ ...bot, appearance });
+  expect(CreateBot.safeParse({ ...profile, appearance }).success).toBeFalse();
+  expect(UpdateBot.safeParse({ appearance }).success).toBeFalse();
+  expect(AvatarSlot.options).toEqual(["still", "idle", "thinking", "working", "waiting", "error"]);
+  for (const mime of [
+    "image/png",
+    "image/apng",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+    "video/webm",
+    "video/mp4",
+  ] as const)
+    expect(AvatarMedia.parse({ ...still, mime }).mime).toBe(mime);
+  for (const invalid of [
+    { done: still },
+    { ["__proto__"]: still },
+    { idle: null },
+    { idle: { ...still, path: "file.png" } },
+    { idle: { ...still, data: "bytes" } },
+    { idle: { ...still, id: "//remote/image" } },
+    { idle: { ...still, mime: "image/svg+xml" } },
+  ])
+    expect(BotProfile.safeParse({ ...bot, appearance: invalid }).success).toBeFalse();
 });
 
 test("handoffs carry bounded public summaries and distinct product references only", () => {

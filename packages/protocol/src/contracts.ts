@@ -78,8 +78,6 @@ export const BotAvatarPreset = z.enum(["cos", "pm", "mint", "plum", "coral", "in
 export type BotAvatarPreset = z.infer<typeof BotAvatarPreset>;
 
 export const AVATAR_MAX_BYTES = 5 * 1024 * 1024;
-export const AvatarSlot = z.enum(["still", "idle", "thinking", "working", "waiting", "error"]);
-export type AvatarSlot = z.infer<typeof AvatarSlot>;
 export const AvatarMime = z.enum([
   "image/png",
   "image/apng",
@@ -92,8 +90,19 @@ export const AvatarMime = z.enum([
 export type AvatarMime = z.infer<typeof AvatarMime>;
 export const AvatarMedia = z.strictObject({ id: ProductId, mime: AvatarMime });
 export type AvatarMedia = z.infer<typeof AvatarMedia>;
-export const AvatarSet = z.partialRecord(AvatarSlot, AvatarMedia);
+export const AvatarSet = z
+  .strictObject({
+    still: AvatarMedia,
+    idle: AvatarMedia,
+    thinking: AvatarMedia,
+    working: AvatarMedia,
+    waiting: AvatarMedia,
+    error: AvatarMedia,
+  })
+  .partial();
 export type AvatarSet = z.infer<typeof AvatarSet>;
+export const AvatarSlot = AvatarSet.keyof();
+export type AvatarSlot = z.infer<typeof AvatarSlot>;
 
 const line = z
   .string()
