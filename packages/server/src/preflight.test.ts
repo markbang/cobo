@@ -82,14 +82,31 @@ async function fixture() {
   const batches: string[][] = [];
   const states = ["running", "completed"];
   const requests: string[] = [];
+  let receive: ((event: MessageEvent) => void) | undefined;
+  function notify(id = "setup", target = spaceId) {
+    const data = JSON.stringify({
+      id: "notification",
+      timestamp: Date.now(),
+      domain: "space",
+      type: "task.updated",
+      spaceId: target,
+      payload: { task: { id, status: "completed" }, changed: ["status"] },
+    });
+    receive?.(new MessageEvent("message", { data }));
+  }
   const client = createCohubClient({
     baseUrl: "https://offline.invalid",
     getAccessToken: () => "fixture",
     websocket: {
+      autoReconnect: false,
+      connectTimeoutMs: 65_000,
       WebSocketImpl: class {
+        constructor() {
+          receive = (event) => this.onmessage?.(event);
+        }
         readyState = 0;
         onopen = null;
-        onmessage = null;
+        onmessage: ((event: MessageEvent) => void) | null = null;
         onerror = null;
         onclose = null;
         send() {}
@@ -176,7 +193,7 @@ async function fixture() {
       ),
     });
   };
-  return { ctx, send, states, polls, batches, requests, adapter };
+  return { ctx, send, states, polls, batches, requests, adapter, notify };
 }
 
 test.each(["messages", "interactions"])(
@@ -214,7 +231,7 @@ test.each(["messages", "interactions"])(
     }).toEqual({
       elapsed: expect.any(Number),
       sse: expect.any(Number),
-      polls: [0, 100],
+      polls: [0, 200],
       batches: [
         [
           role,
@@ -231,6 +248,44 @@ test.each(["messages", "interactions"])(
     expect(elapsed).toBeLessThan(1000);
   },
 );
+
+test.each(["completed", "denied"])(
+  "SDK task updates wake a single authoritative read (%s)",
+  async (status) => {
+    const { ctx, states, send, polls, batches, notify } = await fixture();
+    states[1] = status;
+    jest.useFakeTimers();
+    const start = Date.now();
+    const sent = send("messages");
+    await jest.advanceTimersByTimeAsync(20);
+    notify("another");
+    notify("setup", "another");
+    await jest.advanceTimersByTimeAsync(145);
+    expect(polls).toHaveLength(1);
+    notify();
+    notify();
+    await jest.advanceTimersByTimeAsync(500);
+    expect((await sent).status).toBe(status === "completed" ? 200 : 403);
+    expect(polls.map((t) => t - start)).toEqual([0, 165]);
+    if (status === "denied") {
+      expect(batches).toBeEmpty();
+      expect(ctx.db.select().from(messages).all()).toBeEmpty();
+    }
+  },
+);
+
+test("an interaction probe still wakes from a longer backoff", async () => {
+  const { send, states, notify, polls } = await fixture();
+  states.unshift("pending", "running", "running");
+  jest.useFakeTimers();
+  const start = Date.now();
+  const sent = send("interactions");
+  await jest.advanceTimersByTimeAsync(870);
+  notify();
+  await jest.advanceTimersByTimeAsync(1000);
+  expect((await sent).status).toBe(200);
+  expect(polls.map((t) => t - start)).toEqual([0, 200, 400, 800, 870]);
+});
 
 test.each(["failed", "denied", "timeout"])(
   "probe %s never proceeds to workspace reads or a user row",
@@ -249,14 +304,14 @@ test.each(["failed", "denied", "timeout"])(
       expect(await sent).toEqual([503, 60_000]);
       expect(polls.map((t) => t - start)).toEqual([
         0,
-        100,
-        300,
-        700,
-        1500,
-        ...Array.from({ length: 29 }, (_, i) => 3100 + 2000 * i),
+        200,
+        400,
+        800,
+        1600,
+        ...Array.from({ length: 29 }, (_, i) => 3200 + 2000 * i),
       ]);
     } else {
-      expect(await sent).toEqual([fault === "denied" ? 403 : 503, 300]);
+      expect(await sent).toEqual([fault === "denied" ? 403 : 503, 400]);
       expect(polls).toHaveLength(3);
     }
     expect(batches).toBeEmpty();
