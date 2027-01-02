@@ -11,6 +11,7 @@
     "dev:web": "bun run --cwd apps/web dev",
     "start": "NODE_ENV=production bun packages/server/src/server.ts",
     "build": "bun run --cwd apps/web build && bun scripts/check-server-boundary.ts --built",
+    "test": "bun test",
     "typecheck": "bun check -b",
     "lint": "oxlint",
     "format": "oxfmt",
