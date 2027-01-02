@@ -141,6 +141,7 @@ for (const mode of ["agent", "full", "direct"] as const) {
     expect(prepare).toHaveBeenCalledTimes(mode === "agent" ? 1 : 0);
     expect(turns).toHaveLength(1);
     await expect(send("pm")).rejects.toMatchObject({ status: 409 });
+    await expect(send("unknown")).rejects.toMatchObject({ status: 409 });
     await expect(api.sendMessage({ text: text.trim() }, consent, id)).rejects.toMatchObject({
       status: 409,
     });
@@ -235,6 +236,9 @@ test("receipt failure rolls back the message and decision together; replay never
   await expect(
     api.interact({ ...action, optionId: "no" }, consent, key("answer")),
   ).rejects.toMatchObject({ status: 409 });
+  await expect(
+    api.interact({ ...action, messageId: "missing" }, consent, key("answer")),
+  ).rejects.toMatchObject({ status: 409 });
   await expect(api.interact(action, consent)).rejects.toMatchObject({ status: 409 });
   expect(stream).toHaveBeenCalledTimes(1);
 });
@@ -328,6 +332,9 @@ for (const mode of ["agent", "full"] as const) {
     expect(state.loops).toHaveLength(1);
     expect(replay).toEqual(state);
     const loop = state.loops[0];
+    await expect(
+      api.createLoop({ ...schedule, botId: "missing" }, consent, key("schedule")),
+    ).rejects.toMatchObject({ status: 409 });
     const run = () => api.runLoop(loop.id, consent, key("run"));
     const [started, retried] = await Promise.all([run(), run()]);
     expect(started.loops[0].lastRun?.status).toBe("submitted");
@@ -377,6 +384,77 @@ for (const mode of ["agent", "full", "direct"] as const) {
     expect(sessions).toHaveBeenCalledTimes(mode === "direct" ? 1 : 2);
   });
 }
+
+test("used keys reject missing replacement targets without bypassing authentication or ownership", async () => {
+  const { api, key, consent, space, db } = await fixture("agent");
+  const id = key("original");
+  const state = await api.createLoop(schedule, consent, key("create"));
+  const loopId = state.loops[0].id;
+  const submit = spyOn(space, "submit");
+  await api.runLoop(loopId, consent, id);
+  const input = { botId: "unknown", text: "Different" };
+  await expect(api.sendMessage(input, undefined, id)).rejects.toMatchObject({ status: 403 });
+  await expect(api.runLoop("missing", consent, { ...id, viewerId: "other" })).rejects.toMatchObject(
+    { status: 403 },
+  );
+  for (const send of [
+    (k?: typeof id) => api.sendMessage(input, consent, k),
+    (k?: typeof id) =>
+      api.interact(
+        { type: "decision.resolve", messageId: "missing", blockId: "pick", optionId: "go" },
+        consent,
+        k,
+      ),
+    (k?: typeof id) => api.createLoop({ ...schedule, botId: "unknown" }, consent, k),
+    (k?: typeof id) => api.addMemory({ text: "A rule" }, "unknown", k),
+    (k?: typeof id) => api.runLoop("missing", consent, k),
+  ]) {
+    await expect(send(id)).rejects.toMatchObject({ status: 409 });
+    await expect(send(key("fresh"))).rejects.toMatchObject({ status: 404 });
+    await expect(send()).rejects.toMatchObject({ status: 404 });
+  }
+  db.$client.query("DELETE FROM loops WHERE id = ?").run(loopId);
+  await expect(api.runLoop(loopId, consent, id)).rejects.toMatchObject({ status: 404 });
+  expect(submit).toHaveBeenCalledTimes(1);
+});
+
+test("full member recovery verifies both managed files even after setup cached a repair", async () => {
+  const { api, key, space, db } = await fixture("full");
+  const create = () => api.createBot(member, key("member"));
+  const sessions = spyOn(space, "createSession");
+  const role = "bots/writer/AGENTS.md";
+  const memory = "bots/writer/memory/entries.json";
+  const { read, write } = space.files;
+  let blocked: string | undefined = role;
+  const missing = new Set<string>();
+  space.files.read = async (path) => (missing.has(path) ? null : read(path));
+  space.files.write = async (input) => {
+    if (input.path === blocked) throw new Error("file write unavailable");
+    await write(input);
+    missing.delete(input.path);
+  };
+  await expect(create()).rejects.toMatchObject({ status: 503 });
+  expect(await read(role)).toBeNull();
+  blocked = memory;
+  await expect(create()).rejects.toMatchObject({ status: 503 });
+  expect(await read(memory)).toBeNull();
+  blocked = undefined;
+  await api.workbench();
+  expect((await read(role))?.content).toContain(member.instructions);
+  expect((await read(memory))?.content).toBe("[]\n");
+  missing.add(role);
+  missing.add(memory);
+  blocked = memory;
+  await expect(create()).rejects.toMatchObject({ status: 503 });
+  expect(db.select().from(writeReceipts).get()?.pendingId).toBeString();
+  blocked = undefined;
+  const recovered = await create();
+  expect(recovered.bots?.filter(({ slug }) => slug === member.slug)).toMatchObject([member]);
+  expect(missing.size).toBe(0);
+  expect(db.select().from(writeReceipts).get()?.pendingId).toBeNull();
+  expect(await create()).toEqual(recovered);
+  expect(sessions).toHaveBeenCalledTimes(2);
+});
 
 test("a rejected memory version can retry the same intent without a second append", async () => {
   const { api, key, space } = await fixture("agent");
