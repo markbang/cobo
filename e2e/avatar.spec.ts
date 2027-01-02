@@ -36,13 +36,15 @@ const fixtures = {
   "ponder.png": "image/png",
   "peek.gif": "image/gif",
   "orbit.webm": "video/webm",
+  "loop.mp4": "video/mp4",
 };
 
 async function upload(page: Page, slot: AvatarSlot, file: keyof typeof fixtures) {
   const field = input(page, slot);
   await expect(field).toBeEnabled();
   // Chromium evicts the inspector response body for a disk-backed File PUT.
-  const buffer = await readFile(join(import.meta.dirname, "avatar", file));
+  const folder = file === "loop.mp4" ? "../packages/server/test/avatar-media" : "avatar";
+  const buffer = await readFile(join(import.meta.dirname, folder, file));
   const mimeType = fixtures[file];
   const [response] = await Promise.all([
     page.waitForResponse(new URL(`/api/bots/cos/avatar/${slot}`, page.url()).href),
@@ -59,16 +61,17 @@ async function upload(page: Page, slot: AvatarSlot, file: keyof typeof fixtures)
   return media.id;
 }
 
-async function shown(root: Locator, id: string) {
+async function shown(root: Locator, id: string, size = 64) {
   const media = root.locator(`:is(img, video)[src$="/api/avatars/${id}"]`);
   await expect(media).toBeVisible();
   await expect
     .poll(() =>
-      media.evaluate((el) => {
+      media.evaluate((el, size) => {
         if (!el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false;
-        if (el instanceof HTMLVideoElement) return el.videoWidth === 64 && el.readyState >= 2;
-        return el instanceof HTMLImageElement && el.complete && el.naturalWidth === 64;
-      }),
+        if (el instanceof HTMLVideoElement)
+          return el.videoWidth === size && el.videoHeight === size && el.readyState >= 2;
+        return el instanceof HTMLImageElement && el.complete && el.naturalWidth === size;
+      }, size),
     )
     .toBe(true);
   return media;
@@ -207,6 +210,53 @@ function watchPortrait(button: Element) {
   };
 }
 
+async function expectPlaying(video: Locator) {
+  await expect
+    .poll(() => video.evaluate((el: HTMLVideoElement) => !el.paused && el.currentTime > 0))
+    .toBe(true);
+  for (const property of ["muted", "defaultMuted", "playsInline", "loop"])
+    await expect(video).toHaveJSProperty(property, true);
+  await expect(video).toHaveJSProperty("controls", false);
+}
+
+const check = { task: "核对明天的安排。", hold: true, answer: "上午十点开会。" };
+agentTest(
+  "a silent AVC MP4 plays and loops inline while thinking",
+  [check],
+  async ({ page, send, advance, settled }) => {
+    const mast = portrait(page);
+    await mast.click();
+    const id = await upload(page, "thinking", "loop.mp4");
+    await close(page);
+    const loaded = page.waitForResponse(new URL(`/api/avatars/${id}`, page.url()).href);
+    const message = await send(check.task);
+    await expect(page.locator(".mast [role=status]")).toHaveText("思考中");
+    const response = await loaded;
+    expect(response.request().resourceType()).toBe("media");
+    expect(response.status()).toBe(206);
+    expect(response.headers()["content-type"]).toBe("video/mp4");
+    const video = await shown(mast, id, 16);
+    await expectPlaying(video);
+    const playback = await video.evaluate(async (el: HTMLVideoElement) => {
+      const frameTime = () =>
+        new Promise<number>((resolve) =>
+          el.requestVideoFrameCallback((_, frame) => resolve(frame.mediaTime)),
+        );
+      const times = [await frameTime(), await frameTime(), await frameTime()];
+      const { muted, defaultMuted, playsInline, loop, controls, duration } = el;
+      return { times, muted, defaultMuted, playsInline, loop, controls, duration };
+    });
+    await writeFile(test.info().outputPath("mp4-playback.json"), JSON.stringify(playback));
+    const [first, second, third] = playback.times;
+    expect(second < first || third < second).toBe(true);
+    await capture(page, "mp4-thinking");
+    advance("continue");
+    await settled(message);
+    await expect(page.locator(".mast [role=status]")).toHaveText("已完成");
+    await expect(video).toBeHidden();
+  },
+);
+
 const review = {
   task: "请 PM 核对库存。",
   hold: true,
@@ -285,13 +335,7 @@ for (const [width, colorScheme] of [
           "x-content-type-options": "nosniff",
         });
         await settled(message);
-        const video = await shown(mast, working);
-        await expect
-          .poll(() => video.evaluate((el: HTMLVideoElement) => !el.paused && el.currentTime > 0))
-          .toBe(true);
-        for (const property of ["muted", "defaultMuted", "playsInline", "loop"])
-          await expect(video).toHaveJSProperty(property, true);
-        await expect(video).toHaveJSProperty("controls", false);
+        await expectPlaying(await shown(mast, working));
         await capture(page, "middle-working");
         await reduce();
         await capture(page, "reduced");
