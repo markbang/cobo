@@ -76,6 +76,7 @@ const root = `/api/spaces/${spaceId}`;
 const json = Response.json;
 const sessions = new Set<string>();
 const files: SessionFileRecord[] = [];
+const hookPath = /^\.cohub\/hooks\/(?:cobo-loop-settled|trigger-[\w-]+)\.yml$/;
 const memory = agentMemoryFixture({ workspace, space, sessions, files, script });
 const cli = sandbox(workspace, api.url.origin, script[0].legacyMod);
 let probe: ReturnType<typeof cli.probe> | undefined;
@@ -577,7 +578,7 @@ const upstream = Bun.serve({
       const data = req.method === "PUT" ? await req.clone().json() : undefined;
       const target = data?.path ?? searchParams.get("path");
       if (target?.startsWith(".cohub/hooks/")) {
-        assert.match(target, /^\.cohub\/hooks\/(?:cobo-loop-settled|trigger-[\w-]+)\.yml$/);
+        assert.match(target, hookPath);
         const disk = join(workspace, target);
         if (data) {
           assert.ok(!data.expected);
@@ -597,7 +598,7 @@ const upstream = Bun.serve({
         });
       }
     }
-    const handled = await memory.handle(req);
+    const handled = await memory.handle(req, hookPath);
     if (handled && path === `${root}/prompt` && script[0].mergedTasks && script[0].pass !== null) {
       const final = turns.at(-1)!;
       assert.equal(final.status, "completed");

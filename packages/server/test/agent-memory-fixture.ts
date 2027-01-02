@@ -62,16 +62,17 @@ function workspaceFiles(workspace: string) {
     );
     return join(workspace, path);
   }
-  function read(path: string) {
-    const disk = target(path);
+  function read(path: string, batchHook?: RegExp) {
+    const disk = batchHook?.test(path) ? join(workspace, path) : target(path);
     const stat = statSync(disk, { throwIfNoEntry: false });
     if (!stat) return { path, status: 404, code: "path_not_found", message: "Missing file" };
     const { size, mtimeMs } = stat;
     return { path, size, mtimeMs, content: readFileSync(disk, "utf8"), encoding: "utf-8" };
   }
-  return async (req: Request, batch: boolean) => {
+  return async (req: Request, batch: boolean, batchHook?: RegExp) => {
     if (batch) {
-      const results = (await req.json()).paths.map(read) as ReturnType<typeof read>[];
+      const paths: string[] = (await req.json()).paths;
+      const results = paths.map((path) => read(path, batchHook));
       return Response.json({
         files: results.filter((r) => !r.status),
         errors: results.filter((r) => r.status),
@@ -169,10 +170,10 @@ export function agentMemoryFixture({
       }
       if (tool) await runTool(run, tool);
     },
-    async handle(req: Request) {
+    async handle(req: Request, batchHook?: RegExp) {
       const { pathname } = new URL(req.url);
       if (pathname === `${root}/fs/file` || pathname === `${root}/fs/files`)
-        return fs(req, pathname.endsWith("/files"));
+        return fs(req, pathname.endsWith("/files"), batchHook);
       if (pathname === `${root}/prompt`) {
         const { accessMode, mode, harness, sessionId, content, thinkingLevel, contextWindow } =
           await req.clone().json();
