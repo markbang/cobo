@@ -10,11 +10,23 @@ import { CoboError, createCoboClient, type WriteKey } from "@cobo/sdk";
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Attempt } from "./card-action";
 import { translator, type Locale } from "./model";
-import { Outbox, type Outgoing } from "./outbox";
+import { restoreQueue } from "./outbox";
 import { optimistic, unauthorized, ViewerWrites, type Changes } from "./state-writes";
 import { presentTeam, teamMembers } from "./team-model";
 
 class Cancelled extends Error {}
+
+function agentConsentKey(snapshot: WorkbenchSnapshot | null) {
+  return snapshot?.agent ? `cobo-agent-v2:${snapshot.viewer.id}` : undefined;
+}
+
+function storedConsent(key?: string) {
+  try {
+    return key && localStorage.getItem(key) === "yes" ? key : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export function useConnection() {
   const [api] = useState(() => createCoboClient());
@@ -29,7 +41,7 @@ export function useConnection() {
   const [attempt, setAttempt] = useState(0);
   const [language, setLanguage] = useState<Locale>("zh-CN");
   const [selection, setSelection] = useState<{ viewer: string; slug: string }>();
-  const [queue, setQueue] = useState<{ outbox: Outbox; pending: Outgoing[] }>();
+  const [queue, setQueue] = useState<ReturnType<typeof restoreQueue>>();
   const [cards, setCards] = useState<Attempt[]>([]);
   const team = snapshot ? teamMembers(snapshot) : [];
   const botId =
@@ -44,7 +56,7 @@ export function useConnection() {
   const locale = preferences?.locale ?? language;
   const theme = preferences?.theme;
   const t = translator(locale);
-  const consentKey = snapshot?.agent ? `cobo-agent-v2:${snapshot.viewer.id}` : undefined;
+  const consentKey = agentConsentKey(snapshot);
   const [allowed, setAllowed] = useState<string>();
   const tabConsent = useRef<{ key?: string; localOnly: boolean }>({ localOnly: false });
   function syncConsent(key?: string, localOnly = false) {
@@ -54,13 +66,7 @@ export function useConnection() {
   useLayoutEffect(() => {
     function sync(event?: StorageEvent) {
       if (event?.key && event.key !== consentKey) return;
-      try {
-        syncConsent(
-          consentKey && localStorage.getItem(consentKey) === "yes" ? consentKey : undefined,
-        );
-      } catch {
-        syncConsent(undefined);
-      }
+      syncConsent(storedConsent(consentKey));
     }
     sync();
     window.addEventListener("storage", sync);
@@ -157,8 +163,7 @@ export function useConnection() {
           active.current?.close();
           setChanges(new Map());
           active.current = new ViewerWrites(initial, setChanges);
-          const outbox = new Outbox(initial);
-          setQueue({ outbox, pending: outbox.items });
+          setQueue(restoreQueue(initial, !!storedConsent(agentConsentKey(initial))));
           setCards([]);
         }
         setConfirmed(active.current.accept(initial));

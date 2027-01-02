@@ -7,7 +7,7 @@ import type {
 } from "@cobo/protocol";
 import type { Attempt } from "./card-action";
 import { agentState, decisionAt, streamStates, translator, type Locale } from "./model";
-import { userReceipts, type Outgoing } from "./outbox";
+import { laneHead, userReceipts, type Outgoing } from "./outbox";
 
 export type Member = Pick<
   BotProfile,
@@ -74,12 +74,10 @@ export function presentTeam(
 ): Member[] {
   if (!messages.length && !cards.length) return team;
   const receipts = userReceipts(snapshot);
-  const active = new Set<string>();
+  const active = new Set(messages.map((item) => item.botId));
   const submitting = new Set<string>();
-  for (const item of messages) {
-    active.add(item.botId);
-    if (!item.accepted && !item.failure && !receipts.has(item.clientRequestId))
-      submitting.add(item.botId);
+  for (const slug of active) {
+    if (laneHead(messages, slug, receipts)) submitting.add(slug);
   }
   for (const { action, key } of cards) {
     if (key.viewerId !== snapshot.viewer.id || receipts.has(key.clientRequestId)) continue;

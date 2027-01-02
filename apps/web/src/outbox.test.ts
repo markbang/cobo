@@ -3,8 +3,8 @@ import { createCoboClient } from "@cobo/sdk";
 import { expect, test } from "bun:test";
 import { conversationRows } from "./conversation-model";
 import { newer } from "./model";
-import { Outbox, type Outgoing } from "./outbox";
-import { presentTeam, teamMembers } from "./team-model";
+import { Outbox, restoreQueue, type Outgoing } from "./outbox";
+import { isResetBlocked, presentTeam, teamMembers } from "./team-model";
 
 const cos: BotProfile = {
   slug: "cos",
@@ -248,6 +248,24 @@ test("reload reconciles before replay, preserves the next key and ignores detach
   expect(after.rows()).toHaveLength(2);
 });
 
+test("revoked replay never presents a busy frame, without changing the queued key", () => {
+  const store = storage();
+  const old = open(store);
+  const key = old.outbox.enqueue("cos", snippet);
+  old.close();
+  const denied = restoreQueue(initial, false, () => store);
+  const view = presentTeam(initial, teamMembers(initial), denied.pending, []);
+  expect(view[0].status).toBe("done");
+  expect(isResetBlocked(initial, "cos", view)).toBeFalse();
+  expect(denied.pending[0]).toMatchObject({ clientRequestId: key, failure: "rejected" });
+  expect(denied.outbox.items[0].failure).toBeUndefined();
+  for (const snapshot of [initial, { ...initial, agent: undefined }]) {
+    const { pending } = restoreQueue(snapshot, !!snapshot.agent, () => store);
+    expect(pending[0].clientRequestId).toBe(key);
+    expect(presentTeam(snapshot, teamMembers(snapshot), pending, [])[0].status).toBe("thinking");
+  }
+});
+
 test("a restored message releases the busy state on timeout and retries with the same key", async () => {
   const store = storage();
   const old = open(store);
@@ -303,9 +321,19 @@ test("lost delivery blocks only its lane, retry uses the exact key and complete 
   expect(requests).toHaveLength(1);
   expect(JSON.parse([...store.values.values()][0])).toEqual([a, outbox.items[1]]);
   const failed = outbox.items[0];
+  const view = (snapshot = initial) =>
+    presentTeam(snapshot, teamMembers(snapshot), outbox.items, []);
+  expect(view()[0].status).toBe("done");
+  expect(isResetBlocked(initial, "cos", view())).toBeFalse();
+  const busy = { ...initial, resetBlocked: ["cos"] };
+  expect(isResetBlocked(busy, "cos", view(busy))).toBeTrue();
+  const receipt = accepted(initial, a);
+  receipt.thread[0].status = "complete";
+  expect(view(receipt)[0]).toMatchObject({ status: "thinking", submitting: true });
   expect(outbox.takeDraft(failed)).toBeUndefined();
   outbox.retry(failed);
   outbox.retry(failed);
+  expect(isResetBlocked(initial, "cos", view())).toBeTrue();
   render();
   expect(requests[1]).toMatchObject({ id, body: { text: snippet, botId: "cos" } });
   requests[1].respond(accepted(initial, a));
@@ -324,6 +352,9 @@ test("definitive rejection releases the lane without reordering the recoverable 
   requests[0].respond({ error: "invalid_request" }, 400);
   await commit();
   expect(requests.map(({ id }) => id)).toEqual([id, next]);
+  const view = presentTeam(initial, teamMembers(initial), outbox.items, []);
+  expect(view[0].status).toBe("thinking");
+  expect(isResetBlocked(initial, "cos", view)).toBeTrue();
   expect(JSON.parse([...store.values.values()][0])).toEqual([b]);
   requests[1].respond(accepted(initial, b));
   await commit();
@@ -353,6 +384,8 @@ test("another viewer, old consent, revocation and sign-out cannot authorize pend
   live.outbox.enqueue("cos", "second");
   live.render();
   live.revoke();
+  const inFlight = presentTeam(initial, teamMembers(initial), live.outbox.items, []);
+  expect(isResetBlocked(initial, "cos", inFlight)).toBeTrue();
   live.requests[0].respond(accepted(initial, live.outbox.items[0]));
   await live.commit();
   expect(live.requests).toHaveLength(1);
