@@ -56,12 +56,17 @@ function pending(item: Outgoing) {
   return !item.accepted && item.failure !== "rejected";
 }
 
-export function unconfirmed(snapshot: WorkbenchSnapshot, items: Outgoing[]) {
-  if (!items.length) return items;
+export function userReceipts(snapshot: WorkbenchSnapshot) {
   const receipts = new Set<string>();
   for (const item of snapshot.thread) {
     if (item.role === "user" && item.clientRequestId) receipts.add(item.clientRequestId);
   }
+  return receipts;
+}
+
+export function unconfirmed(snapshot: WorkbenchSnapshot, items: Outgoing[]) {
+  if (!items.length) return items;
+  const receipts = userReceipts(snapshot);
   // Keep local bubbles in place as later submissions become server rows.
   const next = new Map<string, string>();
   const remaining: Outgoing[] = [];

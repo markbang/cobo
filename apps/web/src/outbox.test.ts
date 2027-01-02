@@ -4,7 +4,7 @@ import { expect, test } from "bun:test";
 import { conversationRows } from "./conversation-model";
 import { newer } from "./model";
 import { Outbox, type Outgoing } from "./outbox";
-import { teamMembers } from "./team-model";
+import { presentTeam, teamMembers } from "./team-model";
 
 const cos: BotProfile = {
   slug: "cos",
@@ -246,6 +246,47 @@ test("reload reconciles before replay, preserves the next key and ignores detach
   expect(old.requests).toHaveLength(1);
   expect(fresh.requests).toHaveLength(1);
   expect(after.rows()).toHaveLength(2);
+});
+
+test("a restored message releases the busy state on timeout and retries with the same key", async () => {
+  const store = storage();
+  const old = open(store);
+  const id = old.outbox.enqueue("pm", snippet);
+  old.close();
+  const outbox = new Outbox(initial, () => store);
+  const team = teamMembers(initial);
+  const pm = () => presentTeam(initial, team, outbox.items, [])[1];
+  const attempts: (string | null)[] = [];
+  const api = createCoboClient({
+    timeoutMs: 10,
+    fetch(_, init) {
+      attempts.push(new Headers(init.headers).get("Idempotency-Key"));
+      return new Promise<Response>(() => {});
+    },
+  });
+  const connection = {
+    snapshot: initial,
+    approved: () => true,
+    team,
+    sendMessage: api.sendMessage,
+    async apply(request: Promise<WorkbenchSnapshot>) {
+      await request;
+    },
+  };
+  for (let i = 0; i < 2; i++) {
+    expect(pm()).toMatchObject({ status: "thinking", active: true, submitting: true });
+    const timeout = Promise.withResolvers<void>();
+    const close = outbox.sync(connection, ([item]) => {
+      if (item.failure) timeout.resolve();
+    });
+    await timeout.promise;
+    expect(outbox.items[0].failure).toBe("uncertain");
+    expect(pm().submitting).toBeFalsy();
+    expect(pm().status).toBe("done");
+    close?.();
+    if (!i) outbox.retry(outbox.items[0]);
+  }
+  expect(attempts).toEqual([id, id]);
 });
 
 test("lost delivery blocks only its lane, retry uses the exact key and complete text", async () => {

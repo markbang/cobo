@@ -9,8 +9,8 @@ import { isResetBlocked } from "./team-model";
 import "./panels.css";
 
 export function Owner({ botId = "cos", only = false }: { botId?: string; only?: boolean }) {
-  const { snapshot, t } = useCobo();
-  const bot = snapshot!.bots?.find((member) => member.slug === botId);
+  const { team, t } = useCobo();
+  const bot = team.find((member) => member.slug === botId);
   const name = bot?.name ?? (botId === "cos" ? "CoS" : botId);
   return (
     <span className="panel-owner">
@@ -148,11 +148,11 @@ export function Feed() {
 }
 
 export function ResetContext() {
-  const { snapshot, botId, t, resetContext } = useCobo();
+  const { snapshot, botId, team, t, resetContext } = useCobo();
   const { run, busy, error } = useAction();
   const [done, setDone] = useState(false);
   const id = useId();
-  const active = isResetBlocked(snapshot!, botId);
+  const active = isResetBlocked(snapshot!, botId, team);
   useEffect(() => {
     if (!done) return;
     const timer = setTimeout(() => setDone(false), 4000);

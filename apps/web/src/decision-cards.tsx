@@ -45,7 +45,7 @@ export function useCardAction(origin: Origin, optionId?: string) {
     submit(action: InteractionAction) {
       void store.submit(action, keys, (key) => {
         const request = interact(action, key);
-        if (action.type === "option.send") return apply(request);
+        if (action.type === "option.send") return apply(request, { action, key });
         return apply(
           request.then((next) => {
             const card = decisionAt(next.decisions, messageId, blockId);
@@ -53,6 +53,7 @@ export function useCardAction(origin: Origin, optionId?: string) {
               throw new CoboError("invalid_response");
             return next;
           }),
+          { action, key },
         );
       });
     },

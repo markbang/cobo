@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import type { WriteKey } from "@cobo/sdk";
+import { createCoboClient, type WriteKey } from "@cobo/sdk";
 import { cardAction } from "./card-action";
 
 const origin = { messageId: "reply", blockId: "card" };
@@ -101,6 +101,33 @@ test("the last editor can detach during a write or after failure without losing 
   const release = settled.subscribe(() => {});
   expect(settled.read()).toEqual({});
   release();
+});
+
+test("a timeout or conflict unlocks the same option for an original-key retry", async () => {
+  const attempts: (string | null)[] = [];
+  const api = createCoboClient({
+    timeoutMs: 10,
+    async fetch(_, init) {
+      attempts.push(new Headers(init.headers).get("Idempotency-Key"));
+      if (attempts.length === 1) return new Promise<Response>(() => {});
+      return Response.json({ error: "conflict" }, { status: 409 });
+    },
+  });
+  const option = { ...origin, type: "option.send" as const, optionId: "yes" };
+  const store = cardAction(api, "alice", origin, option.optionId);
+  const leave = store.subscribe(() => {});
+  for (const code of ["network", "conflict"]) {
+    const request = store.submit(option, writer(), async (key) => {
+      await api.interact(option, "alice", key);
+    });
+    expect(store.read()?.pending?.action).toEqual(option);
+    expect(store.read()?.failure).toBeUndefined();
+    await request;
+    expect(store.read()?.pending).toBeUndefined();
+    expect(store.read()?.failure?.cause).toMatchObject({ code });
+  }
+  expect(attempts).toEqual([expect.any(String), attempts[0]]);
+  leave();
 });
 
 test("a cancellation cannot mask a later synchronous error", async () => {
