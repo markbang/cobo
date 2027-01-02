@@ -5,7 +5,9 @@ import type {
   UpdateBot,
   WorkbenchSnapshot,
 } from "@cobo/protocol";
-import { agentState, streamStates, translator, type Locale } from "./model";
+import type { Attempt } from "./card-action";
+import { agentState, decisionAt, streamStates, translator, type Locale } from "./model";
+import { laneHead, userReceipts, type Outgoing } from "./outbox";
 
 export type Member = Pick<
   BotProfile,
@@ -18,7 +20,7 @@ export type Member = Pick<
   | "status"
   | "pendingCount"
   | "isPrimary"
-> & { active: boolean };
+> & { active: boolean; submitting?: boolean };
 
 export function teamMembers(snapshot: WorkbenchSnapshot): Member[] {
   const { bots, thread, decisions, viewer } = snapshot;
@@ -64,6 +66,41 @@ export function teamMembers(snapshot: WorkbenchSnapshot): Member[] {
   );
 }
 
+export function presentTeam(
+  snapshot: WorkbenchSnapshot,
+  team: Member[],
+  messages: Outgoing[],
+  cards: Attempt[],
+): Member[] {
+  if (!messages.length && !cards.length) return team;
+  const receipts = userReceipts(snapshot);
+  const active = new Set(messages.map((item) => item.botId));
+  const submitting = new Set<string>();
+  for (const slug of active) {
+    if (laneHead(messages, slug, receipts)) submitting.add(slug);
+  }
+  for (const { action, key } of cards) {
+    if (key.viewerId !== snapshot.viewer.id || receipts.has(key.clientRequestId)) continue;
+    if (action.type === "option.send") {
+      const origin = snapshot.thread.find((message) => message.id === action.messageId);
+      if (origin) submitting.add(origin.botId ?? "cos");
+    } else {
+      const card = decisionAt(snapshot.decisions, action.messageId, action.blockId);
+      if (card?.status === "pending") submitting.add(card.botId ?? "cos");
+    }
+  }
+  return team.map((bot) => {
+    if (submitting.has(bot.slug))
+      return {
+        ...bot,
+        submitting: true,
+        active: true,
+        status: bot.status === "working" ? "working" : "thinking",
+      };
+    return !bot.active && active.has(bot.slug) ? { ...bot, active: true } : bot;
+  });
+}
+
 export function statusAvatar(
   { appearance, status }: Pick<Member, "appearance" | "status">,
   size: number,
@@ -92,8 +129,13 @@ export function statusLabel(bot: Member, locale: Locale) {
   }[bot.status];
 }
 
-export function isResetBlocked({ thread, resetBlocked }: WorkbenchSnapshot, slug: string) {
-  if (resetBlocked?.includes(slug)) return true;
+export function isResetBlocked(
+  { thread, resetBlocked }: WorkbenchSnapshot,
+  slug: string,
+  team: Member[] = [],
+) {
+  if (resetBlocked?.includes(slug) || team.some((bot) => bot.slug === slug && bot.submitting))
+    return true;
   return thread.some(
     (item) => (item.botId ?? "cos") === slug && item.role === "user" && item.status === "streaming",
   );

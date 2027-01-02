@@ -181,6 +181,53 @@ const successfulCommand = z.looseObject({
   termination: z.looseObject({ reason: z.literal("exited"), exitCode: z.literal(0) }).nullish(),
 });
 
+const terminalHint = z.object({ id: z.string(), status: z.enum(["completed", "failed"]) });
+const probeIntervals = [200, 200, 400, 800, 1600];
+
+async function waitForProbe(client: CohubClient, space: Space, id: string) {
+  const controller = new AbortController();
+  const { signal } = controller;
+  let wake = Promise.withResolvers<void>();
+  let unsubscribe: (() => void) | undefined;
+  let hinted = false;
+  const deadline = performance.now() + 60_000;
+  const timeout = setTimeout(() => {
+    controller.abort();
+    wake.resolve();
+  }, 60_000);
+  try {
+    for (let attempt = 0; ; attempt++) {
+      const { run } = await client.tasks.get(id, { signal });
+      signal.throwIfAborted();
+      if (
+        performance.now() >= deadline ||
+        run.id !== id ||
+        run.spaceId !== space.id ||
+        run.errorMessage
+      )
+        fail("unavailable");
+      if (run.status === "completed") return run;
+      if (run.status !== "pending" && run.status !== "running") fail("unavailable");
+
+      // tasks.wait has a fixed poll interval. Wake the same serial read loop on a terminal hint.
+      unsubscribe ??= space.on("task.updated", (event) => {
+        if (hinted || event.type !== "task.updated") return;
+        if (terminalHint.safeParse(event.payload.task).data?.id !== id) return;
+        hinted = true;
+        wake.resolve();
+      });
+      const timer = setTimeout(wake.resolve, probeIntervals[attempt] ?? 2_000);
+      await wake.promise;
+      clearTimeout(timer);
+      signal.throwIfAborted();
+      wake = Promise.withResolvers<void>();
+    }
+  } finally {
+    clearTimeout(timeout);
+    unsubscribe?.();
+  }
+}
+
 async function probe(client: CohubClient, space: Space) {
   const { taskRunId } = await space.runCommand({
     // Cohub merges stdout and stderr. Only the capability check may emit output.
@@ -211,14 +258,7 @@ async function probe(client: CohubClient, space: Space) {
       `if test ! -L /mods/cobo/AGENTS.md && command -p grep -Fq ${deltaMarker} /mods/cobo/AGENTS.md; then echo ${deltaMarker}; else test "$?" -eq 1; fi 2>/dev/null`,
     ].join(" && "),
   });
-  const run = await client.tasks.wait(taskRunId, { timeoutMs: 60_000 });
-  if (
-    run.id !== taskRunId ||
-    run.spaceId !== space.id ||
-    run.status !== "completed" ||
-    run.errorMessage
-  )
-    fail("unavailable");
+  const run = await waitForProbe(client, space, taskRunId);
   // Legacy completed tasks may omit the result entirely, never proving delta support.
   if (run.result === undefined) return false;
   const command = successfulCommand.safeParse(run.result).data;

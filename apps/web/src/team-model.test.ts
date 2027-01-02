@@ -8,6 +8,7 @@ import {
 import { expect, test } from "bun:test";
 import {
   isResetBlocked,
+  presentTeam,
   profileChanges,
   reportedFiles,
   statusAvatar,
@@ -122,6 +123,107 @@ test("avatars follow the owning teammate's live status without borrowing another
       image,
     );
   }
+});
+
+test("local submissions cover only their member until the last receipt or failure", () => {
+  const snapshot = { ...initial, thread: [], bots: [cos, { ...pm, status: cos.status }] };
+  const team = teamMembers(snapshot);
+  const first = { botId: "pm", clientRequestId: "a", createdAt: 1, text: "Plan" };
+  const second = { ...first, clientRequestId: "b" };
+  const other = { ...first, botId: "cos", clientRequestId: "c" };
+  const received = {
+    ...snapshot,
+    thread: [{ ...initial.thread[0], botId: "pm", clientRequestId: "a" }],
+  };
+  const confirmed = teamMembers(received);
+  const view = presentTeam(received, confirmed, [first, second, other], []);
+  expect(view.map((bot) => statusLabel(bot, "en"))).toEqual(["Thinking", "Thinking"]);
+  expect(team.map((bot) => statusLabel(bot, "en"))).toEqual(["Ready", "Ready"]);
+  for (const failure of ["uncertain", "rejected"] as const) {
+    const [idle, active] = presentTeam(snapshot, team, [{ ...other, failure }, second], []);
+    expect(idle.submitting).toBeFalsy();
+    expect(statusLabel(idle, "zh-CN")).toBe("已完成");
+    expect(active).toMatchObject({ active: true, submitting: true, status: "thinking" });
+  }
+  const settled = presentTeam(received, confirmed, [first, { ...second, accepted: true }], []);
+  expect(settled.some((bot) => bot.submitting)).toBeFalse();
+  expect(settled[1].status).toBe("done");
+  const legacy = { ...snapshot, bots: undefined };
+  expect(presentTeam(legacy, teamMembers(legacy), [other], [])[0]).toMatchObject({
+    active: true,
+    status: "thinking",
+    submitting: true,
+  });
+});
+
+test("inbox decisions and concurrent options follow their origins, not the selected teammate", () => {
+  const origin = { messageId: "review", blockId: "when" };
+  const card = {
+    ...origin,
+    id: "choice",
+    botId: "pm",
+    title: "When?",
+    status: "pending" as const,
+    options: [{ id: "now", label: "Now" }],
+    optionId: null,
+  };
+  const snapshot: WorkbenchSnapshot = {
+    ...initial,
+    thread: [initial.thread[2], { ...initial.thread[2], id: origin.messageId, botId: "pm" }],
+    decisions: [card],
+    bots: [cos, { ...pm, status: "waiting" }],
+  };
+  const key = { viewerId: initial.viewer.id, clientRequestId: "a" };
+  const decision = {
+    action: { ...origin, type: "decision.resolve" as const, optionId: "now" },
+    key,
+  };
+  const option = {
+    action: {
+      messageId: "reply",
+      blockId: "options",
+      type: "option.send" as const,
+      optionId: "yes",
+    },
+    key: { ...key, clientRequestId: "b" },
+  };
+  const team = teamMembers(snapshot);
+  const view = presentTeam(snapshot, team, [], [decision]);
+  expect(view[0]).toBe(team[0]);
+  expect(isResetBlocked(snapshot, "cos", view)).toBeFalse();
+  expect(isResetBlocked(snapshot, "pm", view)).toBeTrue();
+  expect(view[1]).toMatchObject({ active: true, submitting: true, status: "thinking" });
+  const message = { botId: "cos", clientRequestId: "queued", text: "Plan", createdAt: 3 };
+  const blocked = [{ ...message, clientRequestId: "lost", failure: "uncertain" as const }, message];
+  const independent = presentTeam(snapshot, team, blocked, [decision]);
+  expect(independent.map((bot) => bot.status)).toEqual(["done", "thinking"]);
+  expect(isResetBlocked(snapshot, "cos", independent)).toBeFalse();
+  expect(isResetBlocked(snapshot, "pm", independent)).toBeTrue();
+  const concurrent = presentTeam(snapshot, team, blocked, [option, decision]);
+  expect(concurrent.map((bot) => bot.status)).toEqual(["thinking", "thinking"]);
+  expect(isResetBlocked(snapshot, "cos", concurrent)).toBeTrue();
+  const dismissed: WorkbenchSnapshot = {
+    ...snapshot,
+    decisions: [{ ...card, status: "dismissed" }],
+  };
+  expect(presentTeam(dismissed, team, [], [decision, option]).map((bot) => bot.status)).toEqual([
+    "thinking",
+    "waiting",
+  ]);
+  const receipt = {
+    ...dismissed,
+    thread: [...dismissed.thread, { ...initial.thread[0], clientRequestId: "b" }],
+  };
+  const after = presentTeam(receipt, team, [], [decision, option]);
+  expect(after).toEqual(team);
+  expect(isResetBlocked(receipt, "pm", after)).toBeFalse();
+  const sibling = { ...option, key: { ...key, clientRequestId: "c" } };
+  expect(presentTeam(receipt, team, [], [option, sibling])[0].submitting).toBeTrue();
+  const working = teamMembers({ ...snapshot, bots: [{ ...cos, status: "working" }] });
+  expect(presentTeam(snapshot, working, [], [option])[0]).toMatchObject({
+    status: "working",
+    submitting: true,
+  });
 });
 
 test("agent requests stay busy across complete deliveries, isolated by teammate", () => {

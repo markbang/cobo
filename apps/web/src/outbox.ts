@@ -56,12 +56,25 @@ function pending(item: Outgoing) {
   return !item.accepted && item.failure !== "rejected";
 }
 
-export function unconfirmed(snapshot: WorkbenchSnapshot, items: Outgoing[]) {
-  if (!items.length) return items;
+export function laneHead(items: Outgoing[], slug: string, receipts?: ReadonlySet<string>) {
+  // An uncertain head still occupies its lane until receipt or original-key retry.
+  const head = items.find(
+    (item) => item.botId === slug && pending(item) && !receipts?.has(item.clientRequestId),
+  );
+  return head?.failure ? undefined : head;
+}
+
+export function userReceipts(snapshot: WorkbenchSnapshot) {
   const receipts = new Set<string>();
   for (const item of snapshot.thread) {
     if (item.role === "user" && item.clientRequestId) receipts.add(item.clientRequestId);
   }
+  return receipts;
+}
+
+export function unconfirmed(snapshot: WorkbenchSnapshot, items: Outgoing[]) {
+  if (!items.length) return items;
+  const receipts = userReceipts(snapshot);
   // Keep local bubbles in place as later submissions become server rows.
   const next = new Map<string, string>();
   const remaining: Outgoing[] = [];
@@ -80,6 +93,20 @@ function rejected(error: unknown) {
     error instanceof CoboError &&
     ["invalid_request", "not_found", "forbidden", "conflict"].includes(error.code)
   );
+}
+
+export function restoreQueue(
+  snapshot: WorkbenchSnapshot,
+  approved: boolean,
+  storage?: () => Store,
+) {
+  const outbox = new Outbox(snapshot, storage);
+  // Only project the first frame. Dispatch rechecks consent against the original queue.
+  const pending =
+    snapshot.agent && !approved
+      ? outbox.items.map((item): Outgoing => ({ ...item, failure: "rejected" }))
+      : outbox.items;
+  return { outbox, pending };
 }
 
 export class Outbox {
@@ -161,9 +188,8 @@ export class Outbox {
     if (allowed) {
       for (const bot of team) {
         if (!snapshot.agent && (bot.status === "thinking" || bot.status === "working")) continue;
-        // A lost response is not a rejection. Only a receipt or original-key retry can release this lane.
-        const head = queue.find((item) => item.botId === bot.slug && pending(item));
-        if (head && !head.failure && !this.sending.has(head)) void this.deliver(connection, head);
+        const head = laneHead(queue, bot.slug);
+        if (head && !this.sending.has(head)) void this.deliver(connection, head);
       }
     }
     return () => {

@@ -75,7 +75,7 @@ async function hook(
   else await installHooks(ctx.space, ctx.origin, [spec]);
 }
 
-export async function restoreLoopHooks(ctx: Workspace) {
+export function loopHooks(ctx: Workspace) {
   if (ctx.feed.integration !== "agent") fail("forbidden");
   const active = ctx.db
     .select()
@@ -89,7 +89,7 @@ export async function restoreLoopHooks(ctx: Workspace) {
     if (hookName !== `trigger-${id}`) fail("conflict");
     specs.push(hookSpec(forBot(ctx, botId), id, triggerJson));
   }
-  await installAgentHooks(ctx.space, ctx.origin, specs, ctx.signal);
+  return specs;
 }
 
 type Check = Pick<Loop, "id" | "title" | "botId">;

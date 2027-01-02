@@ -5,14 +5,8 @@ import { bots, loops } from "../db";
 import { delivered, deliveryId, deliverOnce } from "../delivery";
 import { fail, parse } from "../errors";
 import { expireLoopRuns, matchingLoop, runLoop, runTrigger, settleLoop } from "../loop-runs";
-import {
-  createLoop,
-  restoreLoopHooks,
-  stopFailedSchedules,
-  updateLoop,
-  webhookConfig,
-} from "../loops";
-import { loopSettlementPath } from "../provision/hooks";
+import { createLoop, loopHooks, stopFailedSchedules, updateLoop, webhookConfig } from "../loops";
+import { installAgentHooks, loopSettlementPath, type HookTrigger } from "../provision/hooks";
 import type { Service, Workspace } from "../service";
 import { botForSession } from "../team";
 import { acceptWebhook } from "../webhooks";
@@ -74,11 +68,16 @@ export function authorizeLoopTurn(ctx: Workspace, call: CliCall): void {
   if (!checkActions.has(call.action)) fail("forbidden");
 }
 
-export async function setupAutomation(ctx: Workspace): Promise<void> {
+export async function setupAutomation(
+  ctx: Workspace,
+  prepare?: (hooks?: HookTrigger[]) => Promise<void>,
+): Promise<void> {
   if (ctx.feed.integration !== "agent") fail("forbidden");
   expireLoopRuns(ctx);
   await stopFailedSchedules(ctx);
-  await restoreLoopHooks(ctx);
+  const hooks = loopHooks(ctx);
+  if (prepare) await prepare(hooks);
+  else if (hooks) await installAgentHooks(ctx.space, ctx.origin, hooks, ctx.signal);
 }
 
 export async function agentWebhook(service: Service, req: Request, id: string): Promise<void> {

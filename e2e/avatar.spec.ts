@@ -2,6 +2,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import type { AvatarSlot, WorkbenchSnapshot } from "../packages/protocol/src";
+import { expectPlaying, shown, watchPlayback, watchPortrait } from "./avatar/frames";
 import { agentTest } from "./parity";
 
 const labels = {
@@ -59,22 +60,6 @@ async function upload(page: Page, slot: AvatarSlot, file: keyof typeof fixtures)
   const media = cos(state).appearance![slot]!;
   expect(media.mime).toBe(mimeType);
   return media.id;
-}
-
-async function shown(root: Locator, id: string, size = 64) {
-  const media = root.locator(`:is(img, video)[src$="/api/avatars/${id}"]`);
-  await expect(media).toBeVisible();
-  await expect
-    .poll(() =>
-      media.evaluate((el, size) => {
-        if (!el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false;
-        if (el instanceof HTMLVideoElement)
-          return el.videoWidth === size && el.videoHeight === size && el.readyState >= 2;
-        return el instanceof HTMLImageElement && el.complete && el.naturalWidth === size;
-      }, size),
-    )
-    .toBe(true);
-  return media;
 }
 
 async function checkWidths(page: Page) {
@@ -166,58 +151,45 @@ agentTest(
   },
 );
 
-function watchPortrait(button: Element) {
-  const bounds = () => {
-    const { x, y, width, height } = button.firstElementChild!.getBoundingClientRect();
-    return { x, y, width, height };
-  };
-  const initial = bounds();
-  const errors = new Set<string>();
-  let cls = 0;
-  const observer = new PerformanceObserver((list) => {
-    for (const entry of list.getEntries()) {
-      const shift = entry as PerformanceEntry & { value: number; sources: { node: Node | null }[] };
-      if (shift.sources.some(({ node }) => button.contains(node))) cls += shift.value;
-    }
-  });
-  observer.observe({ type: "layout-shift" });
-  const frames: { time: number; state: string; visible: string[] }[] = [];
-  function sample(time: number) {
-    if (!button.isConnected || JSON.stringify(bounds()) !== JSON.stringify(initial))
-      errors.add("moved");
-    const visible = [...button.querySelectorAll("img,video")]
-      .filter((el) => {
-        if (!el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false;
-        if (el instanceof HTMLVideoElement) return el.readyState >= 2 && el.videoWidth > 0;
-        return el instanceof HTMLImageElement && el.complete && el.naturalWidth > 0;
-      })
-      .map((el) => el.tagName);
-    if (!visible.length) errors.add("blank or preset flash");
-    if ([...document.querySelectorAll("video")].filter((video) => !video.paused).length > 1)
-      errors.add("concurrent videos");
-    frames.push({
-      time,
-      state: document.querySelector(".mast [role=status]")!.textContent,
-      visible,
-    });
-    id = requestAnimationFrame(sample);
-  }
-  let id = requestAnimationFrame(sample);
-  return () => {
-    cancelAnimationFrame(id);
-    observer.disconnect();
-    return { initial, cls, errors: [...errors], frames };
-  };
-}
-
-async function expectPlaying(video: Locator) {
-  await expect
-    .poll(() => video.evaluate((el: HTMLVideoElement) => !el.paused && el.currentTime > 0))
-    .toBe(true);
-  for (const property of ["muted", "defaultMuted", "playsInline", "loop"])
-    await expect(video).toHaveJSProperty(property, true);
-  await expect(video).toHaveJSProperty("controls", false);
-}
+agentTest(
+  "the mast, welcome and preview share a single playing video",
+  [{ task: "不启动对话" }],
+  async ({ page }) => {
+    const mast = portrait(page);
+    await page.evaluate(watchPlayback);
+    await mast.click();
+    const idle = await upload(page, "idle", "orbit.webm");
+    const detail = panel(page).locator(".member-photo");
+    await expectPlaying(await shown(detail, idle));
+    const preview = panel(page).getByRole("button", { name: "预览空闲形象" });
+    await preview.click();
+    await expect(preview).toHaveAttribute("aria-pressed", "true");
+    const selected = await shown(preview, idle);
+    await expectPlaying(selected);
+    await expect(selected).toHaveJSProperty("width", 44);
+    await expect(detail.locator("video")).toHaveJSProperty("paused", true);
+    await expect
+      .poll(() =>
+        selected.evaluate((el: HTMLVideoElement) => el.getVideoPlaybackQuality().totalVideoFrames),
+      )
+      .toBeGreaterThan(1);
+    await capture(page, "playing-preview");
+    await preview.click();
+    await expectPlaying(await shown(detail, idle));
+    await close(page);
+    await expectPlaying(await shown(mast, idle));
+    await expect(await shown(page.locator(".welcome"), idle)).toHaveJSProperty("paused", true);
+    await capture(page, "shared-playback");
+    const players = await page.locator("video").elementHandles();
+    expect(players).toHaveLength(2);
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await expect(page.locator("video")).toHaveCount(0);
+    for (const player of players)
+      expect(await player.evaluate((el: HTMLVideoElement) => !el.isConnected && el.paused)).toBe(
+        true,
+      );
+  },
+);
 
 const check = { task: "核对明天的安排。", hold: true, answer: "上午十点开会。" };
 agentTest(
@@ -250,10 +222,12 @@ agentTest(
     const [first, second, third] = playback.times;
     expect(second < first || third < second).toBe(true);
     await capture(page, "mp4-thinking");
+    const original = await video.elementHandle();
     advance("continue");
     await settled(message);
     await expect(page.locator(".mast [role=status]")).toHaveText("已完成");
     await expect(video).toBeHidden();
+    expect(await original!.evaluate((el: HTMLVideoElement) => el.paused)).toBe(true);
   },
 );
 
@@ -296,8 +270,13 @@ for (const [width, colorScheme] of [
         await capture(page, "before-idle");
         const watch = await mast.evaluateHandle(watchPortrait);
         async function reduce() {
+          const players = await page.locator("video").elementHandles();
           await page.emulateMedia({ reducedMotion: "reduce" });
           await shown(mast, still);
+          for (const player of players)
+            expect(await player.evaluate((v: HTMLVideoElement) => !v.isConnected && v.paused)).toBe(
+              true,
+            );
           await expect(mast.locator(`:is(img,video):not([src$="/${still}"])`)).toHaveCount(0);
           await expect
             .poll(() =>
@@ -350,7 +329,7 @@ for (const [width, colorScheme] of [
         expect(metrics.initial).toMatchObject({ width: 40, height: 40 });
         expect(metrics.cls).toBe(0);
         expect(metrics.errors).toEqual([]);
-        expect(metrics.frames.some((frame) => frame.visible.includes("VIDEO"))).toBe(true);
+        expect(metrics.frames.some((frame) => frame.visible.includes(working))).toBe(true);
       },
     );
   });

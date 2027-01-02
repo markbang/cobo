@@ -8,7 +8,7 @@ import { conversationRows, timeLabel } from "./conversation-model";
 import { Handoff } from "./handoff";
 import { Interaction } from "./interactions";
 import { MemberAvatar } from "./member-avatar";
-import { Outbox, type Outgoing } from "./outbox";
+import type { Outgoing } from "./outbox";
 import { InlineText, Prose } from "./prose";
 import type { Member } from "./team-model";
 
@@ -268,17 +268,8 @@ function History({
 type Draft = { text: string; error?: string; saved?: string[] };
 
 export function Conversation({ bot }: { bot: Member }) {
-  const { t, snapshot, api, consent, approved, apply, team, botId } = useCobo();
-  const [outbox] = useState(() => new Outbox(snapshot!));
-  const [pending, setPending] = useState(outbox.items);
-  useLayoutEffect(
-    () =>
-      outbox.sync(
-        { snapshot: snapshot!, team, approved, apply, sendMessage: api.sendMessage },
-        setPending,
-      ),
-    [outbox, pending, snapshot, team, approved, apply, api],
-  );
+  const { t, snapshot, consent, queue, botId } = useCobo();
+  const { outbox, pending } = queue!;
   const thread = conversationRows(snapshot!, botId, pending);
   const [positions] = useState(() => new Map<string, number>());
   const [jump, setJump] = useState<string>();
