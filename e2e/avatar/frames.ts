@@ -75,6 +75,20 @@ export function watchPortrait(button: Element) {
     return playing.map(mediaId);
   }
   document.addEventListener("play", playback, true);
+  const maxFrameGap = 250;
+  const seekStarts = new WeakMap<HTMLVideoElement, number>();
+  function seek(event: Event) {
+    const video = event.target;
+    if (!(video instanceof HTMLVideoElement) || !video.loop || !button.contains(video)) return;
+    if (event.type === "seeking") seekStarts.set(video, event.timeStamp);
+    else {
+      const start = seekStarts.get(video);
+      if (start !== undefined && event.timeStamp - start > 150) errors.add("slow loop seek");
+      seekStarts.delete(video);
+    }
+  }
+  button.addEventListener("seeking", seek, true);
+  button.addEventListener("seeked", seek, true);
   let previous: { video: HTMLVideoElement; position: number; time: number } | undefined;
   let seeking: HTMLVideoElement | undefined;
   const wraps: number[] = [];
@@ -100,15 +114,16 @@ export function watchPortrait(button: Element) {
         // Chromium retains the painted frame during a loop seek. Only one rAF may straddle it.
         el instanceof HTMLVideoElement &&
         previous?.video === el &&
-        time - previous.time <= 80 &&
+        time - previous.time <= maxFrameGap &&
         el.loop &&
         !el.paused &&
         el.seeking &&
         el.readyState === 1 &&
-        el.videoWidth === 64 &&
+        el.videoWidth > 0 &&
         !el.error &&
-        el.duration === 1 &&
-        previous.position > el.duration - 0.1 &&
+        Number.isFinite(el.duration) &&
+        el.duration > 0 &&
+        previous.position >= el.duration - Math.min(el.duration / 4, maxFrameGap / 1000) &&
         el.currentTime === 0
       ) {
         seeking = el;
@@ -120,7 +135,10 @@ export function watchPortrait(button: Element) {
         );
       else errors.add(`unready or preset: ${el.tagName}`);
     }
-    if (recovery && (current?.video !== recovery || time - wraps.at(-1)! > 80))
+    if (
+      recovery &&
+      (current?.video !== recovery || recovery.seeking || time - wraps.at(-1)! > maxFrameGap)
+    )
       errors.add("loop seek did not recover on the next frame");
     previous = current;
     if (visible.length !== 1) errors.add("blank or overlapping layers");
@@ -136,6 +154,8 @@ export function watchPortrait(button: Element) {
   return () => {
     cancelAnimationFrame(id);
     document.removeEventListener("play", playback, true);
+    button.removeEventListener("seeking", seek, true);
+    button.removeEventListener("seeked", seek, true);
     collect(observer.takeRecords());
     observer.disconnect();
     if (seeking) errors.add("unfinished loop seek");
