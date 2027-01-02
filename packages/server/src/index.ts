@@ -224,6 +224,7 @@ export function createApiRuntime(env: Environment = process.env) {
     return avatarResponse(req, media);
   });
   let uploads = 0;
+  const uploadsByViewer = new Map<string, number>();
   async function changeAvatar(c: Context) {
     const req = c.req.raw;
     const principal = await avatarPrincipal(auth, req);
@@ -245,8 +246,11 @@ export function createApiRuntime(env: Environment = process.env) {
       return commit((bot) => clearAvatar(bot, slot));
     }
     const slot = parse(AvatarSlot, c.req.param("slot"));
-    if (uploads >= 8) fail("rate_limited");
+    const { userId } = principal;
+    const active = uploadsByViewer.get(userId) ?? 0;
+    if (uploads >= 8 || active >= 4) fail("rate_limited");
     uploads++;
+    uploadsByViewer.set(userId, active + 1);
     try {
       // Keep slow uploads and decoding outside the workspace's exclusive section.
       const upload = await readAvatarBody(req);
@@ -254,6 +258,9 @@ export function createApiRuntime(env: Environment = process.env) {
       return await commit((bot) => putAvatar(bot, slot, mime, upload.bytes));
     } finally {
       uploads--;
+      const remaining = uploadsByViewer.get(userId)! - 1;
+      if (remaining) uploadsByViewer.set(userId, remaining);
+      else uploadsByViewer.delete(userId);
     }
   }
   app.put("/bots/:slug/avatar/:slot", changeAvatar);
