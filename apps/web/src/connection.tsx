@@ -8,9 +8,11 @@ import type {
 } from "@cobo/protocol";
 import { CoboError, createCoboClient, type WriteKey } from "@cobo/sdk";
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { Attempt } from "./card-action";
 import { translator, type Locale } from "./model";
+import { Outbox, type Outgoing } from "./outbox";
 import { optimistic, unauthorized, ViewerWrites, type Changes } from "./state-writes";
-import { teamMembers } from "./team-model";
+import { presentTeam, teamMembers } from "./team-model";
 
 class Cancelled extends Error {}
 
@@ -27,6 +29,8 @@ export function useConnection() {
   const [attempt, setAttempt] = useState(0);
   const [language, setLanguage] = useState<Locale>("zh-CN");
   const [selection, setSelection] = useState<{ viewer: string; slug: string }>();
+  const [queue, setQueue] = useState<{ outbox: Outbox; pending: Outgoing[] }>();
+  const [cards, setCards] = useState<Attempt[]>([]);
   const team = snapshot ? teamMembers(snapshot) : [];
   const botId =
     (
@@ -126,6 +130,8 @@ export function useConnection() {
     active.current = null;
     setChanges(new Map());
     setConfirmed(null);
+    setQueue(undefined);
+    setCards([]);
     setSignedOut(true);
   }
 
@@ -151,6 +157,9 @@ export function useConnection() {
           active.current?.close();
           setChanges(new Map());
           active.current = new ViewerWrites(initial, setChanges);
+          const outbox = new Outbox(initial);
+          setQueue({ outbox, pending: outbox.items });
+          setCards([]);
         }
         setConfirmed(active.current.accept(initial));
         for await (const next of api.watch(initial, signal)) {
@@ -181,8 +190,9 @@ export function useConnection() {
     setAttempt((value) => value + 1);
   }
 
-  async function apply(request: Promise<WorkbenchSnapshot | void>) {
+  async function apply(request: Promise<WorkbenchSnapshot | void>, card?: Attempt) {
     const owner = active.current;
+    if (card) setCards((current) => [...current, card]);
     try {
       const next = await request;
       if (!owner || owner !== active.current || owner.viewerId !== viewerId) throw new Cancelled();
@@ -193,8 +203,21 @@ export function useConnection() {
       if (owner === active.current && owner?.viewerId === viewerId && unauthorized(error))
         signOut();
       throw error;
+    } finally {
+      if (card) setCards((current) => current.filter((entry) => entry !== card));
     }
   }
+
+  useLayoutEffect(() => {
+    if (!snapshot || !queue) return;
+    const { outbox } = queue;
+    // Dispatch uses the confirmed roster, never the optimistic state of its own queue.
+    return outbox.sync(
+      { snapshot, team, approved, apply, sendMessage: api.sendMessage },
+      (pending) =>
+        setQueue((current) => (current?.outbox === outbox ? { outbox, pending } : current)),
+    );
+  }, [queue, snapshot, team, approved, apply, api]);
 
   function writes() {
     if (!active.current || active.current.viewerId !== viewerId) throw new Cancelled();
@@ -252,7 +275,8 @@ export function useConnection() {
     locale,
     setLanguage,
     snapshot,
-    team,
+    queue,
+    team: snapshot && queue ? presentTeam(snapshot, team, queue.pending, cards) : team,
     botId,
     selectBot(slug: string) {
       if (snapshot) setSelection({ viewer: snapshot.viewer.id, slug });

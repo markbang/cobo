@@ -3,7 +3,7 @@ import type { WriteKey } from "@cobo/sdk";
 import type { useWriteKey } from "./connection";
 
 type Keys = ReturnType<typeof useWriteKey>;
-type Attempt = { action: InteractionAction; key: WriteKey };
+export type Attempt = { action: InteractionAction; key: WriteKey };
 type State = {
   fields?: ReadonlyMap<string, string>;
   pending?: Attempt;
