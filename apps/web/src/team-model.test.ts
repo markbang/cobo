@@ -10,6 +10,7 @@ import {
   isResetBlocked,
   profileChanges,
   reportedFiles,
+  statusAvatar,
   statusLabel,
   teamMembers,
   timeline,
@@ -91,6 +92,36 @@ test("parts-only deltas advance the right teammate without overriding a sibling'
   expect(statusLabel(teamMembers({ ...initial, bots: undefined, thread: [] })[0], "en")).toBe(
     "Ready",
   );
+});
+
+test("avatars follow the owning teammate's live status without borrowing another slot", () => {
+  const appearance = {
+    still: { id: "portrait", mime: "image/png" },
+    idle: { id: "idle", mime: "image/gif" },
+    thinking: { id: "thinking", mime: "image/webp" },
+    working: { id: "working", mime: "video/webm" },
+  } as const;
+  const snapshot = { ...initial, bots: [cos, { ...pm, appearance }] };
+  const [primary, teammate] = teamMembers(snapshot);
+  expect(primary.appearance).toBeUndefined();
+  expect(teammate.appearance?.still).toEqual(appearance.still);
+  expect(statusAvatar(teammate, 40)).toEqual(appearance.thinking);
+  const updated = applyEvent(snapshot, 4, {
+    type: "message.delta",
+    messageId: "write",
+    parts: [{ type: "markdown", text: "Draft" }],
+  });
+  const working = teamMembers(updated)[1];
+  expect(statusAvatar(working, 40)).toEqual(appearance.working);
+  for (const size of [24, 32]) expect(statusAvatar(working, size)).toBeUndefined();
+  expect(statusAvatar({ status: "done", appearance }, 56)).toEqual(appearance.idle);
+  for (const status of ["waiting", "error"] as const) {
+    expect(statusAvatar({ status, appearance }, 84)).toBeUndefined();
+    const image = { id: status, mime: "image/apng" } as const;
+    expect(statusAvatar({ status, appearance: { ...appearance, [status]: image } }, 84)).toEqual(
+      image,
+    );
+  }
 });
 
 test("agent requests stay busy across complete deliveries, isolated by teammate", () => {
