@@ -348,6 +348,37 @@ test("a denied mount read cannot authorize rotation during message preflight", a
   expect(commands).toBeEmpty();
 });
 
+test("parallel mount failures never mask a denied session or workspace owner", async () => {
+  const { state, space, requests } = await fixture();
+  const prepare = () => space.prepareAgent!(sessionId, "mod", false, true);
+  const mods = "GET /api/spaces/mine/mods";
+  state.session.userUuid = "foreign";
+  state.session.archivedAt = ago(1);
+  state.errors.set(mods, [rejected(503), rejected(409), rejected(429), rejected(403)]);
+  await expect(prepare()).rejects.toThrow("forbidden");
+  state.errors.set(readSession, [missing(), rejected(403), rejected(503)]);
+  state.errors.set("GET /api/spaces/mine", [Response.json({ id: spaceId, userUuid: "foreign" })]);
+  await expect(prepare()).rejects.toThrow("forbidden");
+  await expect(prepare()).rejects.toMatchObject({ status: 403 });
+  await expect(prepare()).rejects.toMatchObject({ status: 403 });
+  expect(requests.every((request) => request.startsWith("GET "))).toBeTrue();
+});
+
+test("archived sessions rotate only when mount preflight permits recovery", async () => {
+  const { state, space, requests } = await fixture();
+  const prepare = (mod = "mod") => space.prepareAgent!(sessionId, mod, true, true);
+  state.session.archivedAt = ago(1);
+  state.errors.set("GET /api/spaces/mine/mods", [rejected(403), rejected(503)]);
+  await expect(prepare()).rejects.toMatchObject({ status: 403 });
+  await expect(prepare()).rejects.toMatchObject({ status: 503 });
+  await expect(prepare("other")).rejects.toThrow("conflict");
+  state.mounted = false;
+  await expect(prepare()).rejects.toThrow("conflict");
+  state.mounted = true;
+  await expect(prepare()).rejects.toMatchObject({ reason: "archived", retrySafe: true });
+  expect(requests.every((request) => request.startsWith("GET "))).toBeTrue();
+});
+
 test.each([readSession, listTurns, sendPrompt])(
   "only session-specific hard rejection before acceptance can trigger rotation: %s",
   async (request) => {
