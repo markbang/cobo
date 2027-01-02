@@ -1,13 +1,16 @@
 import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { randomBytes } from "node:crypto";
+import { AVATAR_MAX_BYTES } from "@cobo/protocol";
+import { eq } from "drizzle-orm";
 import { changeMemory, emptyMemory } from "../../../cobo-cli/platform-mod/tools/memory-state";
 import { findUser, registerUser } from "../auth/users";
+import { readAvatar } from "../avatar-store";
 import { SdkCohubAdapter } from "../cohub";
 import { assistants, decisions, handoffs, hookDeliveries, loops, messages, workers } from "../db";
 import { commitEpoch } from "../epoch-store";
 import { createApiRuntime } from "../index";
 import { loopPrompt } from "../loops";
-import { agentTask } from "../team";
+import { agentTask, digest } from "../team";
 import { addMessage } from "../thread";
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -148,7 +151,12 @@ async function fixture(sourcePrompt?: string) {
           userUuid,
           status: id === "report-turn" ? "completed" : "running",
           executionKind: "agent",
-          meta: id === "read-only-turn" ? { mode: "agent", accessMode: "read_only" } : undefined,
+          meta:
+            id === "read-only-turn"
+              ? { mode: "agent", accessMode: "read_only" }
+              : id === "other-harness"
+                ? { mode: "agent", harness: "other" }
+                : undefined,
           userContent: [{ type: "text", text: prompt }],
           assistantText: "never import these private notes",
         },
@@ -212,7 +220,23 @@ async function fixture(sourcePrompt?: string) {
       body: JSON.stringify({ deliveryKey, payload }),
     });
   }
-  return { app, service, db, post, feed, wakeups, prompts, owner, files };
+  return {
+    app,
+    service,
+    db,
+    post,
+    feed,
+    wakeups,
+    prompts,
+    owner,
+    files,
+    get prompt() {
+      return prompt;
+    },
+    set prompt(value: string) {
+      prompt = value;
+    },
+  };
 }
 
 test("only the active Bot may change its preset through a CLI callback", async () => {
@@ -227,6 +251,199 @@ test("only the active Bot may change its preset through a CLI callback", async (
   expect((await post("bot-update", own, key)).status).toBe(200);
   expect((await post("bot-update", cross, key)).status).toBe(403);
   expect(feed.snapshot().bots!.find(({ slug }) => slug === "cos")).toMatchObject(patch);
+});
+
+const png =
+  "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGMQt3kMRAwQCgAexgTZntltWQAAAABJRU5ErkJggg==";
+
+async function avatarFixture(delta = false) {
+  const session = await fixture();
+  const { service, db, owner } = session;
+  const { delivery, task, outputDir } = JSON.parse(session.prompt);
+  const full = session.prompt;
+  if (delta) session.prompt = JSON.stringify({ delivery, task, outputDir });
+  const item = await service.run(
+    { ...owner, accessToken: "browser" },
+    (ctx) => addMessage(ctx, "user", [{ type: "markdown", text: task }], "current-turn"),
+    { existingOnly: true },
+  );
+  const row = eq(messages.id, item.id);
+  if (delta)
+    db.update(messages)
+      .set({ agentPromptHash: digest(session.prompt) })
+      .where(row)
+      .run();
+  const payload = { path: `${outputDir}/头像.png`, mime: "image/png", slot: "still", data: png };
+  return { session, payload, full, row, item };
+}
+
+test.each([false, true])(
+  "avatar writes bind the current native prompt even on replay (delta: %s)",
+  async (delta) => {
+    const { session, payload, full, row, item } = await avatarFixture(delta);
+    const { db, post, feed, owner, prompt } = session;
+    const appearance = () => feed.snapshot().bots!.find(({ slug }) => slug === "cos")!.appearance;
+    const key = crypto.randomUUID();
+    const set = () => post("avatar-set", payload, key);
+    const before = feed.snapshot().cursor;
+    const ack = { ok: true, botId: "cos" };
+    const [first, retry] = await Promise.all([set(), set()]);
+    expect(await first.json()).toEqual(ack);
+    expect(await retry.json()).toEqual(ack);
+    expect(feed.snapshot().cursor).toBe(before + 1);
+    const id = appearance()!.still!.id;
+    expect(readAvatar(db, owner.userId, id)?.bytes).toEqual(
+      new Uint8Array(Buffer.from(png, "base64")),
+    );
+    expect((await post("avatar-set", { ...payload, slot: "idle" }, key)).status).toBe(409);
+    expect((await post("avatar-reset", {}, key)).status).toBe(409);
+    for (const invalid of [
+      "Memory pass: review",
+      prompt.replace("Ask me", "Show me"),
+      prompt.replaceAll("cos", "pm"),
+      ...(delta ? [full] : []),
+    ]) {
+      session.prompt = invalid;
+      expect((await set()).status).toBe(403);
+      expect((await post("avatar-reset", {}, crypto.randomUUID())).status).toBe(403);
+    }
+    session.prompt = prompt;
+    expect(appearance()?.still?.id).toBe(id);
+    expect(
+      await (await post("avatar-set", { ...payload, slot: "idle" }, crypto.randomUUID())).json(),
+    ).toEqual(ack);
+    expect(
+      await (await post("avatar-reset", { slot: "still" }, crypto.randomUUID())).json(),
+    ).toEqual(ack);
+    expect(readAvatar(db, owner.userId, id)).toBeUndefined();
+    expect(Object.keys(appearance()!)).toEqual(["idle"]);
+    expect(await (await set()).json()).toEqual(ack);
+    expect(appearance()?.still).toBeUndefined();
+    expect(await (await post("avatar-reset", {}, crypto.randomUUID())).json()).toEqual(ack);
+    expect(appearance()).toBeUndefined();
+    expect(feed.snapshot().thread).toHaveLength(1);
+    const publicState = JSON.stringify([feed.snapshot(), db.select().from(hookDeliveries).all()]);
+    expect(publicState).not.toContain(png);
+    expect(publicState).not.toContain(payload.path);
+    db.update(messages)
+      .set({ itemJson: { ...item, status: "failed" } })
+      .where(row)
+      .run();
+    expect((await set()).status).toBe(403);
+  },
+);
+
+test("avatar callbacks reject other principals, non-native turns, retirements and unbound prompts", async () => {
+  const unbound = await fixture();
+  expect((await unbound.post("avatar-reset", {}, crypto.randomUUID())).status).toBe(403);
+  const { session, payload } = await avatarFixture();
+  const { db, owner, service, post } = session;
+  const key = crypto.randomUUID();
+  const upload = (patch: object) => post("avatar-set", payload, key, patch);
+  for (const invalid of [
+    { actorUserId: "bob" },
+    { spaceId: "other" },
+    { exp: 1 },
+    { turnId: "report-turn" },
+    { turnId: "read-only-turn" },
+    { turnId: "other-harness" },
+  ])
+    expect((await upload(invalid)).status).toBe(401);
+  for (const invalid of [
+    { sessionId: "memory-alice" },
+    { sessionId: "worker-alice" },
+    { turnId: "different" },
+    { source: "hook", sessionId: null, turnId: null },
+  ])
+    expect((await upload(invalid)).status).toBe(403);
+  expect(db.select().from(hookDeliveries).all()).toBeEmpty();
+  expect((await upload({})).status).toBe(200);
+  await service.run(
+    { ...owner, accessToken: "browser" },
+    (ctx) => db.transaction(() => commitEpoch(ctx, "next-main")),
+    { existingOnly: true },
+  );
+  expect((await upload({})).status).toBe(403);
+  expect((await upload({ sessionId: "next-main" })).status).toBe(403);
+});
+
+test("avatar writes reject target fields, nonlocal files and malformed bytes without echo", async () => {
+  const {
+    session: { post, feed },
+    payload,
+  } = await avatarFixture();
+  const before = feed.snapshot();
+  const { path } = payload;
+  for (const patch of [
+    { botId: "cos" },
+    { slug: "pm" },
+    { slot: "done" },
+    { mime: "image/webp" },
+    { mime: "image/svg+xml" },
+    { data: "bm90LXBuZw==" },
+    { data: ` ${png}` },
+    { data: png.slice(0, -1) },
+    { data: `${png.slice(0, -3)}h==` },
+    { data: Buffer.alloc(AVATAR_MAX_BYTES + 1).toString("base64") },
+    ...[
+      path.replace("cos", "pm"),
+      path.replace(/deliverables\/[^/]+/, `deliverables/${crypto.randomUUID()}`),
+      `/workspace/${path}`,
+      ...[".a.png", "../a.png", "b/a.png", "b\\a.png", "a.svg"].map((name) =>
+        path.replace("头像.png", name),
+      ),
+    ].map((path) => ({ path })),
+  ]) {
+    const response = await post("avatar-set", { ...payload, ...patch }, crypto.randomUUID());
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: "invalid_request" });
+  }
+  for (const invalid of [{ slug: "pm" }, { slot: "done" }, { path }, { data: png }])
+    expect((await post("avatar-reset", invalid, crypto.randomUUID())).status).toBe(400);
+  expect(feed.snapshot()).toEqual(before);
+});
+
+test("avatar mutation rolls back with a failed receipt, then commits once", async () => {
+  const {
+    session: { db, post, feed },
+    payload,
+  } = await avatarFixture();
+  const key = crypto.randomUUID();
+  const before = feed.snapshot();
+  const set = () => post("avatar-set", payload, key);
+  db.$client.exec(`CREATE TEMP TRIGGER reject_avatar_ack BEFORE INSERT ON hook_deliveries
+    WHEN NEW.delivery_key GLOB 'cli:*' BEGIN SELECT RAISE(ABORT, 'receipt write failed'); END`);
+  expect((await set()).status).toBe(503);
+  expect(feed.snapshot()).toEqual(before);
+  db.$client.exec("DROP TRIGGER reject_avatar_ack");
+  expect((await set()).status).toBe(200);
+  expect(feed.snapshot().cursor).toBe(before.cursor + 1);
+});
+
+test("avatar callbacks bound declared and streamed JSON before execution verification", async () => {
+  const { app } = await fixture();
+  const size = 7 * 1024 * 1024;
+  const raw = JSON.stringify({ deliveryKey: "upload", payload: {} }).padEnd(size);
+  const send = (body: BodyInit, length?: string) =>
+    app.request("/api/internal/cli/avatar-reset", {
+      method: "POST",
+      headers: {
+        authorization: "invalid",
+        "content-type": "application/json",
+        ...(length && { "content-length": length }),
+      },
+      body,
+    });
+  expect((await send(raw)).status).toBe(401);
+  expect((await send(raw, String(size + 1))).status).toBe(400);
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(raw));
+      controller.enqueue(new Uint8Array([32]));
+      controller.close();
+    },
+  });
+  expect((await send(stream)).status).toBe(400);
 });
 
 test("search authorization excludes hooks, memory passes and retired main turns, including retries", async () => {
@@ -395,6 +612,7 @@ test("automation turns are restricted before dispatch to every CLI domain, inclu
     .run();
   const forbidden: [string, object][] = [
     ["preferences-set", { theme: "dark" }],
+    ["avatar-reset", {}],
     ["spawn", { task: "Delegate" }],
     ["work", { slug: "app", title: "App", targetType: "port", targetRef: "3000" }],
     ["loop-create", { title: "Another", trigger: { kind: "webhook" } }],
@@ -477,6 +695,7 @@ test("one worker report wakes its owner exactly once, even if the acknowledgemen
   for (const action of searches)
     expect((await post(action, { query: "review" }, key, worker)).status).toBe(403);
   expect((await post("bot-list", {}, key, worker)).status).toBe(403);
+  expect((await post("avatar-reset", {}, key, worker)).status).toBe(403);
   expect((await post("say", { text: "Private report" }, key, worker)).status).toBe(403);
   expect((await post("wake", report, key, worker)).status).toBe(200);
   expect((await post("wake", report, key, worker)).status).toBe(200);

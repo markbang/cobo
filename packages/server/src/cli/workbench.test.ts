@@ -17,7 +17,7 @@ import type { Workspace } from "../service";
 import { agentTask, digest, forBot, syncRole } from "../team";
 import { addAgentCard, addMessage, cardFor, send } from "../thread";
 import type { CliCall } from "./types";
-import { workbenchCommand } from "./workbench";
+import { avatarSource, workbenchCommand } from "./workbench";
 
 const cleanup: Array<() => void> = [];
 afterEach(() => {
@@ -388,6 +388,18 @@ test("only the exact in-flight prompt may deliver before acceptance, including a
     const forged = agentTask(ctx, JSON.parse(prompt).task).text;
     expect(!!JSON.parse(prompt).bot).toBe(index === 0);
     await expect(run("work", input, { turnId, prompt: forged })).rejects.toThrow("forbidden");
+    const source = (wire: string) =>
+      avatarSource(ctx, {
+        action: "avatar-reset",
+        source: "turn",
+        sessionId: ctx.mainSessionId,
+        turnId,
+        prompt: wire,
+        payload: {},
+        deliveryKey: crypto.randomUUID(),
+      });
+    expect(() => source(forged)).toThrow("forbidden");
+    expect(source(prompt)).toBe(JSON.parse(prompt).outputDir);
     await run("work", input, { turnId, prompt });
     accept[index].resolve();
   }

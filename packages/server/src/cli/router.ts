@@ -5,15 +5,16 @@ import { noteAgentAction } from "../agent-submissions";
 import { readAgentExecution } from "../auth/agent-execution";
 import { hookDeliveries } from "../db";
 import { bindReceipt, deliveryId } from "../delivery";
-import { body, fail } from "../errors";
+import { body, fail, parse } from "../errors";
 import { reportRoute } from "../handoffs";
 import type { Environment, Service, Workspace } from "../service";
 import { botForSession, forBot } from "../team";
 import { automationCommand, authorizeLoopTurn } from "./automation";
+import { avatarBody, avatarCommand, resetAvatarPayload, setAvatarPayload } from "./avatar";
 import { collaborationCommand, workerOwner } from "./collaboration";
 import { searchCommand } from "./search";
 import type { CliCall } from "./types";
-import { readBotEdit, workbenchCommand } from "./workbench";
+import { avatarSource, readBotEdit, workbenchCommand } from "./workbench";
 
 const commands = {
   say: workbenchCommand,
@@ -24,6 +25,8 @@ const commands = {
   "bot-list": workbenchCommand,
   "bot-create": workbenchCommand,
   "bot-update": workbenchCommand,
+  "avatar-set": avatarCommand,
+  "avatar-reset": avatarCommand,
   artifact: workbenchCommand,
   work: workbenchCommand,
   "artifact-list": workbenchCommand,
@@ -55,6 +58,9 @@ const envelope = z.strictObject({
   deliveryKey: z.string().max(256).regex(/^\S+$/),
   payload: z.record(z.string(), z.unknown()),
 });
+
+const setAvatar = envelope.extend({ payload: setAvatarPayload });
+const resetAvatar = envelope.extend({ payload: resetAvatarPayload });
 
 function authorized(ctx: Workspace, call: CliCall) {
   const { source, action, sessionId, turnId, deliveryKey, payload } = call;
@@ -121,10 +127,25 @@ async function deliver(workspace: Workspace, call: CliCall) {
   // A successful wake consumes the worker's grant to report. Only its exact ACK can be replayed.
   const ctx =
     existing && action === "wake" && source === "turn" ? workspace : authorized(workspace, call);
-  if (existing && action === "bot-update") readBotEdit(ctx, payload);
-  db.transaction(() => bindReceipt(ctx, "cli", identity, [action, payload]));
+  if (action === "bot-update") readBotEdit(ctx, payload);
+  const root = command === avatarCommand ? avatarSource(ctx, call) : undefined;
+  const claim = root ? [action, payload, call.prompt] : [action, payload];
+  db.transaction(() => bindReceipt(ctx, "cli", identity, claim));
   if (existing?.key === pending) fail("conflict");
   if (existing) return receipt.parse(JSON.parse(existing.key.slice(prefix.length)));
+  const save = (key: string) =>
+    db.insert(hookDeliveries).values({ userId, cohubSpaceId: space.id, deliveryKey: key }).run();
+  if (command === avatarCommand) {
+    const apply = await command(ctx, call, root!);
+    const result = { ok: true, botId: ctx.botId };
+    db.transaction(() => {
+      avatarSource(ctx, call);
+      apply();
+      save(prefix + JSON.stringify(result));
+    });
+    ctx.feed.publish();
+    return result;
+  }
   const read =
     action.endsWith("-list") ||
     action.endsWith("-get") ||
@@ -137,8 +158,6 @@ async function deliver(workspace: Workspace, call: CliCall) {
   // fence if the process stops between the domain commit and its acknowledgement.
   const chat = action === "say" || action === "card" || action === "work";
   const reservation = and(scope, eq(hookDeliveries.deliveryKey, pending));
-  const save = (key: string) =>
-    db.insert(hookDeliveries).values({ userId, cohubSpaceId: space.id, deliveryKey: key }).run();
   if (chat) save(pending);
   const result = await command(ctx, call).catch((error) => {
     if (chat) db.delete(hookDeliveries).where(reservation).run();
@@ -165,7 +184,10 @@ export async function cliCallback(
     fail("forbidden");
   if (new URL(req.url).search) fail("invalid_request");
   if (!req.headers.has("authorization")) fail("unauthorized");
-  const input = await body(req, envelope);
+  const input =
+    action === "avatar-set" || action === "avatar-reset"
+      ? parse(action === "avatar-set" ? setAvatar : resetAvatar, await avatarBody(req))
+      : await body(req, envelope);
   const execution = await readAgentExecution(service.db, req, env, { action, ...input });
   if (!execution) {
     // Read-only Memory passes are denied by the verifier, before command authorization.
