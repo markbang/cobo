@@ -1,7 +1,15 @@
-import type { DecisionCard, HookTriggerSpec, LoopRun, ThreadItem } from "@cobo/protocol";
+import type {
+  AvatarMime,
+  AvatarSlot,
+  DecisionCard,
+  HookTriggerSpec,
+  LoopRun,
+  ThreadItem,
+} from "@cobo/protocol";
 import { sql } from "drizzle-orm";
 import {
   type AnySQLiteColumn,
+  blob,
   check,
   foreignKey,
   index,
@@ -111,6 +119,34 @@ export const bots = sqliteTable(
 const botId = () => text("bot_id").notNull().default("cos");
 const botReference = (owner: AnySQLiteColumn, slug: AnySQLiteColumn) =>
   foreignKey({ columns: [owner, slug], foreignColumns: [bots.userId, bots.slug] });
+
+export const botAvatars = sqliteTable(
+  "bot_avatars",
+  {
+    userId: userId(),
+    botId: text("bot_id").notNull(),
+    slot: text("slot").$type<AvatarSlot>().notNull(),
+    id: text("id").notNull().unique(),
+    mime: text("mime").$type<AvatarMime>().notNull(),
+    bytes: blob("bytes", { mode: "buffer" }).$type<Uint8Array>().notNull(),
+  },
+  (t) => [
+    botReference(t.userId, t.botId).onDelete("cascade"),
+    primaryKey({ columns: [t.userId, t.botId, t.slot] }),
+    check(
+      "bot_avatars_slot",
+      sql`${t.slot} in ('still', 'idle', 'thinking', 'working', 'waiting', 'error')`,
+    ),
+    check(
+      "bot_avatars_mime",
+      sql`${t.mime} in ('image/png', 'image/apng', 'image/jpeg', 'image/webp', 'image/gif', 'video/webm', 'video/mp4')`,
+    ),
+    check(
+      "bot_avatars_size",
+      sql`typeof(${t.bytes}) = 'blob' and length(${t.bytes}) between 1 and 5242880`,
+    ),
+  ],
+);
 
 export const contextEpochs = sqliteTable(
   "context_epochs",
