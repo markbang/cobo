@@ -68,7 +68,7 @@ async function memory(
   text?: string,
   receipt?: Receipt,
 ) {
-  if (scope) ctx = forBot(ctx, scope);
+  if (scope && id) ctx = forBot(ctx, scope);
   if (receipt?.pending) {
     if (ctx.feed.integration === "agent") await refreshAgentMemory(ctx);
     else ctx.feed.setMemoryScope(scope, unwrap(await readMemory(ctx.space.files, scope)));
@@ -193,7 +193,13 @@ export function createApiRuntime(env: Environment = process.env) {
       async (ctx, c) => {
         const input = await body(c.req.raw, CreateBot);
         publicFields(input);
-        return acceptWrite(ctx, c.req.raw, input, (receipt) => createMember(ctx, input, receipt));
+        return acceptWrite(
+          ctx,
+          c.req.raw,
+          input,
+          () => ctx,
+          (workspace, receipt) => createMember(workspace, input, receipt),
+        );
       },
       { keyed: true },
     ),
@@ -215,31 +221,41 @@ export function createApiRuntime(env: Environment = process.env) {
     product(async (ctx, c) => {
       const input = await body(c.req.raw, rawMessage);
       const { text, botId = "cos" } = parse(SendMessage, input);
-      ctx = forBot(ctx, botId);
-      return acceptWrite(ctx, c.req.raw, { text, botId }, async (receipt) => {
-        if (
-          botId === "cos" &&
-          auth.mode === "dev" &&
-          ctx.space.files instanceof MemoryFiles &&
-          (input.text === "交付物" || input.text === "Deliverables")
-        ) {
-          ctx.db.transaction(() => {
-            const item = addMessage(ctx, "user", [{ type: "markdown", text }]);
-            receipt?.message(item.id);
-          });
-          await demoArtifacts(ctx, readViewer(ctx.db, ctx.userId).preferences.locale);
-          return ctx.feed.snapshot();
-        }
-        return submit(ctx, text, receipt);
-      });
+      return acceptWrite(
+        ctx,
+        c.req.raw,
+        { text, botId },
+        () => forBot(ctx, botId),
+        async (bot, receipt) => {
+          if (
+            botId === "cos" &&
+            auth.mode === "dev" &&
+            bot.space.files instanceof MemoryFiles &&
+            (input.text === "交付物" || input.text === "Deliverables")
+          ) {
+            bot.db.transaction(() => {
+              const item = addMessage(bot, "user", [{ type: "markdown", text }]);
+              receipt?.message(item.id);
+            });
+            await demoArtifacts(bot, readViewer(bot.db, bot.userId).preferences.locale);
+            return bot.feed.snapshot();
+          }
+          return submit(bot, text, receipt);
+        },
+      );
     }, keyed),
   );
   app.post(
     "/interactions",
     product(async (ctx, c) => {
       const action = await body(c.req.raw, InteractionAction);
-      const bot = owner(ctx, messages, action.messageId);
-      return acceptWrite(bot, c.req.raw, action, (receipt) => submit(bot, action, receipt));
+      return acceptWrite(
+        ctx,
+        c.req.raw,
+        action,
+        () => owner(ctx, messages, action.messageId),
+        (bot, receipt) => submit(bot, action, receipt),
+      );
     }, keyed),
   );
   app.patch(
@@ -312,8 +328,12 @@ export function createApiRuntime(env: Environment = process.env) {
         async (ctx, c) => {
           const input = await body(c.req.raw, SaveMemory);
           const botId = scope(c);
-          return acceptWrite(ctx, c.req.raw, input, (receipt) =>
-            memory(ctx, botId, undefined, input.text, receipt),
+          return acceptWrite(
+            ctx,
+            c.req.raw,
+            input,
+            () => (botId ? forBot(ctx, botId) : ctx),
+            (bot, receipt) => memory(bot, botId, undefined, input.text, receipt),
           );
         },
         { ...memoryOptions, keyed: true },
@@ -346,24 +366,35 @@ export function createApiRuntime(env: Environment = process.env) {
     product(async (ctx, c) => {
       const input = await body(c.req.raw, CreateLoop);
       publicFields({ title: input.title });
-      const bot = forBot(ctx, input.botId ?? "cos");
-      return acceptWrite(bot, c.req.raw, { ...input, botId: bot.botId }, async (receipt) => {
-        if (receipt?.pending && input.trigger.kind === "schedule") fail("unavailable");
-        await createLoop(await prepareMain(bot, false), input, receipt);
-        return ctx.feed.publish();
-      });
+      const botId = input.botId ?? "cos";
+      return acceptWrite(
+        ctx,
+        c.req.raw,
+        { ...input, botId },
+        () => forBot(ctx, botId),
+        async (bot, receipt) => {
+          if (receipt?.pending && input.trigger.kind === "schedule") fail("unavailable");
+          await createLoop(await prepareMain(bot, false), input, receipt);
+          return ctx.feed.publish();
+        },
+      );
     }, keyed),
   );
   app.post(
     "/loops/:id/run",
     product(async (ctx, c) => {
       const loopId = id(c);
-      const bot = owner(ctx, loops, loopId);
       if (c.req.header("idempotency-key") && c.req.raw.body) fail("invalid_request");
-      return acceptWrite(bot, c.req.raw, null, async (receipt) => {
-        if (receipt?.pending) fail("unavailable");
-        return runLoop(await prepareMain(bot, false), loopId, undefined, receipt);
-      });
+      return acceptWrite(
+        ctx,
+        c.req.raw,
+        null,
+        () => owner(ctx, loops, loopId),
+        async (bot, receipt) => {
+          if (receipt?.pending) fail("unavailable");
+          return runLoop(await prepareMain(bot, false), loopId, undefined, receipt);
+        },
+      );
     }, keyed),
   );
   app.post(

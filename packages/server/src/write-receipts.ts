@@ -28,24 +28,25 @@ export function acceptWrite(
   { db, userId, feed }: Workspace,
   req: Request,
   payload: unknown,
-  apply: (receipt?: Receipt) => WorkbenchSnapshot | Promise<WorkbenchSnapshot>,
+  resolve: () => Workspace,
+  apply: (target: Workspace, receipt?: Receipt) => WorkbenchSnapshot | Promise<WorkbenchSnapshot>,
 ) {
   const clientRequestId = req.headers.get("idempotency-key");
-  if (!clientRequestId) return apply();
-  const target = decodeURIComponent(new URL(req.url).pathname);
-  const fingerprint = deliveryId(req.method, [target, payload]);
+  if (!clientRequestId) return apply(resolve());
+  const path = decodeURIComponent(new URL(req.url).pathname);
+  const fingerprint = deliveryId(req.method, [path, payload]);
   const key = and(
     eq(writeReceipts.userId, userId),
     eq(writeReceipts.clientRequestId, clientRequestId),
   );
   const prior = db.select().from(writeReceipts).where(key).get();
-  if (prior) {
-    if (prior.fingerprint !== fingerprint) fail("conflict");
-    if (!prior.pendingId) return feed.snapshot();
-  }
+  if (prior && prior.fingerprint !== fingerprint) fail("conflict");
+  // Even an exact replay must still resolve to a resource the caller owns.
+  const target = resolve();
+  if (prior && !prior.pendingId) return feed.snapshot();
   const identity = { userId, clientRequestId, fingerprint };
   let reserved = prior?.pendingId;
-  return apply({
+  return apply(target, {
     pending: prior?.pendingId ?? undefined,
     message(messageId) {
       db.insert(writeReceipts)

@@ -4,7 +4,7 @@ import { initializeAgentMemory } from "./agent-memory";
 import { bots } from "./db";
 import { fail } from "./errors";
 import type { Workspace } from "./service";
-import { createBot, digest, forBot, refreshTeamMemory, syncRole } from "./team";
+import { createBot, digest, ensureTeam, forBot, refreshTeamMemory, syncRole } from "./team";
 import type { Receipt } from "./write-receipts";
 
 export async function createMember(ctx: Workspace, input: CreateBot, receipt?: Receipt) {
@@ -26,7 +26,10 @@ export async function createMember(ctx: Workspace, input: CreateBot, receipt?: R
     if (feed.integration === "agent") {
       await syncRole(forBot(ctx, input.slug));
       await initializeAgentMemory(ctx);
-    } else if (feed.integration === "full") await refreshTeamMemory(ctx);
+    } else if (feed.integration === "full") {
+      await ensureTeam(db, userId, space, true);
+      await refreshTeamMemory(ctx);
+    }
     receipt.complete();
     return feed.publish();
   }
