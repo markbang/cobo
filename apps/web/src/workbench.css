@@ -152,10 +152,10 @@ time {
     backdrop-filter: blur(5px);
     background: linear-gradient(
       var(--paper) env(safe-area-inset-top),
-      color-mix(in oklab, var(--paper) 64%, transparent) 48%,
+      color-mix(in oklab, var(--paper) 64%, transparent),
       transparent
     );
-    mask-image: linear-gradient(black env(safe-area-inset-top), rgb(0 0 0 / 82%) 50%, transparent);
+    mask-image: linear-gradient(black env(safe-area-inset-top), rgb(0 0 0 / 82%), transparent);
   }
 }
 .identity,
@@ -265,9 +265,9 @@ nav button {
   max-inline-size: 100%;
 }
 .banner span {
-  white-space: nowrap;
-  overflow: clip;
-  text-overflow: ellipsis;
+  max-block-size: 2lh;
+  overflow-y: auto;
+  text-align: start;
 }
 
 .entrance {

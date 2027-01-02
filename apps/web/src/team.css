@@ -246,6 +246,7 @@ dialog.team-menu {
     display: none;
   }
   .mast :is(.identity, .tools) {
+    pointer-events: auto;
     background: color-mix(in oklab, var(--paper) 90%, transparent);
     border-radius: 22px;
   }
