@@ -1,7 +1,8 @@
-import type { AvatarMedia, BotProfile } from "@cobo/protocol";
+import { AvatarSlot, type AvatarMedia, type AvatarSet, type BotProfile } from "@cobo/protocol";
 import { BotAvatar } from "@cobo/ui";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useCobo } from "./connection";
+import { claimPlayback, watchMedia } from "./member-avatar-media";
 import { statusAvatar } from "./team-model";
 import "./member-avatar.css";
 
@@ -10,18 +11,20 @@ type Props = {
   size: number;
 };
 
+const motionSlots = AvatarSlot.options.filter((slot) => slot !== "still");
+
 export function MemberAvatar({ bot, size }: Props) {
-  const current = statusAvatar(bot, size);
-  if (!bot.appearance?.still && !current) return <BotAvatar preset={bot.avatar} size={size} />;
-  return <Portrait key={bot.slug} bot={bot} size={size} current={current} />;
+  const viewer = useCobo()?.snapshot?.viewer.id;
+  const animated = size >= 40 && motionSlots.some((slot) => bot.appearance?.[slot]);
+  if (!bot.appearance?.still && !animated) return <BotAvatar preset={bot.avatar} size={size} />;
+  return <Portrait key={`${viewer}:${bot.slug}`} bot={bot} size={size} animated={animated} />;
 }
 
-function Portrait({ bot, size, current }: Props & { current?: AvatarMedia }) {
+function Portrait({ bot, size, animated }: Props & { animated: boolean }) {
   const ref = useRef<HTMLSpanElement>(null);
   const [intersecting, setIntersecting] = useState(false);
   const [mode, setMode] = useState<"hidden" | "still" | "motion">("hidden");
   const still = bot.appearance?.still;
-  const animated = !!current;
   useEffect(() => {
     const viewport = new IntersectionObserver((entries) => {
       setIntersecting(entries.at(-1)!.isIntersecting);
@@ -59,81 +62,90 @@ function Portrait({ bot, size, current }: Props & { current?: AvatarMedia }) {
   return (
     <span ref={ref} className="member-avatar" aria-hidden="true">
       <BotAvatar preset={bot.avatar} size={size} />
-      {still && <Layers media={still} size={size} hidden={mode === "hidden"} />}
-      {mode === "motion" && current && (
-        <Layers
-          key={bot.status === "error" || bot.status === "waiting" ? bot.status : "active"}
-          media={current}
-          size={size}
-        />
+      {mode !== "hidden" && still && (
+        <Layer key={still.id} media={still} size={size} selected visible retryOn={bot.status} />
+      )}
+      {mode === "motion" && animated && (
+        <Motion appearance={bot.appearance!} current={statusAvatar(bot, size)} size={size} />
       )}
     </span>
   );
 }
 
-function Layers({ media, size, hidden }: { media: AvatarMedia; size: number; hidden?: boolean }) {
-  const [shown, setShown] = useState<AvatarMedia>();
-  const previous = shown && shown.id !== media.id ? shown : undefined;
-  // Keep a decoded frame across quick switches, not for the duration of a slow request.
+function Motion({
+  appearance,
+  current,
+  size,
+}: {
+  appearance: AvatarSet;
+  current?: AvatarMedia;
+  size: number;
+}) {
+  const [shown, setShown] = useState<string>();
   useLayoutEffect(() => {
-    if (!previous) return;
-    const timeout = setTimeout(() => setShown(undefined), 300);
-    return () => clearTimeout(timeout);
-  }, [previous, media.id]);
-  const layers = previous ? [previous] : [];
-  if (!hidden || shown?.id === media.id) layers.push(media);
-  return layers.map((item) => (
-    <Layer key={item.id} media={item} size={size} retired={item === previous} show={setShown} />
-  ));
+    if (!current) setShown(undefined);
+  }, [current]);
+  return motionSlots.map((slot) => {
+    const media = appearance[slot];
+    return (
+      media && (
+        <Layer
+          key={`${slot}:${media.id}`}
+          media={media}
+          size={size}
+          selected={media === current}
+          visible={media.id === shown}
+          show={setShown}
+        />
+      )
+    );
+  });
 }
 
 function Layer({
   media: { id, mime },
   size,
-  retired,
+  selected,
+  visible,
+  retryOn,
   show,
 }: {
   media: AvatarMedia;
   size: number;
-  retired: boolean;
-  show: (media?: AvatarMedia) => void;
+  selected: boolean;
+  visible: boolean;
+  retryOn?: BotProfile["status"];
+  show?: (id?: string) => void;
 }) {
   const { api } = useCobo();
   const src = api.avatarUrl(id);
   const image = useRef<HTMLImageElement>(null);
   const video = useRef<HTMLVideoElement>(null);
-  const [state, setState] = useState<"loading" | "ready" | "failed">("loading");
-  const failed = state === "failed";
+  const [state, setState] = useState<"cold" | "loading" | "ready" | "failed">("cold");
+  const mounted = state === "loading" || state === "ready" || (state === "cold" && selected);
   useLayoutEffect(() => {
-    if (retired || failed) return;
-    const player = video.current;
-    const node = player ?? image.current!;
-    let active = true;
-    function fail() {
-      if (!active) return;
-      active = false;
-      setState("failed");
-      show();
-    }
-    const timeout = setTimeout(fail, 8000);
-    node.addEventListener("error", fail);
-    if (player) player.defaultMuted = true;
-    const ready = player ? player.play() : image.current!.decode();
-    ready.then(() => {
-      if (!active) return;
-      clearTimeout(timeout);
-      setState("ready");
-      show({ id, mime });
-    }, fail);
-    return () => {
-      active = false;
-      clearTimeout(timeout);
-      node.removeEventListener("error", fail);
-      player?.pause();
-    };
-  }, [id, mime, retired, failed, show]);
-  if (failed) return null;
-  const props = { src, width: size, height: size, "data-ready": state === "ready" };
+    if (!mounted) return;
+    setState("loading");
+    return watchMedia(video.current ?? image.current!, setState);
+  }, [mounted]);
+  useLayoutEffect(() => {
+    if (retryOn) setState((current) => (current === "failed" ? "cold" : current));
+  }, [retryOn]);
+  useLayoutEffect(() => {
+    if (state === "ready" && selected) show?.(id);
+    if (state !== "failed") return;
+    if (!selected) return setState("cold");
+    show?.(undefined);
+    const retry = () => setState("cold");
+    window.addEventListener("online", retry);
+    return () => window.removeEventListener("online", retry);
+  }, [state, selected, id, show]);
+  useLayoutEffect(() => {
+    if (mounted && selected && video.current)
+      return claimPlayback(video.current, () => setState("failed"));
+  }, [mounted, selected]);
+  if (!mounted) return null;
+  const props = { src, width: size, height: size, "data-ready": visible && state === "ready" };
   return mime.startsWith("video/") ? (
     <video {...props} ref={video} muted loop playsInline preload="auto" disablePictureInPicture />
   ) : (
