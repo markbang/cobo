@@ -5,7 +5,7 @@ import type {
   UpdateLoop,
   WorkbenchSnapshot,
 } from "@cobo/protocol";
-import { CoboError, createCoboClient } from "@cobo/sdk";
+import { CoboError, createCoboClient, type WriteKey } from "@cobo/sdk";
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { newer, translator, type Locale } from "./model";
 import { teamMembers } from "./team-model";
@@ -158,11 +158,13 @@ export function useConnection() {
       }
       return api.resetContext(botId, snapshot!.viewer.id);
     },
+    consent,
+    approved,
     sendMessage: (input: SendMessage) => api.sendMessage(input, consent()),
-    interact: (input: InteractionAction) => api.interact(input, consent()),
-    createLoop: (input: CreateLoop) => api.createLoop(input, consent()),
+    interact: (input: InteractionAction, key?: WriteKey) => api.interact(input, consent(), key),
+    createLoop: (input: CreateLoop, key?: WriteKey) => api.createLoop(input, consent(), key),
     updateLoop: (id: string, patch: UpdateLoop) => api.updateLoop(id, patch, consent()),
-    runLoop: (id: string) => api.runLoop(id, consent()),
+    runLoop: (id: string, key?: WriteKey) => api.runLoop(id, consent(), key),
     locale,
     setLanguage,
     snapshot,
@@ -190,6 +192,25 @@ export function useConnection() {
 
 export const Connection = createContext<ReturnType<typeof useConnection> | null>(null);
 export const useCobo = () => useContext(Connection)!;
+
+export function useWriteKey() {
+  const { snapshot } = useCobo();
+  const viewerId = snapshot!.viewer.id;
+  const retries = useRef(new Map<string, WriteKey>());
+  return {
+    keyFor(payload: unknown): WriteKey {
+      const fingerprint = JSON.stringify([viewerId, payload]);
+      const existing = retries.current.get(fingerprint);
+      if (existing) return existing;
+      const key = { clientRequestId: crypto.randomUUID(), viewerId };
+      retries.current.set(fingerprint, key);
+      return key;
+    },
+    clearKey() {
+      retries.current.clear();
+    },
+  };
+}
 
 export function actionError(cause: unknown, t: ReturnType<typeof translator>, agent = false) {
   if (cause instanceof Cancelled) return "";
