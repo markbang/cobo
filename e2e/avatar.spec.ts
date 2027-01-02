@@ -1,4 +1,4 @@
-import { writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import type { AvatarSlot, WorkbenchSnapshot } from "../packages/protocol/src";
@@ -31,18 +31,32 @@ async function close(page: Page) {
   await expect(panel(page)).toBeHidden();
 }
 
-async function upload(page: Page, slot: AvatarSlot, file: string) {
+const fixtures = {
+  "ready.png": "image/png",
+  "ponder.png": "image/png",
+  "peek.gif": "image/gif",
+  "orbit.webm": "video/webm",
+};
+
+async function upload(page: Page, slot: AvatarSlot, file: keyof typeof fixtures) {
   const field = input(page, slot);
   await expect(field).toBeEnabled();
+  // Chromium evicts the inspector response body for a disk-backed File PUT.
+  const buffer = await readFile(join(import.meta.dirname, "avatar", file));
+  const mimeType = fixtures[file];
   const [response] = await Promise.all([
     page.waitForResponse(new URL(`/api/bots/cos/avatar/${slot}`, page.url()).href),
-    field.setInputFiles(join(import.meta.dirname, "avatar", file)),
+    field.setInputFiles({ name: file, mimeType, buffer }),
   ]);
   expect(response.status()).toBe(200);
   const state: WorkbenchSnapshot = await response.json();
+  expect(response.request().method()).toBe("PUT");
+  expect(response.request().headers()["content-type"]).toBe(mimeType);
   expect(response.request().headers()["x-cobo-avatar-owner"]).toBe(state.viewer.id);
   expect(response.request().headers()["x-cobo-allow-agent"]).toBeUndefined();
-  return cos(state).appearance![slot]!.id;
+  const media = cos(state).appearance![slot]!;
+  expect(media.mime).toBe(mimeType);
+  return media.id;
 }
 
 async function shown(root: Locator, id: string) {
@@ -200,14 +214,19 @@ const review = {
   answer: "PM 已核对，库存 42 件。",
 };
 
-for (const width of [390, 1440]) {
+for (const [width, colorScheme] of [
+  [390, "light"],
+  [390, "dark"],
+  [1440, "light"],
+  [1440, "dark"],
+] as const) {
   const mobile = width === 390;
-  test.describe(`avatar at ${width}`, () => {
+  test.describe(`avatar at ${width} ${colorScheme}`, () => {
     test.use({
       viewport: { width, height: mobile ? 844 : 900 },
       isMobile: mobile,
       hasTouch: mobile,
-      colorScheme: mobile ? "dark" : "light",
+      colorScheme,
     });
     agentTest(
       "live handoff animates without blank frames or avatar layout shifts",
