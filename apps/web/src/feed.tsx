@@ -83,8 +83,7 @@ export function PanelScope({
 }
 
 function Notice({ item }: { item: NotificationItem }) {
-  const { t, locale } = useCobo();
-  const { api, run, busy, error } = useAction();
+  const { t, locale, changes, markRead } = useCobo();
   const quiet = item.delivery === "silent";
   const date = new Date(item.createdAt);
   return (
@@ -97,7 +96,7 @@ function Notice({ item }: { item: NotificationItem }) {
           {date.toLocaleString(locale, { dateStyle: "short", timeStyle: "short" })}
         </time>
         {item.readAt === null ? (
-          <Button disabled={busy} onClick={() => run(() => api.markRead(item.id))}>
+          <Button onClick={() => markRead(item)}>
             <Check size={15} aria-hidden="true" />
             {t("标为已读", "Mark read")}
           </Button>
@@ -105,7 +104,9 @@ function Notice({ item }: { item: NotificationItem }) {
           t("已读", "Read")
         )}
       </div>
-      {error}
+      {changes.get(`read:${item.id}`) === "failed" && item.readAt === null && (
+        <p role="alert">{t("未能标为已读。", "Couldn’t mark as read.")}</p>
+      )}
     </article>
   );
 }
@@ -189,10 +190,10 @@ export function ResetContext() {
 }
 
 export function Settings() {
-  const { snapshot, t, botId, agentAllowed, revokeAgent } = useCobo();
+  const { snapshot, t, botId, agentAllowed, revokeAgent, changePreference, changes } = useCobo();
   const { api, run, busy, error } = useAction();
   const { displayName, preferences } = snapshot!.viewer;
-  const change = (patch: Partial<Preferences>) => run(() => api.updatePreferences(patch));
+  const failed = Object.keys(preferences).some((field) => changes.get(field) === "failed");
   return (
     <>
       <h2>{displayName}</h2>
@@ -201,7 +202,9 @@ export function Settings() {
         <select
           value={preferences.locale}
           disabled={busy}
-          onChange={(event) => change({ locale: event.target.value as Preferences["locale"] })}
+          onChange={(event) =>
+            changePreference("locale", event.target.value as Preferences["locale"])
+          }
         >
           <option value="zh-CN" lang="zh-CN">
             简体中文
@@ -216,7 +219,9 @@ export function Settings() {
         <select
           value={preferences.theme}
           disabled={busy}
-          onChange={(event) => change({ theme: event.target.value as Preferences["theme"] })}
+          onChange={(event) =>
+            changePreference("theme", event.target.value as Preferences["theme"])
+          }
         >
           <option value="system">{t("跟随系统", "System")}</option>
           <option value="light">{t("浅色", "Light")}</option>
@@ -240,10 +245,11 @@ export function Settings() {
             label={t("显示提醒横幅", "Show banners")}
             checked={preferences.notifications}
             disabled={busy}
-            onCheckedChange={(notifications) => change({ notifications })}
+            onCheckedChange={(notifications) => changePreference("notifications", notifications)}
           />
         </div>
       )}
+      {failed && <p role="alert">{t("未能保存设置。", "Couldn’t save settings.")}</p>}
       {error}
       <Button tone="soft" disabled={busy} onClick={() => run(() => api.logout())}>
         <LogOut size={16} />
