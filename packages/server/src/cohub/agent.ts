@@ -112,10 +112,17 @@ export async function prepareAgent(
   allowFollowup = false,
 ) {
   const target = space.session(sessionId);
-  const { session } = await getMainSession(space, user, sessionId);
+  // A message needs both reads even for a busy session. Drain both before any setup or rotation.
+  const [main, mounts] = await Promise.allSettled([
+    getMainSession(space, user, sessionId),
+    allowFollowup ? mounted(space, modSpaceId) : undefined,
+  ]);
+  if (mounts.status === "rejected") throw mounts.reason;
+  if (main.status === "rejected") throw main.reason;
+  const { session } = main.value;
   verifyMain(session, space, user, sessionId);
   if (session.activeTurn && !allowFollowup) fail("conflict");
-  let mount = await mounted(space, modSpaceId);
+  let mount = allowFollowup ? mounts.value : await mounted(space, modSpaceId);
   const identity = () =>
     typeof mount?.id === "string" &&
     mount.id.trim() &&

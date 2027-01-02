@@ -75,7 +75,9 @@ function visible(state: MemoryState, scope: Scope) {
   }));
 }
 
-async function load(ctx: Workspace, initialize: boolean): Promise<void> {
+type VerifyRole = (ctx: Workspace) => Promise<{ repaired: boolean }>;
+
+async function load(ctx: Workspace, initialize: boolean, verifyRole?: VerifyRole): Promise<void> {
   const ids = scopes(ctx);
   const entries: MemoryEntry[] = [];
   const tombstones = new Map<Scope, string[]>();
@@ -86,8 +88,10 @@ async function load(ctx: Workspace, initialize: boolean): Promise<void> {
     return visible(state, scope);
   }
   for (let i = 0; i < ids.length; i += 4) {
-    const groups = await Promise.all(
-      ids.slice(i, i + 4).map(async (scope) => {
+    // Start in the same SDK batch, inside the memory queue. Don't publish on a role failure.
+    const [role, ...groups] = await Promise.allSettled([
+      i === 0 ? verifyRole?.(ctx) : undefined,
+      ...ids.slice(i, i + 4).map(async (scope) => {
         const path = pathFor(scope);
         const { files } = ctx.space;
         if (initialize) {
@@ -103,8 +107,14 @@ async function load(ctx: Workspace, initialize: boolean): Promise<void> {
         const file = await files.read(path);
         return project(file?.content ?? null, scope);
       }),
-    );
-    entries.push(...groups.flat());
+    ] as const);
+    if (role.status === "rejected") throw role.reason;
+    for (const group of groups) {
+      if (group.status === "rejected") throw group.reason;
+      entries.push(...group.value);
+    }
+    // A repair or MVCC retry may have raced an external memory edit.
+    if (role.value?.repaired) return load(ctx, false);
   }
   forgotten.set(ctx.feed, tombstones);
   ctx.feed.setMemory(
@@ -131,8 +141,8 @@ export function initializeAgentMemory(ctx: Workspace): Promise<void> {
   return ordered(ctx.feed, () => load(ctx, true));
 }
 
-export function refreshAgentMemory(ctx: Workspace): Promise<void> {
-  return ordered(ctx.feed, () => load(ctx, false));
+export function refreshAgentMemory(ctx: Workspace, verifyRole?: VerifyRole): Promise<void> {
+  return ordered(ctx.feed, () => load(ctx, false, verifyRole));
 }
 
 export function changeAgentMemory(
