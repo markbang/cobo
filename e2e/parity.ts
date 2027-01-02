@@ -63,13 +63,18 @@ function checkLiveRows(dir: string, script: Step[], prompts: PromptTrace[]) {
   }
 }
 
-export function agentTest(title: string, script: Step[], check: (agent: Agent) => Promise<void>) {
+export function agentTest(
+  title: string,
+  script: Step[],
+  check: (agent: Agent) => Promise<void>,
+  checkReplay?: (frames: WorkbenchSnapshot[]) => void,
+) {
   test(title, async ({ page }) => {
     const dir = await mkdtemp(join(tmpdir(), "cobo-natural-"));
     const workspace = join(dir, "space");
     await mkdir(workspace);
     const session = { name: "fixture", value: crypto.randomUUID(), httpOnly: true };
-    const cookie = script.some((step) => step.file || step.work)
+    const cookie = script.some((step) => step.file || step.work || step.avatars)
       ? `${session.name}=${session.value}`
       : undefined;
     const server = spawn(
@@ -193,7 +198,9 @@ export function agentTest(title: string, script: Step[], check: (agent: Agent) =
       const final = await snapshot();
       let cursor = initial.cursor;
       const accepted: string[] = [];
+      const replay: WorkbenchSnapshot[] = [];
       for await (const frame of client.watch(initial, AbortSignal.timeout(5000))) {
+        if (checkReplay) replay.push(frame);
         expect(frame.cursor).toBe(++cursor);
         const users = frame.thread.filter((item) => item.role === "user");
         if (users.length > accepted.length) {
@@ -228,6 +235,7 @@ export function agentTest(title: string, script: Step[], check: (agent: Agent) =
         if (cursor >= final.cursor) break;
       }
       expect(cursor).toBe(final.cursor);
+      checkReplay?.(replay);
       expect(accepted).toEqual(
         final.thread.filter((item) => item.role === "user").map((item) => item.id),
       );
