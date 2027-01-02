@@ -1,9 +1,10 @@
 import type { BotHandoff } from "@cobo/protocol";
-import { BotAvatar, Button } from "@cobo/ui";
+import { Button } from "@cobo/ui";
 import { ArrowRight, ChevronDown, Paperclip } from "lucide-react";
 import { useContext, useId, useLayoutEffect, useState } from "react";
 import { Artifact, PreviewResized } from "./artifact";
 import { useCobo } from "./connection";
+import { MemberAvatar } from "./member-avatar";
 import { InlineText } from "./prose";
 import { reportedFiles } from "./team-model";
 import "./handoff.css";
@@ -38,10 +39,10 @@ export function Handoff({ job }: { job: BotHandoff }) {
         onClick={() => setOpen(!open)}
       >
         <span className="handoff-path">
-          <BotAvatar preset={from.avatar} size={24} />
+          <MemberAvatar bot={from} size={24} />
           <strong>{from.name}</strong>
           <ArrowRight size={15} />
-          <BotAvatar preset={to.avatar} size={24} />
+          <MemberAvatar bot={to} size={24} />
           <strong>{to.name}</strong>
           <span className="handoff-state" data-state={job.status}>
             {!!job.artifactIds.length && <Paperclip size={14} />}

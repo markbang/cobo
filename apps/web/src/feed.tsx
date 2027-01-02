@@ -4,6 +4,7 @@ import { Bell, Check, LogOut, Users } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { useAction, useCobo } from "./connection";
 import { Decision } from "./interactions";
+import { MemberAvatar } from "./member-avatar";
 import { isResetBlocked } from "./team-model";
 import "./panels.css";
 
@@ -13,7 +14,7 @@ export function Owner({ botId = "cos", only = false }: { botId?: string; only?: 
   const name = bot?.name ?? (botId === "cos" ? "CoS" : botId);
   return (
     <span className="panel-owner">
-      <BotAvatar preset={bot?.avatar ?? "cos"} size={24} />
+      {bot ? <MemberAvatar bot={bot} size={24} /> : <BotAvatar preset="cos" size={24} />}
       <bdi title={name}>{name}</bdi>
       {only && <span>{t("专属", "only")}</span>}
     </span>

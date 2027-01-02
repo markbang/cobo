@@ -1,5 +1,5 @@
 import type { ThreadItem } from "@cobo/protocol";
-import { BotAvatar, Button } from "@cobo/ui";
+import { Button } from "@cobo/ui";
 import { ArrowDown, ArrowUp, ArrowUpRight, Undo2 } from "lucide-react";
 import { Fragment, useCallback, useLayoutEffect, useRef, useState } from "react";
 import { PreviewResized } from "./artifact";
@@ -7,6 +7,7 @@ import { actionError, useAction, useCobo } from "./connection";
 import { conversationRows, timeLabel } from "./conversation-model";
 import { Handoff } from "./handoff";
 import { Interaction } from "./interactions";
+import { MemberAvatar } from "./member-avatar";
 import { Outbox, type Outgoing } from "./outbox";
 import { InlineText, Prose } from "./prose";
 import type { Member } from "./team-model";
@@ -321,7 +322,7 @@ export function Conversation({ bot }: { bot: Member }) {
       {empty ? (
         <div className="opening">
           <div className="welcome">
-            <BotAvatar preset={bot.avatar} size={56} />
+            <MemberAvatar bot={bot} size={56} />
             <h2>{bot.role}</h2>
           </div>
           {!!bot.starters.length && (
