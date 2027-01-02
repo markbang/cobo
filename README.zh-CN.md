@@ -41,6 +41,7 @@ COBO_AUTH_MODE=dev bun run dev
 
 - 桌面端从侧栏选成员，手机端点当前成员名旁的箭头。「交付物」和「盯办」默认显示当前成员，可切到「全部」。「动态」始终显示全队事项，并标明归属。
 - 编辑当前成员，或点「新建成员」。选头像，填写名称、固定标识（如 `editor`）、一句话角色、工作指令和反职责。比如让编辑精简文稿，但不对外发布。标识在团队内唯一，创建后不可改；限 2–32 位小写字母、数字和短横线，以字母开头，不能以短横线结尾。
+- 你可以在成员资料中自定义每位成员的头像，未配置时沿用内置预设。`still` 只接受单张静态图；`idle`（含 `done`）、`thinking`、`working`、`waiting` 和 `error` 可用静态图、动图或循环短视频。对应状态未配置、加载失败或开启减弱动态效果时，优先显示 `still`，不可用则显示预设。
 - 在「记忆」里选择「共享」或当前成员「专属」，添加、编辑或忘记一条记忆。试着把常用时区存为共享，把验收清单格式存为 PM 专属，再切到 CoS 对照。
 
 ### 更多示例
@@ -135,7 +136,7 @@ cobo inbox
 cobo preferences set '{"locale":"zh-CN","theme":"system","notifications":true}'
 cobo bot list
 cobo bot create '{"slug":"editor","name":"编辑","role":"文字编辑","instructions":"精简文稿。","antiJobs":"不对外发布，审批交给 CoS。","avatar":"mint"}'
-cobo bot update editor '{"avatar":"indigo"}'
+cobo bot update '<own-slug>' '{"avatar":"indigo"}'
 cobo memory list --scope shared
 cobo memory search '时区' --scope shared
 cobo history search '安卓' --bot pm --context 2
@@ -144,6 +145,7 @@ cobo notify '请审阅草稿' --delivery silent
 cobo notification list
 ```
 
+- **头像**：成员只能改自己的头像，包括 `cobo bot update` 中的预设。`cobo avatar set <slot> <path>` 和 `cobo avatar reset [slot]` 仅限该成员 Agent 主会话中正在执行的工作台轮次。文件须为本轮 `outputDir` 直属的普通文件，如 `'<outputDir>/portrait.png'`。重置时省略槽位即恢复内置预设。须核对退出码为 0、`ok:true` 且 `botId` 与调用成员一致。
 - [交互卡](./packages/cobo-cli/platform-mod/.agents/skills/cobo-decision/SKILL.md)必填 Markdown `fallback`。`decision`、`comparison`、`multi` 和 `brief` 进入待拍板列表；`options` 仅提供快捷回复。用 `cobo preferences get` 查看设置，`cobo notification read <id>` 标记提醒已读。
 - [作品](./packages/cobo-cli/platform-mod/.agents/skills/cobo-work/SKILL.md)：`cobo work countdown --file '<outputDir>/timer.html' --title '倒计时' --visibility space`。将 `<outputDir>` 替换为当前轮次的工作区相对目录。目标三选一：新文件、内含构建好的 `index.html` 的 `--dir '<outputDir>/site'`，或运行中的专用应用（`--port 3000` 或 `--port 5173`）。可加 `--subtitle '点击开始或暂停'`、`--hide-header`。新建时选用 `--visibility space`，只有明确要求公开分享时才用 `--visibility public`。更新同一作品时复用 slug，省略可见性则保留原权限。退出码为 0 且返回 `messageId`、`blockId`、`workId` 才表示已发卡。交接时用标题概述，不当附件回报。需要引用作品时，将返回的标识填入 `[倒计时](/w/<workId>)`。
 - [私有附件](./packages/cobo-cli/platform-mod/.agents/skills/cobo-delivery/SKILL.md)：v3 在当前轮次的 `outputDir` 下逐个核验直接写入的新文件，只用 `cobo artifact '<outputDir>/试用版 1.2.apk'` 登记（替换为实际工作区相对路径）。退出码须为 0 且返回 `artifactId`。不得改用公开上传或让用户执行命令取件。每件最多 **128 MiB**，支持 APK、ZIP、tar.gz、桌面安装包、Office 文档、图片和 UTF-8 文本等。预览或下载会在发送首字节前重验 SHA-256。原地复核仅适用于符合条件的旧版失败记录，不适用于 v3 私密轮次。
@@ -160,8 +162,10 @@ cobo notification list
 仅 Agent 开放 `POST /api/internal/cli/:action`，使用平台短期 `COHUB_EXECUTION_TOKEN`，不使用浏览器或宿主凭据，也不依赖本地签名密钥。服务端向 Cohub 核实真实用户、比对已就绪的工作区绑定；轮次回调核验所属会话和活跃轮次，钩子另验来源与事件绑定。回调不能新建或初始化工作区，记忆会话不能使用 CLI。
 
 1. **每次切换前**，暂停盯办和外部发送端，停止接收新任务，等在途对话、交接、worker、记忆整理和回调全部结束。停掉单进程，对 SQLite 做包含 WAL 状态的一致性备份。保留原域名、Logto 应用、密钥和本地 `COBO_DB_PATH`（默认 `cobo-direct.sqlite`，不用 NFS 或 `full` 库）。
-2. **从 `direct` 或旧 Agent 原址升级**：先发布兼容 v2/v3 的 Save，核对挂载文件和托管的 `SYSTEM.md` 与发布版本一致，再启动新服务。启动时自动迁移，包括 `0003`（旧版请求摘要）、[`0004_workers`](./packages/server/src/db/migrations/0004_workers.sql)、[`0005_artifact_size`](./packages/server/src/db/migrations/0005_artifact_size.sql)（文件字节数，可空）、`0006_message_work`、`0007_context_epochs` 和 `0008_history_index`。为历史消息建索引预留时间和磁盘空间。[`0009_write_receipts`](./packages/server/src/db/migrations/0009_write_receipts.sql) 仅新增回执表和索引，不改写历史消息。重新打开工作台可继续初始化，复用已有绑定，只补缺失项。
-3. **在途工作未排空，不得回滚。** 完成第 1 步后，在**同一份最新数据库**上先恢复上一版服务（`8a29142`），再恢复配套旧 Mod。保留回执，旧服务会忽略它们，不能据此去重。不要跨版本重发待确认请求。
+2. **从 `direct` 或旧 Agent 原址升级**：先发布兼容 v2/v3 的 Save，核对挂载文件和托管的 `SYSTEM.md` 与发布版本一致，再启动新服务。启动时自动迁移，包括 `0003`（旧版请求摘要）、[`0004_workers`](./packages/server/src/db/migrations/0004_workers.sql)、[`0005_artifact_size`](./packages/server/src/db/migrations/0005_artifact_size.sql)（文件字节数，可空）、`0006_message_work`、`0007_context_epochs` 和 `0008_history_index`。为历史消息建索引预留时间和磁盘空间。[`0009_write_receipts`](./packages/server/src/db/migrations/0009_write_receipts.sql) 仅新增回执表和索引，不改写历史消息。[`0010_bot_avatars`](./packages/server/src/db/migrations/0010_bot_avatars.sql) 按用户、成员和槽位单独存放媒体，不改原预设。重新打开工作台可继续初始化，复用已有绑定，只补缺失项。
+3. **在途工作未排空，不得回滚。** 完成第 1 步后，在**同一份最新数据库**上先恢复上一版服务（`abd1fe8`），再恢复配套旧 Mod。完整保留 `bot_avatars` 表，旧服务只显示预设，重新升级后再读取自定义媒体。
+
+   **仅适用于回退到更早的 `8a29142`**：保留回执，该版服务会忽略它们，不能据此去重。不要跨版本重发待确认请求。
 
    **仅适用于回退到更早的 `83f6609`**：该版本初始化时会把跨轮换的在途交接和已回报但仍等原主会话处理的 worker 标为 `failed`。保留新增表、索引、触发器、绑定和工作区文件。换新前的卡片和附件仍可见，[重新升级](./docs/session-context.md#upgrade-and-rollback)后才能答复旧卡、打开旧附件。
 
@@ -269,6 +273,8 @@ COBO_ORIGIN=https://cobo.example.org bun packages/cobo-cli/build-mod.ts "$stage"
 ## 数据分工与仓库结构
 
 - **浏览器**通过 `@cobo/sdk` 只访问 Cobo 同源的 `/api/*`。全队共用一份工作台快照和一条 SSE 事件流，不下发平台绑定和交接私有背景。服务端根据所有者、原消息和卡片路由答复，不看当前打开的对话。
+- **头像**：`BotProfile.avatar` 仍为预设。可选的 `BotProfile.appearance`（`AvatarSet`）只将已配置的 `AvatarSlot` 映射到 `AvatarMedia`（`{id, mime}`），不含原始字节、路径或 URL。`avatarUrl(id)` 指向仅限已登录所有者访问的 `GET /api/avatars/:id`（支持字节范围请求，启用严格 CSP、同源 CORP、`nosniff` 和 `private, no-store`）。替换或清除后原标识失效。
+- **头像写入**：`setAvatar(slug, slot, file, viewerId)` 通过 `PUT /api/bots/:slug/avatar/:slot` 发送原始 `Blob`。`resetAvatar(slug, viewerId, slot?)` 使用 `DELETE /api/bots/:slug/avatar[/:slot]`。两者均发送与登录用户匹配的 `X-Cobo-Avatar-Owner`，返回 `WorkbenchSnapshot`。服务端核对声明的 `AvatarMime` 与文件内容。**单文件上限 5 MiB**（`AVATAR_MAX_BYTES`）。图片限 PNG、APNG、JPEG、WebP 或 GIF；视频限 WebM 或 MP4，不超过 10 秒且不含音轨。
 - **SQLite**（Drizzle + `bun:sqlite`）：持久化整个目录，包含 WAL 相关文件。库中保存经 AES-GCM 加密的 Logto 会话、用户、成员资料与绑定、消息、决策、通知、盯办、交付物引用、交接记录和回调去重记录。浏览器只通过 HttpOnly Cookie 持有会话 ID。
 - **SpaceFS**：每位用户一个私有工作区。Agent 记忆使用上文的 `cobo.json`。成员资料同步到各自的 `bots/<slug>/ROLE.md`，需要跨轮跟进的项目记录在同目录的 `STATE.md`。`full` 模式下，根目录 `AGENTS.md` 和 `memory/entries.json` 共享，各成员在 `bots/<slug>/` 下按需使用自己的 `AGENTS.md`、`memory/entries.json`、`goals/` 和 `deliverables/`。旧版根目录 `goals/` 和 `deliverables/` 归 CoS。记忆盯办覆盖共享和本成员专属记忆，交付物盯办只看本成员。服务端检查文件版本并在冲突时重试；`full` 的沙箱 CLI 使用 `flock` 加锁并原子替换文件。
 
