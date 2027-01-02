@@ -272,7 +272,9 @@ export function Team({ bot, children }: { bot: Member; children: ReactNode }) {
               </button>
             </h1>
             <span role="status" className={`status ${bot.status}`}>
-              {statusLabel(bot, locale)}
+              <span data-width-label={statusLabel({ ...bot, status: "waiting" }, locale)}>
+                {statusLabel(bot, locale)}
+              </span>
             </span>
           </div>
           {profile && (

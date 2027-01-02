@@ -322,6 +322,13 @@ dialog.team-menu {
     margin-inline-start: 50px;
     pointer-events: none;
   }
+  .current .status [data-width-label]::after {
+    content: attr(data-width-label);
+    display: block;
+    block-size: 0;
+    overflow: clip;
+    visibility: hidden;
+  }
   .current button {
     inline-size: 100%;
   }
