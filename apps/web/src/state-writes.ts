@@ -1,5 +1,6 @@
 import type { Preferences, WorkbenchSnapshot } from "@cobo/protocol";
 import { CoboError } from "@cobo/sdk";
+import { newer } from "./model";
 
 export function unauthorized(error: unknown) {
   return error instanceof CoboError && (error.status === 401 || error.code === "unauthorized");
@@ -43,19 +44,64 @@ export function optimistic(confirmed: WorkbenchSnapshot, changes: Changes) {
   return snapshot;
 }
 
+type Intent = { change: Change; status: "queued" | "sent" | "failed" };
+
+function settled(change: Change, before: WorkbenchSnapshot, after: WorkbenchSnapshot) {
+  if (change.kind === "read") {
+    return !after.notifications.some(
+      (item) =>
+        item.id === change.id && item.createdAt === change.createdAt && item.readAt === null,
+    );
+  }
+  if (change.kind === "loop") {
+    const enabled = (snapshot: WorkbenchSnapshot) =>
+      snapshot.loops.find((loop) => loop.id === change.id)?.enabled;
+    return enabled(before) !== change.enabled && enabled(after) === change.enabled;
+  }
+  const fields = Object.keys(change.patch) as (keyof Preferences)[];
+  return (
+    fields.some((field) => before.viewer.preferences[field] !== change.patch[field]) &&
+    fields.every((field) => after.viewer.preferences[field] === change.patch[field])
+  );
+}
+
 export class ViewerWrites {
   private readonly tails = new Map<string, Promise<unknown>>();
-  private readonly changes = new Map<string, Change | "failed">();
+  private readonly intents = new Map<string, Intent>();
   private closed = false;
 
   constructor(
-    readonly viewerId: string,
+    private confirmed: WorkbenchSnapshot,
     private publish: (changes: Changes) => void,
   ) {}
 
+  get viewerId() {
+    return this.confirmed.viewer.id;
+  }
+
+  private emit() {
+    const changes = new Map<string, Change | "failed">();
+    for (const [target, { change, status }] of this.intents) {
+      changes.set(target, status === "failed" ? "failed" : change);
+    }
+    this.publish(changes);
+  }
+
+  accept(next: WorkbenchSnapshot) {
+    const before = this.confirmed;
+    if (this.closed || newer(before, next) === before) return before;
+    this.confirmed = next;
+    const size = this.intents.size;
+    for (const [target, { change, status }] of this.intents) {
+      if (status !== "queued" && settled(change, before, next)) this.intents.delete(target);
+    }
+    if (this.intents.size !== size) this.emit();
+    return next;
+  }
+
   close() {
     this.closed = true;
-    this.changes.clear();
+    this.intents.clear();
   }
 
   async serial<T>(target: string, request: () => Promise<T>) {
@@ -80,19 +126,20 @@ export class ViewerWrites {
 
   async save(target: string, change: Change, request: () => Promise<void>) {
     if (this.closed) return;
-    this.changes.set(target, change);
-    this.publish(new Map(this.changes));
-    let failed = false;
+    const intent: Intent = { change, status: "queued" };
+    this.intents.set(target, intent);
+    this.emit();
     try {
       await this.serial(target, async () => {
-        if (this.changes.get(target) === change) await request();
+        if (this.intents.get(target) !== intent) return;
+        intent.status = "sent";
+        await request();
       });
     } catch {
-      failed = true;
+      intent.status = "failed";
     }
-    if (this.changes.get(target) !== change) return;
-    if (failed) this.changes.set(target, "failed");
-    else this.changes.delete(target);
-    this.publish(new Map(this.changes));
+    if (this.intents.get(target) !== intent) return;
+    if (intent.status !== "failed") this.intents.delete(target);
+    this.emit();
   }
 }

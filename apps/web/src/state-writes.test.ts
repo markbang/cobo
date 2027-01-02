@@ -1,7 +1,6 @@
 import type { Preferences, WorkbenchSnapshot } from "@cobo/protocol";
 import { CoboError } from "@cobo/sdk";
 import { expect, test } from "bun:test";
-import { newer } from "./model";
 import { optimistic, ViewerWrites, type Changes } from "./state-writes";
 
 const initial: WorkbenchSnapshot = {
@@ -30,13 +29,13 @@ const initial: WorkbenchSnapshot = {
 function session() {
   let confirmed = initial;
   let changes: Changes = new Map();
-  const writes = new ViewerWrites(initial.viewer.id, (next) => {
+  const writes = new ViewerWrites(initial, (next) => {
     changes = next;
   });
   return {
     writes,
     accept(next: WorkbenchSnapshot) {
-      confirmed = newer(confirmed, next);
+      confirmed = writes.accept(next);
     },
     view: () => optimistic(confirmed, changes),
     failed: (target: string) => changes.get(target) === "failed",
@@ -129,6 +128,60 @@ test("pending reads hide banners across stream updates; failure restores only th
   await pausing;
   expect(view()).toBe(streamed);
   expect(failed("loop:l")).toBeTrue();
+});
+
+test("confirmed changes settle lost receipts whether the stream or failure arrives first", async () => {
+  const { writes, accept, view, failed } = session();
+  const receipt = Promise.withResolvers<void>();
+  const pausing = writes.save(
+    "loop:l",
+    { kind: "loop", id: "l", enabled: false },
+    () => receipt.promise,
+  );
+  await writes.save("theme", { kind: "preference", patch: { theme: "dark" } }, async () => {
+    throw new CoboError("network");
+  });
+  expect(failed("theme")).toBeTrue();
+  expect(view().viewer.preferences.theme).toBe("system");
+  const updated: WorkbenchSnapshot = {
+    ...initial,
+    cursor: 3,
+    viewer: { ...initial.viewer, preferences: { ...initial.viewer.preferences, theme: "dark" } },
+    loops: [{ ...initial.loops[0], enabled: false }],
+  };
+  accept(updated);
+  accept({ ...initial, cursor: 2 });
+  receipt.reject(new CoboError("network"));
+  await pausing;
+  expect(view()).toBe(updated);
+  expect(failed("theme")).toBeFalse();
+  expect(failed("loop:l")).toBeFalse();
+});
+
+test("a matching value before dispatch or an unrelated later cursor is not confirmation", async () => {
+  const { writes, accept, failed } = session();
+  const gate = Promise.withResolvers<void>();
+  const running = writes.serial("loop:l", () => gate.promise);
+  const pausing = writes.save("loop:l", { kind: "loop", id: "l", enabled: false }, async () => {
+    throw new CoboError("network");
+  });
+  const paused = { ...initial, cursor: 2, loops: [{ ...initial.loops[0], enabled: false }] };
+  accept(paused);
+  gate.resolve();
+  await Promise.all([running, pausing]);
+  accept({ ...paused, cursor: 3, notifications: [] });
+  expect(failed("loop:l")).toBeTrue();
+});
+
+test("a failed read belongs only to that unread notification, not its replacement", async () => {
+  const { writes, accept, view, failed } = session();
+  await writes.save("read:n", { kind: "read", id: "n", createdAt: 1, readAt: 2 }, async () => {
+    throw new CoboError("network");
+  });
+  expect(failed("read:n")).toBeTrue();
+  accept({ ...initial, cursor: 2, notifications: [{ ...initial.notifications[0], createdAt: 3 }] });
+  expect(view().notifications[0].readAt).toBeNull();
+  expect(failed("read:n")).toBeFalse();
 });
 
 test("closing a viewer cancels changes queued behind a loop run", async () => {
