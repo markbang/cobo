@@ -1,4 +1,4 @@
-import { AVATAR_MAX_BYTES, AvatarMime, AvatarSlot } from "@cobo/protocol";
+import { AVATAR_MAX_BYTES, AvatarMime, AvatarSlot, BotId } from "@cobo/protocol";
 import { z } from "zod";
 import { validateAvatar } from "../avatar-media";
 import { clearAvatar, putAvatar } from "../avatar-store";
@@ -47,9 +47,7 @@ export async function avatarBody(req: Request) {
   }
 }
 
-function validPath(path: string, root: string, mime: AvatarMime) {
-  if (!path.startsWith(`${root}/`)) return false;
-  const name = path.slice(root.length + 1);
+function validName(name: string, mime: AvatarMime) {
   if (
     Buffer.byteLength(name) > 255 ||
     !/^[\p{L}\p{N}_()-][\p{L}\p{N}_() .+-]*\.[a-zA-Z0-9]+$/u.test(name) ||
@@ -68,7 +66,19 @@ export async function avatarCommand(ctx: Workspace, call: CliCall, root: string)
     return () => clearAvatar(ctx, slot);
   }
   const { slot, path, mime, data } = parse(setAvatarPayload, call.payload);
-  if (!validPath(path, root, mime)) fail("invalid_request");
+  const [bots, slug, folder, nonce, name, extra] = path.split("/");
+  if (
+    bots !== "bots" ||
+    !BotId.safeParse(slug).success ||
+    folder !== "deliverables" ||
+    !z.uuidv4().safeParse(nonce).success ||
+    !name ||
+    extra !== undefined ||
+    !validName(name, mime)
+  )
+    fail("invalid_request");
+  if (slug !== ctx.botId) fail("forbidden");
+  if (!path.startsWith(`${root}/`)) fail("invalid_request");
   const bytes = Buffer.from(data, "base64");
   if (bytes.byteLength > AVATAR_MAX_BYTES || bytes.toString("base64") !== data)
     fail("invalid_request");
