@@ -58,7 +58,7 @@ export function Drawer({
   closeLabel,
   onClose,
   className,
-  footer,
+  modal = true,
   children,
 }: {
   open: boolean;
@@ -66,24 +66,60 @@ export function Drawer({
   closeLabel: string;
   onClose: () => void;
   className?: string;
-  footer?: ReactNode;
+  modal?: boolean;
   children: ReactNode;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const heading = useId();
   useLayoutEffect(() => {
     const dialog = ref.current!;
-    if (open) dialog.showModal();
-    else dialog.close();
-  }, [open]);
+    if (!open) {
+      dialog.close();
+      return;
+    }
+    if (modal === dialog.matches(":modal") && dialog.open) return;
+    function show() {
+      const focused = document.activeElement;
+      dialog.close();
+      if (modal) dialog.showModal();
+      else dialog.show();
+      if (focused instanceof HTMLElement && dialog.contains(focused))
+        focused.focus({ preventScroll: true });
+    }
+    // On rotation, don't put a parent drawer above an open preview.
+    const preview = dialog.querySelector("dialog:modal");
+    if (preview) {
+      preview.addEventListener("close", show, { once: true });
+      return () => preview.removeEventListener("close", show);
+    }
+    show();
+  }, [open, modal]);
+  useLayoutEffect(() => {
+    if (!open || modal || "closedBy" in HTMLDialogElement.prototype) return;
+    function escape(event: KeyboardEvent) {
+      if (
+        event.key !== "Escape" ||
+        event.isComposing ||
+        event.defaultPrevented ||
+        document.querySelector("dialog:modal")
+      )
+        return;
+      event.preventDefault();
+      ref.current?.close();
+    }
+    document.addEventListener("keydown", escape);
+    return () => document.removeEventListener("keydown", escape);
+  }, [open, modal]);
   return (
     <dialog
       ref={ref}
       className={className}
-      closedby="any"
+      inert={!open}
+      aria-hidden={!open || undefined}
+      closedby={modal ? "any" : "closerequest"}
       aria-labelledby={heading}
       onClose={(event) => {
-        if (!event.currentTarget.open) onClose();
+        if (event.target === event.currentTarget && !event.currentTarget.open && open) onClose();
       }}
     >
       <header>
@@ -95,7 +131,6 @@ export function Drawer({
         </form>
       </header>
       <div className="drawer-content">{children}</div>
-      {footer}
     </dialog>
   );
 }

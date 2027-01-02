@@ -1,0 +1,64 @@
+.chat-page {
+  display: contents;
+}
+
+@media (width >= 840px) {
+  dialog.work-panel[open]:not(:modal) {
+    position: fixed;
+    inset: 0 0 0 auto;
+  }
+}
+
+@media (width < 840px) {
+  .desk:has(> .chat-page) {
+    display: grid;
+    grid-template: minmax(0, 1fr) auto / minmax(0, 1fr);
+    overflow: clip;
+  }
+  .desk > .chat-page,
+  .desk > dialog.work-panel:not(:modal) {
+    grid-area: 1 / 1;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+    inset: auto;
+    margin: 0;
+    inline-size: 100%;
+    block-size: auto;
+    min-block-size: 0;
+    max-block-size: none;
+    border-radius: 0;
+    isolation: isolate;
+  }
+  .chat-page {
+    background: var(--paper);
+  }
+  .desk > :is(.chat-page, .work-panel)[inert] {
+    visibility: hidden;
+    transform: translateX(calc(100% + 1px));
+    pointer-events: none;
+  }
+  .desk > :is(.chat-page, .work-panel):not([inert]) {
+    z-index: 1;
+  }
+  .desk > .dock {
+    grid-area: 2 / 1;
+  }
+  @media (hover: none) {
+    .desk > .dock button:hover {
+      background: transparent;
+    }
+  }
+  @media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+    .dock button svg {
+      transition:
+        background-color 180ms ease-out,
+        stroke-width 180ms ease-out;
+    }
+  }
+  @media (prefers-reduced-motion: reduce), (forced-colors: active) {
+    .desk .dock button {
+      transition: none;
+    }
+  }
+}
