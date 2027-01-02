@@ -39,7 +39,9 @@ export function createRequest(origin: string, send: Transport, timeoutMs = 30_00
     const signal = init.signal ? AbortSignal.any([init.signal, deadline.signal]) : deadline.signal;
     const cancelled = Promise.withResolvers<never>();
     const abort = () => cancelled.reject(signal.reason);
-    signal.addEventListener("abort", abort, { once: true });
+    // Let a stream transport release its preflight resources before rejecting caller cancellation.
+    const cancelOn = schema ? signal : deadline.signal;
+    cancelOn.addEventListener("abort", abort, { once: true });
     let status = 0;
     const timer = setTimeout(() => {
       deadline.abort(new CoboError(status === 401 ? "unauthorized" : "network", status));
@@ -77,7 +79,7 @@ export function createRequest(origin: string, send: Transport, timeoutMs = 30_00
       return await Promise.race([receive(), cancelled.promise]);
     } finally {
       clearTimeout(timer);
-      signal.removeEventListener("abort", abort);
+      cancelOn.removeEventListener("abort", abort);
     }
   }
   return request;
