@@ -2,7 +2,8 @@ import { BotAvatarPreset, CreateBot, type BotProfile } from "@cobo/protocol";
 import { CoboError } from "@cobo/sdk";
 import { BotAvatar, Button } from "@cobo/ui";
 import { useId, useLayoutEffect, useRef, useState } from "react";
-import { actionError, useCobo } from "./connection";
+import { actionError, useCobo, useWriteKey } from "./connection";
+import { createEditors } from "./editor-sessions";
 import { profileChanges } from "./team-model";
 import "./bot-editor.css";
 
@@ -18,26 +19,35 @@ const limits = { name: 48, slug: 32, role: 160, instructions: 4000, antiJobs: 40
 type Field = keyof typeof limits;
 
 const fields = Object.keys(limits) as Field[];
+const useProfiles = createEditors<{ original: CreateBot; values: CreateBot }>();
 
 export function BotEditor({ profile, close }: { profile?: BotProfile; close: () => void }) {
   const { t, api, apply, selectBot, team } = useCobo();
   const id = useId();
   const form = useRef<HTMLFormElement>(null);
-  const [original] = useState<CreateBot>(() =>
-    profile
-      ? {
-          name: profile.name,
-          slug: profile.slug,
-          role: profile.role,
-          instructions: profile.instructions,
-          antiJobs: profile.antiJobs,
-          avatar: profile.avatar,
-        }
-      : empty,
+  const keys = useWriteKey();
+  const { sessions, drafts } = useProfiles("team");
+  const target = profile?.slug ?? "";
+  const submission = drafts.get(target);
+  const [original] = useState<CreateBot>(
+    () =>
+      submission?.value.original ??
+      (profile
+        ? {
+            name: profile.name,
+            slug: profile.slug,
+            role: profile.role,
+            instructions: profile.instructions,
+            antiJobs: profile.antiJobs,
+            avatar: profile.avatar,
+          }
+        : empty),
   );
-  const [values, setValues] = useState(original);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [values, setValues] = useState(submission?.value.values ?? original);
+  const busy = !!submission?.busy;
+  const failure = submission?.failure;
+  const conflict = !profile && failure instanceof CoboError && failure.code === "conflict";
+  const error = submission && "failure" in submission && !conflict && actionError(failure, t);
   const [invalid, setInvalid] = useState<{ field: Field; message: string }>();
   const labels = {
     name: t("名称", "Name"),
@@ -58,13 +68,27 @@ export function BotEditor({ profile, close }: { profile?: BotProfile; close: () 
   useLayoutEffect(() => {
     form.current?.querySelector<HTMLInputElement>("input:checked")?.focus();
   }, []);
+  const fieldError = conflict ? { field: "slug", message: taken } : invalid;
   useLayoutEffect(() => {
-    if (invalid) form.current?.querySelector<HTMLElement>("[aria-invalid=true]")?.focus();
-  }, [invalid]);
+    if (invalid || conflict)
+      form.current?.querySelector<HTMLElement>("[aria-invalid=true]")?.focus();
+  }, [invalid, conflict]);
+  const wasBusy = useRef(false);
+  useLayoutEffect(() => {
+    if (wasBusy.current && !submission && form.current?.closest("dialog[open]")) {
+      if (!profile) selectBot(values.slug);
+      close();
+    }
+    wasBusy.current = busy;
+  }, [busy, submission, profile, selectBot, values.slug, close]);
 
-  async function save() {
+  function change(next: CreateBot) {
+    if (submission) sessions.edit(target, { original, values: next });
+    setValues(next);
+  }
+
+  function save() {
     if (busy) return;
-    setError("");
     const parsed = CreateBot.safeParse(values);
     if (!parsed.success) {
       const field = fields.find((name) =>
@@ -82,26 +106,19 @@ export function BotEditor({ profile, close }: { profile?: BotProfile; close: () 
       return;
     }
     const data = parsed.data;
-    if (!profile && team.some((bot) => bot.slug === data.slug)) {
+    if (!profile && !submission && team.some((bot) => bot.slug === data.slug)) {
       setInvalid({ field: "slug", message: taken });
       return;
     }
     const patch = profileChanges(original, data);
-    if (profile && !Object.keys(patch).length) return close();
-    setBusy(true);
-    try {
-      await apply(profile ? api.updateBot(original.slug, patch) : api.createBot(data));
-      if (form.current?.closest("dialog[open]")) {
-        if (!profile) selectBot(data.slug);
-        close();
-      }
-    } catch (cause) {
-      if (!profile && cause instanceof CoboError && cause.code === "conflict")
-        setInvalid({ field: "slug", message: taken });
-      else setError(actionError(cause, t));
-    } finally {
-      setBusy(false);
+    if (profile && !Object.keys(patch).length) {
+      sessions.cancel(target);
+      return close();
     }
+    setInvalid(undefined);
+    void sessions.submit(target, { original, values }, keys, ({ keyFor }) =>
+      apply(profile ? api.updateBot(original.slug, patch) : api.createBot(data, keyFor(data))),
+    );
   }
 
   return (
@@ -109,13 +126,14 @@ export function BotEditor({ profile, close }: { profile?: BotProfile; close: () 
       ref={form}
       className="bot-editor"
       aria-label={profile ? t("编辑成员", "Edit teammate") : t("新建成员", "New teammate")}
+      method="post"
       noValidate
       onSubmit={(event) => {
         event.preventDefault();
-        void save();
+        save();
       }}
     >
-      <fieldset disabled={busy}>
+      <fieldset disabled={busy} aria-busy={busy}>
         <legend>{t("头像", "Avatar")}</legend>
         <div className="portraits">
           {BotAvatarPreset.options.map((preset) => (
@@ -126,7 +144,7 @@ export function BotEditor({ profile, close }: { profile?: BotProfile; close: () 
                 aria-label={presets[preset]}
                 value={preset}
                 checked={values.avatar === preset}
-                onChange={() => setValues({ ...values, avatar: preset })}
+                onChange={() => change({ ...values, avatar: preset })}
               />
               <BotAvatar preset={preset} size={36} />
             </label>
@@ -136,7 +154,7 @@ export function BotEditor({ profile, close }: { profile?: BotProfile; close: () 
       {fields.map((field) => {
         const slug = field === "slug";
         const identifier = `${id}-${field}`;
-        const warning = invalid?.field === field ? invalid.message : "";
+        const warning = fieldError?.field === field ? fieldError.message : "";
         const props = {
           id: identifier,
           name: field,
@@ -147,7 +165,7 @@ export function BotEditor({ profile, close }: { profile?: BotProfile; close: () 
           "aria-describedby": warning ? `${identifier}-error` : undefined,
           onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
             if (warning) setInvalid(undefined);
-            setValues({ ...values, [field]: event.target.value });
+            change({ ...values, [field]: event.target.value });
           },
         };
         return (
@@ -182,9 +200,24 @@ export function BotEditor({ profile, close }: { profile?: BotProfile; close: () 
       })}
       <div className="profile-submit">
         {error && <p role="alert">{error}</p>}
-        <Button type="submit" tone="primary" disabled={busy} aria-busy={busy}>
-          {profile ? t("保存", "Save") : t("创建", "Create")}
-        </Button>
+        {busy ? (
+          <div className="profile-preview" role="status">
+            <BotAvatar preset={values.avatar} size={36} />
+            <div>
+              <strong>
+                <bdi>{values.name}</bdi>
+              </strong>
+              <bdi className="muted">{values.role}</bdi>
+            </div>
+            <span className="muted">
+              {profile ? t("保存中…", "Saving…") : t("创建中…", "Creating…")}
+            </span>
+          </div>
+        ) : (
+          <Button type="submit" tone="primary">
+            {profile ? t("保存", "Save") : t("创建", "Create")}
+          </Button>
+        )}
       </div>
     </form>
   );
