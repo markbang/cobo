@@ -1,5 +1,10 @@
 import { expect, test } from "bun:test";
-import type { CreateBot, ThreadItem, WorkbenchSnapshot } from "@cobo/protocol";
+import {
+  AVATAR_MAX_BYTES,
+  type CreateBot,
+  type ThreadItem,
+  type WorkbenchSnapshot,
+} from "@cobo/protocol";
 import { CoboError, createCoboClient, type WriteKey } from "./index";
 
 const initial: WorkbenchSnapshot = {
@@ -309,6 +314,91 @@ test("team mutations validate snapshots, scoping memory by route and new work by
     ["POST", "/api/messages", { text: " hi ", botId }],
     ["POST", "/api/loops", loop],
   ]);
+});
+
+test("avatar uploads send raw bytes and resets send no body, without agent consent", async () => {
+  const owner = team.viewer.id;
+  const working = { id: crypto.randomUUID(), mime: "video/webm" } as const;
+  const next = { ...team, bots: [team.bots[0], { ...team.bots[1], appearance: { working } }] };
+  const bytes = Uint8Array.of(0, 1, 128, 255);
+  const file = new Blob([bytes], { type: working.mime });
+  const calls: unknown[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      const { method, headers, url } = request;
+      calls.push([
+        method,
+        new URL(url).pathname,
+        headers.get("X-Cobo-Avatar-Owner"),
+        headers.get("X-Cobo-Allow-Agent"),
+        headers.get("Content-Type"),
+        await request.bytes(),
+      ]);
+      return Response.json(method === "PUT" ? next : team);
+    },
+  });
+  try {
+    const client = createCoboClient({ origin: server.url.origin });
+    const path = `/api/avatars/${working.id}`;
+    expect(createCoboClient().avatarUrl(working.id)).toBe(path);
+    expect(client.avatarUrl(working.id)).toBe(`${server.url.origin}${path}`);
+    expect(await client.setAvatar(botId, "working", file, owner)).toEqual(next);
+    expect(await client.resetAvatar(botId, owner, "working")).toEqual(team);
+    expect(await client.resetAvatar(botId, owner)).toEqual(team);
+    const route = `/api/bots/${botId}/avatar`;
+    expect(calls).toEqual([
+      ["PUT", `${route}/working`, owner, null, working.mime, bytes],
+      ["DELETE", `${route}/working`, owner, null, null, new Uint8Array()],
+      ["DELETE", route, owner, null, null, new Uint8Array()],
+    ]);
+  } finally {
+    await server.stop(true);
+  }
+});
+
+test("avatar requests enforce size, MIME and scope before dispatch and validate the response", async () => {
+  const calls: RequestInit[] = [];
+  const client = createCoboClient({
+    async fetch(_, request) {
+      calls.push(request);
+      return Response.json({ ...team, bots: [{ ...team.bots[0], appearance: { done: {} } }] });
+    },
+  });
+  const upload = (type: string, size = 1) => new Blob([new Uint8Array(size)], { type });
+  const file = upload("image/png");
+  expect(() => client.avatarUrl("../bots")).toThrow(CoboError);
+  for (const send of [
+    () => client.setAvatar("../cos", "idle", file, "u"),
+    () => client.setAvatar(botId, "idle", file, ""),
+    () => client.setAvatar(botId, "../reset-context" as never, file, "u"),
+    () => client.setAvatar(botId, "idle", upload("image/png", 0), "u"),
+    () => client.setAvatar(botId, "idle", upload("image/png", AVATAR_MAX_BYTES + 1), "u"),
+    () => client.resetAvatar("../cos", "u"),
+    () => client.resetAvatar(botId, "bad/id"),
+    () => client.resetAvatar(botId, "u", "" as never),
+  ])
+    await expect(send()).rejects.toMatchObject({ code: "invalid_request" });
+  for (const type of ["", "application/octet-stream", "image/svg+xml", "video/mp4;codecs=avc1"])
+    await expect(client.setAvatar(botId, "idle", upload(type), "u")).rejects.toMatchObject({
+      code: "invalid_request",
+    });
+  expect(calls).toHaveLength(0);
+  expect(AVATAR_MAX_BYTES).toBe(5 * 1024 * 1024);
+  const limit = upload("image/png", AVATAR_MAX_BYTES);
+  await expect(client.setAvatar(botId, "idle", limit, "u")).rejects.toMatchObject({
+    code: "invalid_response",
+  });
+  await expect(client.resetAvatar(botId, "u")).rejects.toMatchObject({ code: "invalid_response" });
+  expect(calls).toHaveLength(2);
+  for (const request of calls)
+    expect(request).toMatchObject({
+      mode: "same-origin",
+      credentials: "same-origin",
+      redirect: "error",
+      cache: "no-store",
+    });
 });
 
 test("reset context targets only the selected teammate with the viewer's task grant", async () => {
