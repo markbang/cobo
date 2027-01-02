@@ -81,6 +81,12 @@ NODE_ENV=test COBO_AUTH_MODE=dev COBO_DB_PATH=:memory: \
 
 单独复验 M3：在 Bash 中运行 `bun test packages/server/src/{db/team-upgrade,team,handoffs,provision/scoped-hooks}.test.ts packages/cobo-cli/src/index.test.ts`，检查升级与重开、成员路由、签名交接、文件盯办和 CLI。不代表真实环境回调已经送达。
 
+## 写请求重试与刷新
+
+- 发消息、操作卡片、新建或试跑盯办、新增记忆和新建成员可选传 SDK `WriteKey`。`Idempotency-Key` 与 `X-Cobo-Viewer` 两个请求头须同时提供或同时省略。幂等键按登录用户隔离，已提交的请求用原键重试只返回最新快照，不重复执行。同键改操作、目标或规范化后的载荷返回 409。主动再发相同文字也用新键。
+- 浏览器按成员分别排队，依次发送消息。`sessionStorage` 可用时，按账号仅暂存待确认消息的键、成员标识、原文和时间戳，不存凭据。刷新后，当前标签页先用首份快照核对未满 15 分钟的消息，仅对未确认项用原键续发一次。Agent 自动续发须已有有效的执行授权。存储不可用时，队列仅保留在内存中。
+- SDK 默认超时 30 秒（`timeoutMs`），覆盖 JSON 正文读取，不限制 SSE 或文件流的持续时间。SDK 不自动重试写请求。超时不代表写入失败。若无法确认远端是否已创建会话、创建定时任务或提交盯办试跑，原键重试可能返回 503 而不重复执行。换新键前先核查远端状态。
+
 ## Agent 任务
 
 ### 执行任务与授权
@@ -154,8 +160,11 @@ cobo notification list
 仅 Agent 开放 `POST /api/internal/cli/:action`，使用平台短期 `COHUB_EXECUTION_TOKEN`，不使用浏览器或宿主凭据，也不依赖本地签名密钥。服务端向 Cohub 核实真实用户、比对已就绪的工作区绑定；轮次回调核验所属会话和活跃轮次，钩子另验来源与事件绑定。回调不能新建或初始化工作区，记忆会话不能使用 CLI。
 
 1. **每次切换前**，暂停盯办和外部发送端，停止接收新任务，等在途对话、交接、worker、记忆整理和回调全部结束。停掉单进程，对 SQLite 做包含 WAL 状态的一致性备份。保留原域名、Logto 应用、密钥和本地 `COBO_DB_PATH`（默认 `cobo-direct.sqlite`，不用 NFS 或 `full` 库）。
-2. **从 `direct` 或旧 Agent 原址升级**：先发布兼容 v2/v3 的 Save，核对挂载文件和托管的 `SYSTEM.md` 与发布版本一致，再启动新服务。启动时自动迁移，包括 `0003`（旧版请求摘要）、[`0004_workers`](./packages/server/src/db/migrations/0004_workers.sql)、[`0005_artifact_size`](./packages/server/src/db/migrations/0005_artifact_size.sql)（文件字节数，可空）、`0006_message_work`、`0007_context_epochs` 和 `0008_history_index`。为历史消息建索引预留时间和磁盘空间。重新打开工作台可继续初始化，复用已有绑定，只补缺失项。
-3. **在途工作未排空，不得回滚。** `83f6609` 初始化时会把跨轮换的在途交接和已回报但仍等原主会话处理的 worker 标为 `failed`。务必停收新请求，等交接、worker、回报和回复全部结束，再在**同一份最新数据库**上先恢复上一版 Agent 服务（`83f6609`），后恢复配套旧 Mod。保留新增表、索引、触发器、绑定和工作区文件。换新前的卡片和附件仍可见，[重新升级](./docs/session-context.md#upgrade-and-rollback)后才能答复旧卡、打开旧附件。
+2. **从 `direct` 或旧 Agent 原址升级**：先发布兼容 v2/v3 的 Save，核对挂载文件和托管的 `SYSTEM.md` 与发布版本一致，再启动新服务。启动时自动迁移，包括 `0003`（旧版请求摘要）、[`0004_workers`](./packages/server/src/db/migrations/0004_workers.sql)、[`0005_artifact_size`](./packages/server/src/db/migrations/0005_artifact_size.sql)（文件字节数，可空）、`0006_message_work`、`0007_context_epochs` 和 `0008_history_index`。为历史消息建索引预留时间和磁盘空间。[`0009_write_receipts`](./packages/server/src/db/migrations/0009_write_receipts.sql) 仅新增回执表和索引，不改写历史消息。重新打开工作台可继续初始化，复用已有绑定，只补缺失项。
+3. **在途工作未排空，不得回滚。** 完成第 1 步后，在**同一份最新数据库**上先恢复上一版服务（`8a29142`），再恢复配套旧 Mod。保留回执，旧服务会忽略它们，不能据此去重。不要跨版本重发待确认请求。
+
+   **仅适用于回退到更早的 `83f6609`**：该版本初始化时会把跨轮换的在途交接和已回报但仍等原主会话处理的 worker 标为 `failed`。保留新增表、索引、触发器、绑定和工作区文件。换新前的卡片和附件仍可见，[重新升级](./docs/session-context.md#upgrade-and-rollback)后才能答复旧卡、打开旧附件。
+
 4. **仅适用于早期 v3 → v2 切换**：完成第 1 步后，在**同一份最新数据库**上恢复 `558b592` Agent 服务和兼容 v2 的 Mod。保留 `workers` 表、`artifacts.size` 列及全部主会话、记忆会话绑定，不拆绑定、不回退迁移、不混跑版本、不用旧快照覆盖新数据。v2 期间保持 v3 盯办暂停。**仅 v2 文件交付**：限一个非空 UTF-8 文件（≤2 MiB），文件名由 1–80 个汉字、英文字母、数字、短横或下划线组成，再加 `.md`、`.csv`、`.html`、`.json` 或 `.txt`。使用离线检查，不走 v3 登记。
 5. **恢复接流前核验**：检查原址访问、登录、用户与消息数量、历史对话与绑定、记忆、文件下载和一次新回复。v3 还要在隔离测试工作区验证 `PATH`、显式投递、静默结束和一次交接，再恢复盯办。若切换上下文时进程崩溃，恢复盯办前先[核对定时任务归属和启停状态](./docs/session-context.md#interrupted-schedule-changes)。
 

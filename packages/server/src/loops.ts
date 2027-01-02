@@ -14,6 +14,7 @@ import {
 import { installAgentHooks } from "./provision/hooks";
 import type { Workspace } from "./service";
 import { forBot } from "./team";
+import type { Receipt } from "./write-receipts";
 
 type Loop = typeof loops.$inferSelect;
 type Schedule = Extract<HookTriggerSpec, { kind: "schedule" }>;
@@ -139,19 +140,24 @@ function verifyBinding(ctx: Workspace) {
   if (forBot(ctx, ctx.botId).mainSessionId !== ctx.mainSessionId) fail("forbidden");
 }
 
-export async function createLoop(ctx: Workspace, { title, trigger, botId }: CreateLoop) {
+export async function createLoop(
+  ctx: Workspace,
+  { title, trigger, botId }: CreateLoop,
+  receipt?: Receipt,
+) {
   verifyBinding(ctx);
   if (botId !== undefined && botId !== ctx.botId) fail("forbidden");
   const { space, db, userId } = ctx;
   const agent = ctx.feed.integration === "agent";
   if (!publicContent(title)) fail("invalid_request");
-  const id = crypto.randomUUID();
+  const id = receipt?.pending ?? crypto.randomUUID();
   let jobId: string | undefined;
   const schedule = trigger.kind === "schedule" ? trigger : undefined;
   try {
     if (trigger.kind === "schedule") {
       const spec = cron(ctx, trigger);
       if (agent) await installAgentHooks(space, ctx.origin, [], ctx.signal);
+      receipt?.reserve(id);
       await createVerifiedCron(
         space,
         {
@@ -163,20 +169,26 @@ export async function createLoop(ctx: Workspace, { title, trigger, botId }: Crea
           jobId = saved;
         },
       );
-    } else await hook(ctx, id, trigger);
-    db.insert(loops)
-      .values({
-        userId,
-        botId: ctx.botId,
-        id,
-        title,
-        triggerJson: trigger,
-        scheduleCron: schedule?.cron,
-        timezone: schedule?.timezone,
-        cohubCronJobId: jobId,
-        hookName: schedule ? null : `trigger-${id}`,
-      })
-      .run();
+    } else {
+      if (!receipt?.pending) receipt?.reserve(id);
+      await hook(ctx, id, trigger);
+    }
+    db.transaction(() => {
+      db.insert(loops)
+        .values({
+          userId,
+          botId: ctx.botId,
+          id,
+          title,
+          triggerJson: trigger,
+          scheduleCron: schedule?.cron,
+          timezone: schedule?.timezone,
+          cohubCronJobId: jobId,
+          hookName: schedule ? null : `trigger-${id}`,
+        })
+        .run();
+      receipt?.complete();
+    });
     return id;
   } catch (error) {
     if (jobId) await space.deleteCronJob(jobId);

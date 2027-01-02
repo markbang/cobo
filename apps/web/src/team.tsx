@@ -12,6 +12,7 @@ import {
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { BotEditor } from "./bot-editor";
 import { useCobo } from "./connection";
+import { editorOwner } from "./editor-sessions";
 import { ResetContext } from "./feed";
 import { Notes } from "./memory";
 import { statusLabel, type Member } from "./team-model";
@@ -225,7 +226,9 @@ function Details({ bot, edit }: { bot: Member; edit?: () => void }) {
 }
 
 export function Team({ bot, children }: { bot: Member; children: ReactNode }) {
-  const { snapshot, t, locale } = useCobo();
+  const { api, snapshot, t, locale } = useCobo();
+  const owner = editorOwner(api, snapshot!.viewer.id);
+  useLayoutEffect(owner.attach, [owner]);
   const [panel, setPanel] = useState<Panel | null>(null);
   const close = () => setPanel(null);
   const profile = snapshot!.bots?.find((item) => item.slug === bot.slug);
@@ -304,7 +307,11 @@ export function Team({ bot, children }: { bot: Member; children: ReactNode }) {
           <Details key={bot.slug} bot={bot} edit={profile ? () => setPanel("edit") : undefined} />
         )}
         {(panel === "create" || (panel === "edit" && profile)) && (
-          <BotEditor key={panel} profile={panel === "edit" ? profile : undefined} close={close} />
+          <BotEditor
+            key={panel === "edit" ? `edit:${bot.slug}` : panel}
+            profile={panel === "edit" ? profile : undefined}
+            close={close}
+          />
         )}
       </Drawer>
     </>

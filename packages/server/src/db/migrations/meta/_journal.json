@@ -64,6 +64,13 @@
       "when": 1798790000001,
       "tag": "0008_history_index",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1798790000002,
+      "tag": "0009_write_receipts",
+      "breakpoints": true
     }
   ]
 }

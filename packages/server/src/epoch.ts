@@ -61,8 +61,7 @@ async function prepareWorkspace(ctx: Workspace, active: boolean) {
     expireLoopRuns(ctx);
     await stopFailedSchedules(ctx);
   } else await setupAutomation(ctx);
-  await syncRole(ctx);
-  await refreshAgentMemory(ctx);
+  await refreshAgentMemory(ctx, syncRole);
 }
 
 export async function prepareMain(ctx: Workspace, allowFollowup: boolean): Promise<Workspace> {

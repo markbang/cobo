@@ -263,6 +263,7 @@ export const ThreadItem = z
     id: ProductId,
     botId: BotId.optional(),
     role: z.enum(["user", "assistant"]),
+    clientRequestId: ProductId.optional(),
     status: z.enum(["streaming", "complete", "failed"]),
     canRecheck: z.literal(true).optional(),
     parts: z.array(MessagePart),
@@ -270,7 +271,7 @@ export const ThreadItem = z
   })
   .refine((item) =>
     item.role === "assistant"
-      ? validReply(item.parts)
+      ? item.clientRequestId === undefined && validReply(item.parts)
       : item.parts.every((part) => part.type === "markdown"),
   );
 export type ThreadItem = z.infer<typeof ThreadItem>;

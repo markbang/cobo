@@ -10,10 +10,11 @@ import {
   UpdateLoop,
   UpdatePreferences,
 } from "@cobo/protocol";
+import { HttpError } from "@neta-art/cohub";
 import { and, eq } from "drizzle-orm";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
-import { changeAgentMemory } from "./agent-memory";
+import { changeAgentMemory, refreshAgentMemory } from "./agent-memory";
 import { openArtifact } from "./artifacts";
 import { readViewer, updatePreferences } from "./auth";
 import { callback } from "./callbacks";
@@ -21,6 +22,7 @@ import { agentWebhook } from "./cli/automation";
 import { publicContent } from "./cli/content";
 import { cliCallback } from "./cli/router";
 import { MemoryFiles } from "./cohub/fake";
+import { createMember } from "./create-member";
 import { artifacts, loops, messages, notifications } from "./db";
 import { demoArtifacts } from "./demo-artifacts";
 import { filesChanged } from "./demo-loops";
@@ -30,11 +32,12 @@ import { expireLoopRuns, runLoop } from "./loop-runs";
 import { createLoop, updateLoop, webhookConfig } from "./loops";
 import { recheckFile } from "./recheck";
 import { Service, type Environment, type RunOptions, type Workspace } from "./service";
-import { memoryPath, updateMemory } from "./space-fs";
-import { createBot, ensureTeam, forBot, updateBot } from "./team";
+import { memoryPath, readMemory, updateMemory } from "./space-fs";
+import { ensureTeam, forBot, updateBot } from "./team";
 import { addMessage, cardFor, send } from "./thread";
 import { acceptWebhook } from "./webhooks";
 import { openWork, openWorkContent } from "./work-route";
+import { acceptWrite, checkWriteKey, type Receipt } from "./write-receipts";
 
 const rawMessage = SendMessage.extend({ text: z.string() });
 
@@ -58,24 +61,59 @@ function publicFields(values: object) {
   }
 }
 
-async function memory(ctx: Workspace, scope: string | undefined, id?: string, text?: string) {
-  if (scope) ctx = forBot(ctx, scope);
+async function memory(
+  ctx: Workspace,
+  scope: string | undefined,
+  id?: string,
+  text?: string,
+  receipt?: Receipt,
+) {
+  if (scope && id) ctx = forBot(ctx, scope);
+  if (receipt?.pending) {
+    if (ctx.feed.integration === "agent") await refreshAgentMemory(ctx);
+    else ctx.feed.setMemoryScope(scope, unwrap(await readMemory(ctx.space.files, scope)));
+    if (
+      !ctx.feed.memoryEntries.some((entry) => entry.botId === scope && entry.id === receipt.pending)
+    )
+      fail("unavailable");
+    receipt.complete();
+    return ctx.feed.snapshot();
+  }
+  const entryId = id ?? crypto.randomUUID();
+  let files = ctx.space.files;
+  if (receipt) {
+    const source = files;
+    files = {
+      read: (path, signal) => source.read(path, signal),
+      async write(input) {
+        receipt.reserve(entryId);
+        try {
+          await source.write(input);
+        } catch (error) {
+          // Only an explicit MVCC rejection proves the write did not land.
+          if (error instanceof HttpError && error.status === 409) receipt.release();
+          throw error;
+        }
+      },
+    };
+  }
   if (ctx.feed.integration === "agent") {
-    await changeAgentMemory(
-      ctx,
+    const written = await changeAgentMemory(
+      receipt ? { ...ctx, space: { ...ctx.space, files } } : ctx,
       scope,
-      { action: !id ? "remember" : text ? "edit" : "forget", id, text },
+      { action: !id ? "remember" : text ? "edit" : "forget", id: receipt ? entryId : id, text },
       true,
     );
+    if (!written) receipt?.reserve(entryId);
+    receipt?.complete();
     return ctx.feed.snapshot();
   }
   publicFields({ text });
-  const entryId = id ?? crypto.randomUUID();
   const updatedAt = Date.now();
   let found = false;
   const entries = unwrap(
     await updateMemory(
-      ctx.space.files,
+      files,
       (items) => {
         const index = items.findIndex((entry) => entry.id === entryId);
         found = index >= 0;
@@ -89,6 +127,7 @@ async function memory(ctx: Workspace, scope: string | undefined, id?: string, te
     ),
   );
   if (id && !found) fail("not_found");
+  receipt?.complete();
   ctx.feed.setMemoryScope(scope, entries);
   await filesChanged(ctx, [memoryPath(scope)]);
   return ctx.feed.snapshot();
@@ -111,7 +150,7 @@ export function createApiRuntime(env: Environment = process.env) {
 
   function product(
     work: (ctx: Workspace, c: Context) => unknown,
-    options: RunOptions & { sameOrigin?: boolean; agentConsent?: boolean } = {},
+    options: RunOptions & { sameOrigin?: boolean; agentConsent?: boolean; keyed?: boolean } = {},
   ) {
     return async (c: Context) => {
       const req = c.req.raw;
@@ -127,20 +166,20 @@ export function createApiRuntime(env: Environment = process.env) {
       if (!principal) fail("unauthorized");
       if (options.agentConsent && req.headers.get("x-cobo-allow-agent") !== principal.userId)
         fail("forbidden");
+      if (options.agentConsent === false && req.headers.has("x-cobo-allow-agent")) fail("conflict");
+      checkWriteKey(req, principal.userId, !!options.keyed);
       const value = await service.run(principal, (ctx) => work(ctx, c), options);
       return value instanceof Response ? value : c.json(value);
     };
   }
   const agentOptions = { agentConsent: auth.integration === "agent" };
-  async function submit(ctx: Workspace, c: Context, input: string | InteractionAction) {
+  const keyed = { ...agentOptions, keyed: true };
+  async function submit(ctx: Workspace, input: string | InteractionAction, receipt?: Receipt) {
     if (auth.integration === "agent") {
       if (typeof input !== "string") cardFor(ctx, input.messageId, input.blockId);
       ctx = await prepareMain(ctx, true);
-    } else {
-      if (c.req.header("x-cobo-allow-agent") !== undefined) fail("conflict");
-      if (auth.direct) await ctx.space.checkSession(ctx.mainSessionId);
-    }
-    return send(ctx, input);
+    } else if (auth.direct) await ctx.space.checkSession(ctx.mainSessionId);
+    return send(ctx, input, receipt);
   }
   const id = (c: Context) => parse(ProductId, c.req.param("id"));
   const slug = (c: Context) => parse(BotId, c.req.param("slug"));
@@ -150,11 +189,20 @@ export function createApiRuntime(env: Environment = process.env) {
   );
   app.post(
     "/bots",
-    product(async (ctx, c) => {
-      const input = await body(c.req.raw, CreateBot);
-      publicFields(input);
-      return createBot(ctx, input);
-    }),
+    product(
+      async (ctx, c) => {
+        const input = await body(c.req.raw, CreateBot);
+        publicFields(input);
+        return acceptWrite(
+          ctx,
+          c.req.raw,
+          input,
+          () => ctx,
+          (workspace, receipt) => createMember(workspace, input, receipt),
+        );
+      },
+      { keyed: true },
+    ),
   );
   app.patch(
     "/bots/:slug",
@@ -172,27 +220,43 @@ export function createApiRuntime(env: Environment = process.env) {
     "/messages",
     product(async (ctx, c) => {
       const input = await body(c.req.raw, rawMessage);
-      const { text, botId } = parse(SendMessage, input);
-      ctx = forBot(ctx, botId ?? "cos");
-      if (
-        ctx.botId === "cos" &&
-        auth.mode === "dev" &&
-        ctx.space.files instanceof MemoryFiles &&
-        (input.text === "交付物" || input.text === "Deliverables")
-      ) {
-        addMessage(ctx, "user", [{ type: "markdown", text }]);
-        await demoArtifacts(ctx, readViewer(ctx.db, ctx.userId).preferences.locale);
-        return ctx.feed.snapshot();
-      }
-      return submit(ctx, c, text);
-    }, agentOptions),
+      const { text, botId = "cos" } = parse(SendMessage, input);
+      return acceptWrite(
+        ctx,
+        c.req.raw,
+        { text, botId },
+        () => forBot(ctx, botId),
+        async (bot, receipt) => {
+          if (
+            botId === "cos" &&
+            auth.mode === "dev" &&
+            bot.space.files instanceof MemoryFiles &&
+            (input.text === "交付物" || input.text === "Deliverables")
+          ) {
+            bot.db.transaction(() => {
+              const item = addMessage(bot, "user", [{ type: "markdown", text }]);
+              receipt?.message(item.id);
+            });
+            await demoArtifacts(bot, readViewer(bot.db, bot.userId).preferences.locale);
+            return bot.feed.snapshot();
+          }
+          return submit(bot, text, receipt);
+        },
+      );
+    }, keyed),
   );
   app.post(
     "/interactions",
     product(async (ctx, c) => {
       const action = await body(c.req.raw, InteractionAction);
-      return submit(owner(ctx, messages, action.messageId), c, action);
-    }, agentOptions),
+      return acceptWrite(
+        ctx,
+        c.req.raw,
+        action,
+        () => owner(ctx, messages, action.messageId),
+        (bot, receipt) => submit(bot, action, receipt),
+      );
+    }, keyed),
   );
   app.patch(
     "/preferences",
@@ -261,9 +325,18 @@ export function createApiRuntime(env: Environment = process.env) {
     app.post(
       path,
       product(
-        async (ctx, c) =>
-          memory(ctx, scope(c), undefined, (await body(c.req.raw, SaveMemory)).text),
-        memoryOptions,
+        async (ctx, c) => {
+          const input = await body(c.req.raw, SaveMemory);
+          const botId = scope(c);
+          return acceptWrite(
+            ctx,
+            c.req.raw,
+            input,
+            () => (botId ? forBot(ctx, botId) : ctx),
+            (bot, receipt) => memory(bot, botId, undefined, input.text, receipt),
+          );
+        },
+        { ...memoryOptions, keyed: true },
       ),
     );
     app.put(
@@ -293,17 +366,36 @@ export function createApiRuntime(env: Environment = process.env) {
     product(async (ctx, c) => {
       const input = await body(c.req.raw, CreateLoop);
       publicFields({ title: input.title });
-      const bot = await prepareMain(forBot(ctx, input.botId ?? "cos"), false);
-      await createLoop(bot, input);
-      return ctx.feed.publish();
-    }, agentOptions),
+      const botId = input.botId ?? "cos";
+      return acceptWrite(
+        ctx,
+        c.req.raw,
+        { ...input, botId },
+        () => forBot(ctx, botId),
+        async (bot, receipt) => {
+          if (receipt?.pending && input.trigger.kind === "schedule") fail("unavailable");
+          await createLoop(await prepareMain(bot, false), input, receipt);
+          return ctx.feed.publish();
+        },
+      );
+    }, keyed),
   );
   app.post(
     "/loops/:id/run",
     product(async (ctx, c) => {
-      const bot = await prepareMain(owner(ctx, loops, id(c)), false);
-      return runLoop(bot, id(c));
-    }, agentOptions),
+      const loopId = id(c);
+      if (c.req.header("idempotency-key") && c.req.raw.body) fail("invalid_request");
+      return acceptWrite(
+        ctx,
+        c.req.raw,
+        null,
+        () => owner(ctx, loops, loopId),
+        async (bot, receipt) => {
+          if (receipt?.pending) fail("unavailable");
+          return runLoop(await prepareMain(bot, false), loopId, undefined, receipt);
+        },
+      );
+    }, keyed),
   );
   app.post(
     "/loops/:id/webhook",

@@ -131,10 +131,18 @@ export function agentTest(title: string, script: Step[], check: (agent: Agent) =
         const sent = page.waitForResponse(`${origin}/api/messages`, { timeout: 5000 });
         await submit.click();
         if (nextDraft) {
+          await expect(field).toHaveValue("");
           await expect(submit).toBeDisabled();
-          await field.fill(nextDraft);
-          await expect(submit).toBeDisabled();
+          await expect.poll(() => submissions).toBe(count + 1);
           await field.press("Control+Enter");
+          await expect(field).toHaveValue("");
+          await expect(submit).toBeDisabled();
+          expect(submissions).toBe(count + 1);
+          await field.fill(nextDraft);
+          await expect(submit).toBeEnabled();
+          await expect(field).toHaveValue(nextDraft);
+          await expect(page.locator(".messages article.user .bubble")).toHaveCount(count + 1);
+          expect(submissions).toBe(count + 1);
           server.stdin.write("accept\n");
         }
         const response = await sent;

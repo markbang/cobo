@@ -1,24 +1,27 @@
 import type {
   CreateLoop,
   InteractionAction,
+  NotificationItem,
+  Preferences,
   SendMessage,
-  UpdateLoop,
   WorkbenchSnapshot,
 } from "@cobo/protocol";
-import { CoboError, createCoboClient } from "@cobo/sdk";
+import { CoboError, createCoboClient, type WriteKey } from "@cobo/sdk";
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { newer, translator, type Locale } from "./model";
+import { translator, type Locale } from "./model";
+import { optimistic, unauthorized, ViewerWrites, type Changes } from "./state-writes";
 import { teamMembers } from "./team-model";
-
-function unauthorized(error: unknown) {
-  return error instanceof CoboError && (error.status === 401 || error.code === "unauthorized");
-}
 
 class Cancelled extends Error {}
 
 export function useConnection() {
   const [api] = useState(() => createCoboClient());
-  const [snapshot, setSnapshot] = useState<WorkbenchSnapshot | null>(null);
+  const [confirmed, setConfirmed] = useState<WorkbenchSnapshot | null>(null);
+  const [changes, setChanges] = useState<Changes>(new Map());
+  const active = useRef<ViewerWrites | null>(null);
+  const stream = useRef<AbortController | null>(null);
+  const snapshot = confirmed && optimistic(confirmed, changes);
+  const viewerId = snapshot?.viewer.id;
   const [signedOut, setSignedOut] = useState(false);
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -39,14 +42,20 @@ export function useConnection() {
   const t = translator(locale);
   const consentKey = snapshot?.agent ? `cobo-agent-v2:${snapshot.viewer.id}` : undefined;
   const [allowed, setAllowed] = useState<string>();
+  const tabConsent = useRef<{ key?: string; localOnly: boolean }>({ localOnly: false });
+  function syncConsent(key?: string, localOnly = false) {
+    tabConsent.current = { key, localOnly };
+    setAllowed(key);
+  }
   useLayoutEffect(() => {
-    function sync() {
+    function sync(event?: StorageEvent) {
+      if (event?.key && event.key !== consentKey) return;
       try {
-        setAllowed(
+        syncConsent(
           consentKey && localStorage.getItem(consentKey) === "yes" ? consentKey : undefined,
         );
       } catch {
-        setAllowed(undefined);
+        syncConsent(undefined);
       }
     }
     sync();
@@ -55,23 +64,26 @@ export function useConnection() {
   }, [consentKey]);
   function rememberConsent(allow: boolean) {
     if (!consentKey) return;
-    setAllowed(allow ? consentKey : undefined);
+    const key = allow ? consentKey : undefined;
     try {
       if (allow) localStorage.setItem(consentKey, "yes");
       else localStorage.removeItem(consentKey);
+      syncConsent(key);
     } catch {
-      // Private browsing may limit consent to this tab.
+      syncConsent(key, true);
     }
   }
   function approved() {
-    if (!consentKey) return false;
+    if (!consentKey || active.current?.viewerId !== viewerId) return false;
+    if (tabConsent.current.localOnly) return tabConsent.current.key === consentKey;
     try {
       return localStorage.getItem(consentKey) === "yes";
     } catch {
-      return allowed === consentKey;
+      return tabConsent.current.key === consentKey;
     }
   }
   function consent() {
+    if (active.current?.viewerId !== viewerId) throw new Cancelled();
     if (!consentKey) return;
     if (!approved()) {
       if (
@@ -91,41 +103,63 @@ export function useConnection() {
   useLayoutEffect(() => {
     document.documentElement.lang = locale;
     if (!theme) return;
-    setLanguage(locale);
     const meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
     if (meta) meta.content = theme === "system" ? "light dark" : theme;
+  }, [locale, theme]);
+
+  const savedLocale = confirmed?.viewer.preferences.locale;
+  const savedTheme = confirmed?.viewer.preferences.theme;
+  useLayoutEffect(() => {
+    if (!savedLocale || !savedTheme) return;
+    setLanguage(savedLocale);
     try {
-      if (theme === "system") localStorage.removeItem("cobo-theme");
-      else localStorage.setItem("cobo-theme", theme);
+      if (savedTheme === "system") localStorage.removeItem("cobo-theme");
+      else localStorage.setItem("cobo-theme", savedTheme);
     } catch {
       /* Storage can be disabled. */
     }
-  }, [locale, theme]);
+  }, [savedLocale, savedTheme]);
+
+  function signOut() {
+    stream.current?.abort();
+    active.current?.close();
+    active.current = null;
+    setChanges(new Map());
+    setConfirmed(null);
+    setSignedOut(true);
+  }
+
+  useEffect(
+    () => () => {
+      active.current?.close();
+      active.current = null;
+    },
+    [],
+  );
 
   useEffect(() => {
-    if (signedOut) {
-      setSnapshot(null);
-      return;
-    }
-    let stream: AbortController | undefined;
+    if (signedOut) return;
     async function connect() {
-      stream?.abort();
-      stream = new AbortController();
-      const { signal } = stream;
+      stream.current?.abort();
+      stream.current = new AbortController();
+      const { signal } = stream.current;
       try {
         const initial = await api.workbench(signal);
         if (signal.aborted) return;
         setFailed(false);
-        setSnapshot((current) =>
-          current?.viewer.id === initial.viewer.id ? newer(current, initial) : initial,
-        );
+        if (active.current?.viewerId !== initial.viewer.id) {
+          active.current?.close();
+          setChanges(new Map());
+          active.current = new ViewerWrites(initial, setChanges);
+        }
+        setConfirmed(active.current.accept(initial));
         for await (const next of api.watch(initial, signal)) {
-          if (signal.aborted) return;
-          setSnapshot((current) => newer(current, next));
+          if (signal.aborted || !active.current) return;
+          setConfirmed(active.current.accept(next));
         }
       } catch (error) {
         if (signal.aborted) return;
-        if (unauthorized(error)) setSignedOut(true);
+        if (unauthorized(error)) signOut();
         else setFailed(true);
       }
     }
@@ -136,7 +170,7 @@ export function useConnection() {
     document.addEventListener("visibilitychange", refresh);
     window.addEventListener("online", refresh);
     return () => {
-      stream?.abort();
+      stream.current?.abort();
       document.removeEventListener("visibilitychange", refresh);
       window.removeEventListener("online", refresh);
     };
@@ -147,22 +181,74 @@ export function useConnection() {
     setAttempt((value) => value + 1);
   }
 
+  async function apply(request: Promise<WorkbenchSnapshot | void>) {
+    const owner = active.current;
+    try {
+      const next = await request;
+      if (!owner || owner !== active.current || owner.viewerId !== viewerId) throw new Cancelled();
+      if (!next) signOut();
+      else if (next.viewer.id !== viewerId) throw new CoboError("invalid_response");
+      else setConfirmed(owner.accept(next));
+    } catch (error) {
+      if (owner === active.current && owner?.viewerId === viewerId && unauthorized(error))
+        signOut();
+      throw error;
+    }
+  }
+
+  function writes() {
+    if (!active.current || active.current.viewerId !== viewerId) throw new Cancelled();
+    return active.current;
+  }
+
+  function checkGrant(grant?: string) {
+    if (grant && !approved()) throw new CoboError("forbidden");
+    return grant;
+  }
+
   return {
     api,
+    apply,
+    changes,
     agentAllowed: !!consentKey && consentKey === allowed,
     revokeAgent: () => rememberConsent(false),
     resetContext() {
       if (!approved()) {
-        setAllowed(undefined);
+        syncConsent(undefined);
         throw new Cancelled();
       }
       return api.resetContext(botId, snapshot!.viewer.id);
     },
+    consent,
+    approved,
     sendMessage: (input: SendMessage) => api.sendMessage(input, consent()),
-    interact: (input: InteractionAction) => api.interact(input, consent()),
-    createLoop: (input: CreateLoop) => api.createLoop(input, consent()),
-    updateLoop: (id: string, patch: UpdateLoop) => api.updateLoop(id, patch, consent()),
-    runLoop: (id: string) => api.runLoop(id, consent()),
+    interact: (input: InteractionAction, key?: WriteKey) => api.interact(input, consent(), key),
+    createLoop: (input: CreateLoop, key?: WriteKey) => api.createLoop(input, consent(), key),
+    changePreference<K extends keyof Preferences>(field: K, value: Preferences[K]) {
+      const patch = { [field]: value };
+      return writes().save(field, { kind: "preference", patch }, () =>
+        apply(api.updatePreferences(patch)),
+      );
+    },
+    markRead({ id, createdAt }: NotificationItem) {
+      return writes().save(`read:${id}`, { kind: "read", id, createdAt, readAt: Date.now() }, () =>
+        apply(api.markRead(id)),
+      );
+    },
+    setLoopEnabled(id: string, enabled: boolean) {
+      try {
+        const grant = consent();
+        return writes().save(`loop:${id}`, { kind: "loop", id, enabled }, () =>
+          apply(api.updateLoop(id, { enabled }, checkGrant(grant))),
+        );
+      } catch (error) {
+        if (!(error instanceof Cancelled)) throw error;
+      }
+    },
+    runLoop(id: string, key?: WriteKey) {
+      const grant = consent();
+      return writes().serial(`loop:${id}`, () => api.runLoop(id, checkGrant(grant), key));
+    },
     locale,
     setLanguage,
     snapshot,
@@ -175,21 +261,30 @@ export function useConnection() {
     signedOut,
     retry,
     t,
-    async apply(request: Promise<WorkbenchSnapshot | void>) {
-      try {
-        const next = await request;
-        if (!next) setSignedOut(true);
-        else setSnapshot((current) => newer(current, next));
-      } catch (error) {
-        if (unauthorized(error)) setSignedOut(true);
-        throw error;
-      }
-    },
   };
 }
 
 export const Connection = createContext<ReturnType<typeof useConnection> | null>(null);
 export const useCobo = () => useContext(Connection)!;
+
+export function useWriteKey() {
+  const { snapshot } = useCobo();
+  const viewerId = snapshot!.viewer.id;
+  const retries = useRef(new Map<string, WriteKey>());
+  return {
+    keyFor(payload: unknown): WriteKey {
+      const fingerprint = JSON.stringify([viewerId, payload]);
+      const existing = retries.current.get(fingerprint);
+      if (existing) return existing;
+      const key = { clientRequestId: crypto.randomUUID(), viewerId };
+      retries.current.set(fingerprint, key);
+      return key;
+    },
+    clearKey() {
+      retries.current.clear();
+    },
+  };
+}
 
 export function actionError(cause: unknown, t: ReturnType<typeof translator>, agent = false) {
   if (cause instanceof Cancelled) return "";

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { CreateBot, ThreadItem, WorkbenchSnapshot } from "@cobo/protocol";
-import { CoboError, createCoboClient } from "./index";
+import { CoboError, createCoboClient, type WriteKey } from "./index";
 
 const initial: WorkbenchSnapshot = {
   cursor: 10,
@@ -144,6 +144,49 @@ test("same-origin HTTP actions submit only product data and return validated sna
     ["POST", "/api/loops", loop],
     ["PATCH", "/api/loops/l", { enabled: false }],
     ["POST", "/api/auth/logout", null],
+  ]);
+});
+
+test("write keys travel as a header pair independent of task consent and payload", async () => {
+  const calls: unknown[] = [];
+  const client = createCoboClient({
+    async fetch(url, request) {
+      const headers = new Headers(request.headers);
+      calls.push([
+        url,
+        headers.get("Idempotency-Key"),
+        headers.get("X-Cobo-Viewer"),
+        headers.get("X-Cobo-Allow-Agent"),
+        request.body && JSON.parse(String(request.body)),
+      ]);
+      return Response.json(initial);
+    },
+  });
+  const key = (clientRequestId: string): WriteKey => ({ clientRequestId, viewerId: "u" });
+  const message = { text: "  hi\n", botId };
+  const action = { type: "decision.resolve", ...origin, optionId: "yes" } as const;
+  const loop = { title: "Review", trigger: { kind: "webhook" } } as const;
+  await client.sendMessage(message, "u", key("r1"));
+  await client.sendMessage(message, undefined, key("r2"));
+  await client.interact(action, "u", key("r3"));
+  await client.createLoop(loop, "u", key("r4"));
+  await client.runLoop("l", "u", key("r5"));
+  await client.addMemory({ text: "memo" }, botId, key("r6"));
+  await client.createBot(specialist, key("r7"));
+  await client.sendMessage(message, "u");
+  for (const invalid of [key(""), key("a".repeat(129)), { ...key("r8"), viewerId: "bad/id" }])
+    await expect(client.sendMessage(message, undefined, invalid)).rejects.toMatchObject({
+      code: "invalid_request",
+    });
+  expect(calls).toEqual([
+    ["/api/messages", "r1", "u", "u", message],
+    ["/api/messages", "r2", "u", null, message],
+    ["/api/interactions", "r3", "u", "u", action],
+    ["/api/loops", "r4", "u", "u", loop],
+    ["/api/loops/l/run", "r5", "u", "u", undefined],
+    ["/api/bots/design-2/memory", "r6", "u", null, { text: "memo" }],
+    ["/api/bots", "r7", "u", null, specialist],
+    ["/api/messages", null, null, "u", message],
   ]);
 });
 
@@ -381,6 +424,156 @@ const delta = (text: string) => ({
 const frame = (id: number | string, event: unknown) =>
   `id: ${id}\r\ndata: ${JSON.stringify(event)}\r\n\r\n`;
 const end = () => new Response(null, { status: 204 });
+
+test("a stalled transport is aborted without retrying writes, even if it ignores its signal", async () => {
+  const attempts: RequestInit[] = [];
+  const client = createCoboClient({
+    timeoutMs: 10,
+    fetch(_, request) {
+      attempts.push(request);
+      return new Promise(() => {});
+    },
+  });
+  const key = { clientRequestId: "r1", viewerId: "u" };
+  await expect(client.sendMessage({ text: "hi" }, "u", key)).rejects.toMatchObject({
+    code: "network",
+    status: 0,
+  });
+  expect(attempts).toHaveLength(1);
+  expect(attempts[0].signal?.aborted).toBeTrue();
+  for (const timeoutMs of [0, -1, NaN, Infinity, 2 ** 31])
+    expect(() => createCoboClient({ timeoutMs })).toThrow(RangeError);
+});
+
+test("TCP close after headers differs from complete malformed JSON and preserves 401", async () => {
+  for (const [status, truncated, expected] of [
+    [200, true, { code: "network", status: 0 }],
+    [503, true, { code: "network", status: 503 }],
+    [401, true, { code: "unauthorized", status: 401 }],
+    [200, false, { code: "invalid_response", status: 200 }],
+    [503, false, { code: "invalid_response", status: 503 }],
+  ] as const) {
+    const body = '{"private":';
+    const length = truncated ? body.length + 10 : body.length;
+    let close: () => void;
+    const server = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: {
+        data(socket) {
+          close = () => socket.end();
+          socket.write(
+            `HTTP/1.1 ${status} Test\r\nContent-Length: ${length}\r\nConnection: close\r\n\r\n${body}`,
+          );
+        },
+      },
+    });
+    try {
+      const received: number[] = [];
+      const client = createCoboClient({
+        origin: `http://127.0.0.1:${server.port}`,
+        async fetch(url, request) {
+          const response = await fetch(url, request);
+          received.push(response.status);
+          close();
+          return response;
+        },
+      });
+      const error = await client.workbench().catch((reason: unknown) => reason);
+      expect(received).toEqual([status]);
+      expect(error).toBeInstanceOf(CoboError);
+      expect(error).toMatchObject(expected);
+    } finally {
+      server.stop(true);
+    }
+  }
+});
+
+test("deadlines cover partial JSON bodies over HTTP, including errors and webhook config", async () => {
+  const received: number[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      const status = new URL(request.url).pathname === "/api/workbench" ? 401 : 200;
+      const body = new ReadableStream({
+        start(stream) {
+          stream.enqueue(new TextEncoder().encode('{"private":"'));
+        },
+      });
+      return new Response(body, { status, headers: { "Content-Type": "application/json" } });
+    },
+  });
+  try {
+    const client = createCoboClient({
+      origin: server.url.origin,
+      timeoutMs: 150,
+      async fetch(url, request) {
+        const response = await fetch(url, request);
+        received.push(response.status);
+        return response;
+      },
+    });
+    await expect(client.workbench()).rejects.toMatchObject({ code: "unauthorized", status: 401 });
+    await expect(client.markRead("n")).rejects.toMatchObject({ code: "network" });
+    await expect(client.webhookConfig("l")).rejects.toMatchObject({ code: "network" });
+    expect(received).toEqual([401, 200, 200]);
+  } finally {
+    await server.stop(true);
+  }
+});
+
+test("caller cancellation keeps its reason before dispatch and while consuming JSON", async () => {
+  const reading = Promise.withResolvers<void>();
+  const response = new Response(
+    new ReadableStream({ pull: () => reading.resolve() }, { highWaterMark: 0 }),
+  );
+  const attempts: RequestInit[] = [];
+  const client = createCoboClient({
+    async fetch(_, request) {
+      attempts.push(request);
+      return response;
+    },
+  });
+  const reason = new Error("cancelled by caller");
+  await expect(client.workbench(AbortSignal.abort(reason))).rejects.toBe(reason);
+  expect(attempts).toHaveLength(0);
+  const controller = new AbortController();
+  const pending = client.workbench(controller.signal);
+  await reading.promise;
+  controller.abort(reason);
+  await expect(pending).rejects.toBe(reason);
+  expect(attempts[0].signal?.reason).toBe(reason);
+});
+
+test("successful SSE and file streams outlive the deadline and retain caller cancellation", async () => {
+  const controller = new AbortController();
+  const requests: RequestInit[] = [];
+  const events = new TransformStream<Uint8Array>();
+  const writer = events.writable.getWriter();
+  const client = createCoboClient({
+    timeoutMs: 10,
+    async fetch(url, request) {
+      requests.push(request);
+      if (url.endsWith("/events")) return new Response(events.readable, { headers });
+      return new Response("file");
+    },
+  });
+  const file = { type: "artifact.open", ...origin, artifactId: "doc" } as const;
+  const stream = client.watch(initial, controller.signal);
+  const pending = stream.next();
+  const preview = await client.previewArtifact(file, controller.signal);
+  const download = await client.downloadArtifact(file, controller.signal);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  await writer.write(new TextEncoder().encode(frame(11, delta("hi"))));
+  expect((await pending).value).toMatchObject({ cursor: 11 });
+  expect(await preview.text()).toBe("file");
+  expect(await download.text()).toBe("file");
+  for (const request of requests) expect(request.signal?.aborted).toBeFalse();
+  controller.abort();
+  for (const request of requests) expect(request.signal?.aborted).toBeTrue();
+  expect((await stream.next()).done).toBeTrue();
+});
 
 test("live HTTP resumes from the last complete event only, ignores replays and accepts a fresh snapshot", async () => {
   const ids: (string | null)[] = [];

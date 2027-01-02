@@ -1,12 +1,13 @@
 import type { ThreadItem } from "@cobo/protocol";
 import { BotAvatar, Button } from "@cobo/ui";
-import { ArrowDown, ArrowUp, ArrowUpRight, LoaderCircle } from "lucide-react";
+import { ArrowDown, ArrowUp, ArrowUpRight, Undo2 } from "lucide-react";
 import { Fragment, useCallback, useLayoutEffect, useRef, useState } from "react";
 import { PreviewResized } from "./artifact";
 import { actionError, useAction, useCobo } from "./connection";
 import { conversationRows, timeLabel } from "./conversation-model";
 import { Handoff } from "./handoff";
 import { Interaction } from "./interactions";
+import { Outbox, type Outgoing } from "./outbox";
 import { InlineText, Prose } from "./prose";
 import type { Member } from "./team-model";
 
@@ -37,7 +38,24 @@ function Recheck({ messageId }: { messageId: string }) {
   );
 }
 
-function Message({ item, continued, bot }: { item: ThreadItem; continued: boolean; bot: Member }) {
+type Recovery = {
+  retry: (item: Outgoing) => void;
+  edit?: (item: Outgoing) => void;
+};
+
+function Message({
+  item,
+  continued,
+  bot,
+  outgoing,
+  retry,
+  edit,
+}: {
+  item: ThreadItem;
+  continued: boolean;
+  bot: Member;
+  outgoing?: Outgoing;
+} & Recovery) {
   const { t, snapshot } = useCobo();
   if (item.role === "user") {
     return (
@@ -51,6 +69,19 @@ function Message({ item, continued, bot }: { item: ThreadItem; continued: boolea
             ) : null,
           )}
         </div>
+        {outgoing?.failure && (
+          <div role="alert" className="actions">
+            {outgoing.failure === "rejected"
+              ? t("发送失败", "Not sent")
+              : t("未确认送达", "Delivery unconfirmed")}
+            {outgoing.failure === "rejected" && edit && (
+              <Button onClick={() => edit(outgoing)}>{t("编辑", "Edit")}</Button>
+            )}
+            <Button tone="soft" onClick={() => retry(outgoing)}>
+              {t("重试", "Retry")}
+            </Button>
+          </div>
+        )}
         {item.status === "failed" && (
           <p role="alert">
             {t(
@@ -111,11 +142,15 @@ function History({
   thread,
   bot,
   positions,
+  jump,
+  retry,
+  edit,
 }: {
   thread: ReturnType<typeof conversationRows>;
   bot: Member;
   positions: Map<string, number>;
-}) {
+  jump?: string;
+} & Recovery) {
   const { t, locale } = useCobo();
   const viewport = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
@@ -144,6 +179,11 @@ function History({
     followedTop.current = follow ? el.scrollTop : null;
     setHistory(!follow);
   }, []);
+  const lastJump = useRef(jump);
+  useLayoutEffect(() => {
+    if (jump !== lastJump.current) syncPosition("jump");
+    lastJump.current = jump;
+  }, [jump, syncPosition]);
   const previewResized = useCallback(() => syncPosition("card"), [syncPosition]);
   useLayoutEffect(() => {
     const el = viewport.current!;
@@ -177,11 +217,26 @@ function History({
       >
         <div ref={content} className="messages">
           <PreviewResized value={previewResized}>
-            {thread.map(({ item, time, continued }) => (
-              <Fragment key={"role" in item ? item.id : `job:${item.id}`}>
+            {thread.map(({ item, time, continued, outgoing }) => (
+              <Fragment
+                key={
+                  !("role" in item)
+                    ? `job:${item.id}`
+                    : item.clientRequestId
+                      ? `request:${item.clientRequestId}`
+                      : item.id
+                }
+              >
                 {time && <time dateTime={time.toISOString()}>{timeLabel(time, locale)}</time>}
                 {"role" in item ? (
-                  <Message bot={bot} item={item} continued={continued} />
+                  <Message
+                    bot={bot}
+                    item={item}
+                    continued={continued}
+                    outgoing={outgoing}
+                    retry={retry}
+                    edit={edit}
+                  />
                 ) : (
                   <Handoff job={item} />
                 )}
@@ -209,37 +264,51 @@ function History({
   );
 }
 
-type Draft = { text: string; busy?: boolean; error?: string };
+type Draft = { text: string; error?: string; saved?: string[] };
 
 export function Conversation({ bot }: { bot: Member }) {
-  const { t, snapshot, sendMessage, apply, botId } = useCobo();
-  const thread = conversationRows(snapshot!, botId);
+  const { t, snapshot, api, consent, approved, apply, team, botId } = useCobo();
+  const [outbox] = useState(() => new Outbox(snapshot!));
+  const [pending, setPending] = useState(outbox.items);
+  useLayoutEffect(
+    () =>
+      outbox.sync(
+        { snapshot: snapshot!, team, approved, apply, sendMessage: api.sendMessage },
+        setPending,
+      ),
+    [outbox, pending, snapshot, team, approved, apply, api],
+  );
+  const thread = conversationRows(snapshot!, botId, pending);
   const [positions] = useState(() => new Map<string, number>());
+  const [jump, setJump] = useState<string>();
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
-  const { text: draft, busy, error } = drafts[botId] ?? { text: "" };
+  const { text: draft, error, saved = [] } = drafts[botId] ?? { text: "" };
   const input = useRef<HTMLTextAreaElement>(null);
-  const accepting = useRef(new Set<string>());
   const empty = !thread.length;
-  const available =
-    !busy && (snapshot!.agent || (bot.status !== "thinking" && bot.status !== "working"));
-  const canSend = available && !!draft.trim();
-  function update(edit: (current: Draft) => Draft) {
-    setDrafts((previous) => ({ ...previous, [botId]: edit(previous[botId] ?? { text: "" }) }));
+  const canSend = !!draft.trim();
+  function update(text: string, change: Omit<Draft, "text"> = {}) {
+    setDrafts((previous) => ({ ...previous, [botId]: { text, saved, ...change } }));
   }
-  async function send(starter?: string) {
-    if (!available || accepting.current.has(botId) || !(starter ?? draft).trim()) return;
-    accepting.current.add(botId);
-    const submitted = { text: draft, busy: true };
-    update(() => submitted);
+  function send(source?: string | Outgoing) {
+    const text = typeof source === "string" ? source : (source?.text ?? draft);
+    if (!text.trim()) return;
     try {
-      input.current?.focus();
-      await apply(sendMessage({ text: starter ?? draft, botId }));
-      update((current) => ({ text: !starter && current === submitted ? "" : current.text }));
+      consent();
+      if (typeof source === "object") outbox.retry(source);
+      else {
+        setJump(outbox.enqueue(botId, text));
+        update("", source && draft ? { saved: [draft, ...saved] } : {});
+      }
+      input.current?.focus({ preventScroll: true });
     } catch (cause) {
-      update(({ text }) => ({ text, error: actionError(cause, t, snapshot?.agent) }));
-    } finally {
-      accepting.current.delete(botId);
+      update(draft, { error: actionError(cause, t, snapshot?.agent) });
     }
+  }
+  function edit(item: Outgoing) {
+    const text = outbox.takeDraft(item);
+    if (text === undefined) return;
+    update(text);
+    input.current?.focus({ preventScroll: true });
   }
   useLayoutEffect(() => {
     if (CSS.supports("field-sizing", "content")) return;
@@ -262,12 +331,7 @@ export function Conversation({ bot }: { bot: Member }) {
               aria-label={t("快捷提问", "Conversation starters")}
             >
               {bot.starters.map((prompt) => (
-                <button
-                  key={prompt}
-                  type="button"
-                  disabled={!available}
-                  onClick={() => send(prompt)}
-                >
+                <button key={prompt} type="button" onClick={() => send(prompt)}>
                   <ArrowUpRight size={16} />
                   {prompt}
                 </button>
@@ -276,7 +340,15 @@ export function Conversation({ bot }: { bot: Member }) {
           )}
         </div>
       ) : (
-        <History key={botId} thread={thread} positions={positions} bot={bot} />
+        <History
+          key={botId}
+          thread={thread}
+          positions={positions}
+          bot={bot}
+          jump={jump}
+          retry={send}
+          edit={draft ? undefined : edit}
+        />
       )}
       <div className="compose-area">
         {error && <p role="alert">{error}</p>}
@@ -284,7 +356,7 @@ export function Conversation({ bot }: { bot: Member }) {
           className="composer"
           onSubmit={(event) => {
             event.preventDefault();
-            void send();
+            send();
           }}
         >
           <textarea
@@ -295,10 +367,7 @@ export function Conversation({ bot }: { bot: Member }) {
             aria-label={t("消息", "Message")}
             placeholder={t(`给 ${bot.name} 发消息…`, `Message ${bot.name}…`)}
             value={draft}
-            onChange={(event) => {
-              const text = event.target.value;
-              update((current) => ({ ...current, text }));
-            }}
+            onChange={(event) => update(event.target.value)}
             onKeyDown={(event) => {
               if (
                 event.key !== "Enter" ||
@@ -313,6 +382,20 @@ export function Conversation({ bot }: { bot: Member }) {
               if (canSend) event.currentTarget.form?.requestSubmit();
             }}
           />
+          {!draft && saved.length > 0 && (
+            <Button
+              type="button"
+              icon
+              title={t("恢复草稿", "Restore draft")}
+              aria-label={t("恢复草稿", "Restore draft")}
+              onClick={() => {
+                update(saved[0], { saved: saved.slice(1) });
+                input.current?.focus({ preventScroll: true });
+              }}
+            >
+              <Undo2 size={18} />
+            </Button>
+          )}
           <Button
             tone={canSend ? "primary" : "soft"}
             icon
@@ -320,7 +403,7 @@ export function Conversation({ bot }: { bot: Member }) {
             type="submit"
             aria-label={t("发送", "Send")}
           >
-            {busy ? <LoaderCircle className="spin" size={20} /> : <ArrowUp size={22} />}
+            <ArrowUp size={22} />
           </Button>
         </form>
       </div>

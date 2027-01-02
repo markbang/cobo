@@ -1,5 +1,10 @@
 import { ProductId } from "@cobo/protocol";
-import { SETTLED_TURN_STATUSES, type CohubClient, type SessionTurnResponse } from "@neta-art/cohub";
+import {
+  HttpError,
+  SETTLED_TURN_STATUSES,
+  type CohubClient,
+  type SessionTurnResponse,
+} from "@neta-art/cohub";
 import { z } from "zod";
 import { fail } from "../errors";
 import { verifyNative } from "./native";
@@ -112,10 +117,28 @@ export async function prepareAgent(
   allowFollowup = false,
 ) {
   const target = space.session(sessionId);
-  const { session } = await getMainSession(space, user, sessionId);
-  verifyMain(session, space, user, sessionId);
+  // A message needs both reads even for a busy session. Drain both before any setup or rotation.
+  const [main, mounts] = await Promise.allSettled([
+    getMainSession(space, user, sessionId).then(({ session }) => {
+      verifyMain(session, space, user, sessionId);
+      return session;
+    }),
+    allowFollowup ? mounted(space, modSpaceId) : undefined,
+  ]);
+  // A denial outranks a transient error. Only surface a rotation fault after the mount gate.
+  if (
+    mounts.status === "rejected" &&
+    mounts.reason instanceof HttpError &&
+    mounts.reason.status === 403
+  )
+    throw mounts.reason;
+  if (main.status === "rejected" && !(main.reason instanceof MainSessionFault)) throw main.reason;
+  if (mounts.status === "rejected") throw mounts.reason;
+  if (allowFollowup && busy && !mounts.value) fail("conflict");
+  if (main.status === "rejected") throw main.reason;
+  const session = main.value;
   if (session.activeTurn && !allowFollowup) fail("conflict");
-  let mount = await mounted(space, modSpaceId);
+  let mount = allowFollowup ? mounts.value : await mounted(space, modSpaceId);
   const identity = () =>
     typeof mount?.id === "string" &&
     mount.id.trim() &&

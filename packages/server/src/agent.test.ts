@@ -58,6 +58,8 @@ function fixture() {
     passes: [] as Prompt[],
     memorySessions: new Set<string>(),
     reads: [] as string[],
+    requests: [] as string[],
+    mountRead: undefined as PromiseWithResolvers<void> | undefined,
     unexpected: [] as string[],
     verifying: Promise.withResolvers<void>(),
     release: Promise.withResolvers<void>(),
@@ -99,6 +101,9 @@ function fixture() {
       const space = { id: spaceId, userUuid: fault === "foreign" ? "elsewhere" : userUuid };
       const root = `/api/spaces/${spaceId}`;
       const body = req.method === "POST" ? await req.json() : null;
+      observed.requests.push(
+        `${req.method} ${path}${body?.paths ? ` ${[...body.paths].sort().join(" ")}` : ""}`,
+      );
       if (path === `${root}/fs/files` && req.method === "POST") {
         const files = [],
           errors = [];
@@ -160,6 +165,7 @@ function fixture() {
           if (fault !== "not-mounted") mounted.add(spaceId);
           return json({ ok: true });
         }
+        observed.mountRead?.resolve();
         const mod = {
           ...observed.mount,
           spaceId,
@@ -247,7 +253,10 @@ function fixture() {
       };
       const base = `/api/sessions/${sessionId}`;
       if (sessionId?.startsWith(`${spaceId}-`)) {
-        if (path === base) return json({ session, space });
+        if (path === base) {
+          await observed.mountRead?.promise;
+          return json({ session, space });
+        }
         if (path === `${base}/turns/index`) return json({ session, turns: [], hasMore: false });
         if (observed.memorySessions.has(sessionId)) {
           if (isPrompt) observed.passes.push(body);
@@ -381,6 +390,7 @@ function fixture() {
     },
   });
   cleanups.push(async () => {
+    observed.mountRead?.resolve();
     observed.release.resolve();
     await upstream.stop(true);
     rmSync(dir, { recursive: true, force: true });
@@ -1003,6 +1013,48 @@ test("only changes to the transmitted shared and personal hints refresh the full
   expect(cleared).toHaveProperty("roleVersion");
   expect(cleared).not.toHaveProperty("preferences");
   expect(await ask()).not.toHaveProperty("bot");
+});
+
+test("ready messages verify the current role and all team memory in one SDK request", async () => {
+  const { start, observed, notes } = fixture();
+  const { alice } = start();
+  const owner = (await alice.workbench()).viewer.id;
+  const send = (text: string) => alice.sendMessage({ text }, owner);
+  observed.fault = "failed";
+  await finish(alice, await send("First"));
+  const root = "/api/spaces/personal-alice";
+  const session = `/api/sessions/${observed.prompts[0].sessionId}`;
+  const role = notes.get("personal-alice/bots/cos/ROLE.md")!;
+  const memory = notes.get("personal-alice/memory/cobo.json")!;
+  observed.fault = "hold";
+  for (const busy of [false, true]) {
+    const text = busy ? "While busy" : "After setup";
+    const entries = [{ id: "hint", text, updatedAt: 100 }];
+    for (const [note, content] of [
+      [role, `${role.content}\n${text}\n`],
+      [memory, JSON.stringify({ ...JSON.parse(memory.content), entries })],
+    ] as const)
+      Object.assign(note, { content, size: Buffer.byteLength(content), mtimeMs: note.mtimeMs + 1 });
+    observed.requests.length = 0;
+    observed.mountRead = Promise.withResolvers<void>();
+    observed.verifying = Promise.withResolvers<void>();
+    const snapshot = await send(text);
+    await observed.verifying.promise;
+    const startTurn = observed.requests.indexOf(`GET ${root}/fs/stat`);
+    expect(startTurn).toBeGreaterThan(0);
+    expect(observed.requests.slice(1, 3).sort()).toEqual([`GET ${session}`, `GET ${root}/mods`]);
+    expect(observed.requests[0]).toBe(`GET ${root}`);
+    expect(observed.requests.slice(3, startTurn)).toEqual([
+      ...(!busy ? [`POST ${root}/commands`, "GET /api/tasks/check-alice"] : []),
+      `POST ${root}/fs/files bots/cos/ROLE.md bots/cos/memory/cobo.json bots/pm/memory/cobo.json memory/cobo.json`,
+    ]);
+    expect(snapshot.memory).toEqual(entries);
+    expect(JSON.parse(observed.prompts.at(-1)!.content[0].text)).toMatchObject({
+      roleVersion: digest(role.content),
+      preferences: { shared: [text] },
+    });
+  }
+  observed.release.resolve();
 });
 
 test("preflight requires a verified member role and versions local additions without changing chats", async () => {
