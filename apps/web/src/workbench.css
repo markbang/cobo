@@ -114,15 +114,49 @@ time {
   display: flex;
   flex-direction: column;
   block-size: 100dvh;
-  padding-block-start: env(safe-area-inset-top);
+}
+.desk {
+  --mast-pad: 16px;
+  --notice-height: 0px;
+  --mast-overlap: 0px;
+}
+.desk:has(.mast ~ :is(.banner, .actions)) {
+  --notice-height: 44px;
 }
 .mast {
   display: flex;
   flex: none;
   align-items: center;
   justify-content: space-between;
-  padding: 16px 24px;
+  padding: var(--mast-pad) 24px;
+  padding-block-start: calc(env(safe-area-inset-top) + var(--mast-pad));
   gap: 12px;
+  position: relative;
+  z-index: 1;
+  pointer-events: none;
+}
+.mast button {
+  pointer-events: auto;
+}
+@media (forced-colors: none) and (height >= 260px) {
+  .desk:has(.history) {
+    --mast-overlap: calc(
+      env(safe-area-inset-top) + 2 * var(--mast-pad) + 44px + var(--notice-height)
+    );
+  }
+  .desk:has(.history) .mast::before {
+    content: "";
+    position: absolute;
+    z-index: -1;
+    inset: 0 0 calc(-8px - var(--notice-height));
+    backdrop-filter: blur(5px);
+    background: linear-gradient(
+      var(--paper) env(safe-area-inset-top),
+      color-mix(in oklab, var(--paper) 64%, transparent),
+      transparent
+    );
+    mask-image: linear-gradient(black env(safe-area-inset-top), rgb(0 0 0 / 82%), transparent);
+  }
 }
 .identity,
 nav,
@@ -218,10 +252,13 @@ nav button {
   color: var(--on-accent);
   background: var(--accent);
 }
-.banner,
-.desk > .actions {
+.chat-page > .mast ~ :is(.banner, .actions) {
+  z-index: 1;
   align-self: center;
+  min-block-size: var(--notice-height);
   max-inline-size: min(92%, 680px);
+  background: var(--paper);
+  border-radius: var(--radius);
 }
 .banner button {
   color: var(--accent);
@@ -234,6 +271,7 @@ nav button {
 }
 
 .entrance {
+  padding-block-start: env(safe-area-inset-top);
   align-items: center;
   justify-content: safe center;
   text-align: center;
@@ -271,6 +309,9 @@ nav button {
   flex: 1;
   display: flex;
   flex-direction: column;
+}
+.conversation {
+  margin-block-start: calc(-1 * var(--mast-overlap));
 }
 .opening {
   overflow-y: auto;
@@ -376,20 +417,7 @@ nav button {
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-gutter: stable both-edges;
-  scroll-padding-block-start: 14px;
-}
-@media (forced-colors: none) {
-  .scroll:not(:focus-within)::before {
-    content: "";
-    display: block;
-    position: sticky;
-    inset-block-start: 0;
-    z-index: 1;
-    block-size: 10px;
-    margin-block-end: -10px;
-    background: linear-gradient(var(--paper), transparent);
-    pointer-events: none;
-  }
+  scroll-padding-block-start: calc(var(--mast-overlap) + 14px);
 }
 .scroll:focus-visible {
   outline-offset: -2px;
@@ -397,7 +425,7 @@ nav button {
 .messages {
   inline-size: min(760px, 100%);
   margin-inline: auto;
-  padding: 20px 20px 24px;
+  padding: calc(var(--mast-overlap) + 20px) 20px 24px;
   display: flex;
   flex-direction: column;
 }
@@ -737,10 +765,13 @@ dialog textarea {
   }
 }
 @media (width < 840px) {
+  .desk {
+    --mast-pad: clamp(4px, 1.5dvh, 12px);
+  }
   .mast {
     display: grid;
     grid-template-columns: 44px minmax(0, 1fr) 44px;
-    padding: clamp(4px, 1.5dvh, 12px) 14px;
+    padding-inline: 14px;
     justify-items: center;
   }
   .mast .tools {
@@ -761,12 +792,14 @@ dialog textarea {
   .dock button[aria-current] {
     color: var(--accent);
   }
-  .dock button[aria-current] svg {
-    stroke-width: 2.5;
-    background: var(--tint);
+  .dock button svg {
     box-sizing: content-box;
     padding: 7px 11px;
     border-radius: 18px;
+  }
+  .dock button[aria-current] svg {
+    stroke-width: 2.5;
+    background-color: var(--tint);
   }
   .dock .badge {
     position: absolute;
@@ -776,10 +809,6 @@ dialog textarea {
     line-height: 17px;
     padding-inline: 4px;
   }
-  .desk:has(> .work-panel[open]) > .dock {
-    visibility: hidden;
-  }
-  dialog.work-panel,
   dialog.member-details {
     inline-size: 100%;
     block-size: 100dvh;
@@ -793,7 +822,7 @@ dialog textarea {
 }
 @media (max-width: 640px) {
   .messages {
-    padding: 14px 14px 18px;
+    padding: calc(var(--mast-overlap) + 14px) 14px 18px;
   }
   dialog {
     margin-block-start: auto;
@@ -832,7 +861,7 @@ dialog textarea {
   .toggle span {
     transition: transform 150ms ease-out;
   }
-  dialog[open] {
+  dialog[open]:where(:modal) {
     animation: enter 180ms ease-out;
     --slide: translateX(14px);
   }

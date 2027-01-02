@@ -48,7 +48,10 @@ export function PanelScope({
   const choices: Scope[] = memory ? ["team", "bot"] : ["bot", "team"];
   useEffect(() => {
     const drawer = scope.current?.closest("dialog");
-    const reset = () => onChange(memory ? "team" : "bot");
+    const reset = () => {
+      if (!drawer?.open && matchMedia("(min-width: 840px)").matches)
+        onChange(memory ? "team" : "bot");
+    };
     drawer?.addEventListener("close", reset);
     return () => drawer?.removeEventListener("close", reset);
   }, [memory, onChange]);

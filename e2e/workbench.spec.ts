@@ -34,7 +34,9 @@ async function checkWidth(page: Page) {
   ).toEqual([page.viewportSize()!.width, page.viewportSize()!.width]);
   expect(
     await page
-      .locator("dialog[open], dialog[open] .drawer-content, .dock:visible")
+      .locator(
+        "dialog[open], dialog[open] .drawer-content, .work-panel:visible, .work-panel:visible .drawer-content, .dock:visible",
+      )
       .evaluateAll((nodes) => nodes.every((el) => el.scrollWidth === el.clientWidth)),
   ).toBe(true);
 }
@@ -53,16 +55,24 @@ async function switchPanels(page: Page) {
   const draft = "只列今天的重点";
   const composer = page.getByRole("textbox", { name: "消息" });
   await composer.fill(draft);
-  const dock = page.locator(".dock:visible");
+  const dock = page.locator(".dock");
+  const original = await dock.evaluateHandle((el) => el);
+  const bounds = await dock.boundingBox();
   const titles = ["聊天", "动态", "交付物", "盯办", "记忆"];
   const labels = ["聊天", "待拍板 1", "交付物", "盯办", "记忆"];
   for (const index of [1, 2, 3, 4, 0]) {
     await dock.getByRole("button", { name: labels[index], exact: true }).tap();
     if (index) {
       const panel = page.getByRole("dialog", { name: titles[index], exact: true });
-      await expect(page.locator("dialog:modal:focus-within")).toHaveAccessibleName(titles[index]);
+      await expect(panel).toBeInViewport({ ratio: 1 });
+      await expect(page.getByRole("dialog")).toHaveCount(1);
+      await expect(panel).not.toHaveAttribute("aria-modal", "true");
+      expect(
+        await panel.evaluate((el) => el.contains(document.elementFromPoint(innerWidth / 2, 24))),
+      ).toBe(true);
       await expect(panel.getByRole("button", { name: "关闭" })).toBeInViewport({ ratio: 1 });
-      await expect(panel.getByRole("navigation")).toBeInViewport({ ratio: 1 });
+      await expect(panel.getByRole("navigation")).toHaveCount(0);
+      await expect(page.locator(".work-panel:focus-within, .dock:focus-within")).toHaveCount(1);
       if (index === 1) await expect(panel).toContainText("工作日几点看晨报？");
       if (index === 2) await expect(panel.locator(".empty")).toHaveText("暂无交付物");
       if (index === 3) await expect(panel.locator(".empty")).toHaveText("暂无盯办");
@@ -74,9 +84,14 @@ async function switchPanels(page: Page) {
     } else {
       await expect(page.getByRole("dialog")).toHaveCount(0);
       await expect(composer).toHaveValue(draft);
+      await expect(page.locator("main.conversation")).toBeInViewport({ ratio: 1 });
       await expect(button(page, "08:00")).toBeInViewport();
     }
+    await expect(page.locator("dialog:modal")).toHaveCount(0);
     await expect(dock).toHaveCount(1);
+    await expect(dock).toBeInViewport({ ratio: 1 });
+    expect(await dock.evaluate((el, first) => el === first, original)).toBe(true);
+    expect(await dock.boundingBox()).toEqual(bounds);
     await expect(dock.locator('[aria-current="page"]')).toHaveAccessibleName(labels[index]);
     const controls = dock.getByRole("button");
     await expect(controls).toHaveCount(5);
@@ -88,10 +103,7 @@ async function switchPanels(page: Page) {
     const active = await controls.nth(index).evaluate((el) => getComputedStyle(el).color);
     await expect(controls.nth((index + 1) % 5)).not.toHaveCSS("color", active);
     await checkWidth(page);
-    await page.screenshot({
-      path: test.info().outputPath(`phone-dock-${index}.png`),
-      animations: "disabled",
-    });
+    await page.screenshot({ path: test.info().outputPath(`phone-dock-${index}.png`) });
   }
   await page.setViewportSize({ width: 320, height: 340 });
   const history = page.locator(".scroll");
@@ -102,7 +114,9 @@ async function switchPanels(page: Page) {
   expect(await history.evaluate((el) => el.scrollHeight - el.clientHeight)).toBeGreaterThan(top);
   await button(page, "记忆").tap();
   const memory = page.getByRole("dialog", { name: "记忆" });
-  await expect(memory.getByRole("navigation")).toBeInViewport({ ratio: 1 });
+  await expect(memory).toBeInViewport({ ratio: 1 });
+  await expect(page.locator("dialog:modal")).toHaveCount(0);
+  await expect(dock).toBeInViewport({ ratio: 1 });
   await expect(memory.getByRole("button", { name: "关闭" })).toBeInViewport({ ratio: 1 });
   await checkWidth(page);
   await page.keyboard.press("Escape");

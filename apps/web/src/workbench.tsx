@@ -11,7 +11,7 @@ import {
   Repeat2,
   Settings2,
 } from "lucide-react";
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { Connection, useCobo, useConnection } from "./connection";
 import { Conversation } from "./conversation";
 import { Deliverables } from "./deliverables";
@@ -19,7 +19,9 @@ import { Feed, Settings } from "./feed";
 import { Landscape } from "./landscape";
 import { Loops } from "./loops";
 import { Memory } from "./memory";
+import { usePages, usePhone } from "./pages";
 import { Team } from "./team";
+import "./pages.css";
 
 function Retry() {
   const { retry, t } = useCobo();
@@ -60,7 +62,9 @@ function Entrance() {
 function Desk() {
   const { snapshot, t, failed, team, botId } = useCobo();
   const bot = team.find((member) => member.slug === botId)!;
-  const [panel, setPanel] = useState<string | null>(null);
+  const [selected, setPanel] = useState<string | null>(null);
+  const [visitedLibrary, setVisitedLibrary] = useState(false);
+  const mobile = usePhone();
   const { viewer, decisions, notifications } = snapshot!;
   const pending = decisions.filter((card) => card.status === "pending").length;
   const unread = notifications.filter((item) => item.readAt === null);
@@ -72,14 +76,41 @@ function Desk() {
       deliverables: {
         title: t("交付物", "Deliverables"),
         icon: FolderOpen,
-        content: <Deliverables />,
+        content: visitedLibrary && <Deliverables key={botId} />,
       },
       loops: { title: t("盯办", "Loops"), icon: Repeat2, content: <Loops /> },
-      memory: { title: t("记忆", "Memory"), icon: BookOpen, content: <Memory /> },
+      memory: { title: t("记忆", "Memory"), icon: BookOpen, content: <Memory key={botId} /> },
     }),
     settings: { title: t("设置", "Settings"), icon: Settings2, content: <Settings /> },
   };
   const items = Object.entries(panels);
+  const panel = selected && selected in panels ? selected : null;
+  const page = items.findIndex(([id]) => id !== "settings" && id === panel) + 1;
+  const desk = usePages(page, mobile);
+  const opener = useRef<{ id: string; target: HTMLElement } | null>(null);
+  useLayoutEffect(() => {
+    if (page || !opener.current) return;
+    const { id, target } = opener.current;
+    opener.current = null;
+    const fallback = mobile ? ".dock" : ".mast .tools";
+    const button = target.getClientRects().length
+      ? target
+      : desk.current!.querySelector<HTMLElement>(`${fallback} [data-panel="${id}"]`);
+    button?.focus({ preventScroll: true });
+  }, [page, mobile]);
+  function navigate(id: string, target: HTMLElement) {
+    if (panel === id) return;
+    const menu = target.closest("dialog");
+    menu?.close();
+    if (id !== "settings") {
+      opener.current = {
+        id,
+        target: menu ? desk.current!.querySelector<HTMLElement>(".switch-member")! : target,
+      };
+    }
+    if (id === "deliverables") setVisitedLibrary(true);
+    setPanel(id);
+  }
   function navigation(dock: boolean) {
     const chat = t("聊天", "Chat");
     return (
@@ -87,10 +118,13 @@ function Desk() {
         {dock && (
           <Button
             icon
-            aria-current={!panel ? "page" : undefined}
+            aria-current={!page ? "page" : undefined}
             title={chat}
             aria-label={chat}
-            onClick={() => setPanel(null)}
+            onClick={() => {
+              opener.current = null;
+              setPanel(null);
+            }}
           >
             <MessageCircle size={22} />
           </Button>
@@ -102,16 +136,13 @@ function Desk() {
           return (
             <Button
               key={id}
+              data-panel={id}
               aria-current={panel === id ? "page" : undefined}
               aria-haspopup="dialog"
               title={label}
               aria-label={count ? `${label} ${count}` : label}
               icon={dock || id === "settings"}
-              onClick={(event) => {
-                if (panel === id) return;
-                event.currentTarget.closest("dialog")?.close();
-                setPanel(id);
-              }}
+              onClick={(event) => navigate(id, event.currentTarget)}
             >
               <Icon size={dock ? 22 : 18} />
               {!dock && <span className="nav-title">{label}</span>}
@@ -125,41 +156,43 @@ function Desk() {
       </nav>
     );
   }
-  const dock = navigation(true);
+  const away = mobile && page !== 0;
   return (
-    <div className="desk">
-      <Team bot={bot}>{navigation(false)}</Team>
-      {failed ? (
-        <Retry />
-      ) : (
-        banner && (
-          <div className="banner">
-            <Button onClick={() => setPanel("feed")}>
-              <Bell size={15} />
-              <span>
-                {team.find((member) => member.slug === (banner.botId ?? "cos"))?.name} ·{" "}
-                {banner.title}
-              </span>
-              <ArrowRight size={15} />
-            </Button>
-          </div>
-        )
-      )}
-      <Conversation bot={bot} />
-      {dock}
+    <div className="desk" ref={desk}>
+      <div className="chat-page" inert={away} aria-hidden={away || undefined}>
+        <Team bot={bot}>{navigation(false)}</Team>
+        {failed ? (
+          <Retry />
+        ) : (
+          banner && (
+            <div className="banner">
+              <Button onClick={(event) => navigate("feed", event.currentTarget)}>
+                <Bell size={15} />
+                <span>
+                  {team.find((member) => member.slug === (banner.botId ?? "cos"))?.name} ·{" "}
+                  {banner.title}
+                </span>
+                <ArrowRight size={15} />
+              </Button>
+            </div>
+          )
+        )}
+        <Conversation bot={bot} />
+      </div>
       {items.map(([id, { title, content }]) => (
         <Drawer
           key={id}
           title={title}
           className={id === "settings" ? undefined : "work-panel"}
-          footer={id === panel && id !== "settings" && dock}
+          modal={!mobile || id === "settings"}
           closeLabel={t("关闭", "Close")}
           open={panel === id}
           onClose={() => setPanel((current) => (current === id ? null : current))}
         >
-          {(id !== "deliverables" || panel === id) && content}
+          {content}
         </Drawer>
       ))}
+      {navigation(true)}
     </div>
   );
 }

@@ -12,8 +12,9 @@ import {
   Presentation,
   Video,
 } from "lucide-react";
-import { useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useCobo } from "./connection";
+import { CoverPool } from "./cover-pool";
 import "./work.css";
 
 const formats = {
@@ -51,47 +52,57 @@ function coverLoaded(shell: Document | null) {
   );
 }
 
-type CoverProps = { src: string; title: string; scripted: boolean; paused: boolean };
+type CoverProps = { src: string; title: string; scripted: boolean };
+const covers = new CoverPool();
 
-function WorkCover({ src, title, scripted, paused }: CoverProps) {
+function WorkCover({ src, title, scripted }: CoverProps) {
   const { t } = useCobo();
   const cover = useRef<HTMLDivElement>(null);
   const [state, setState] = useState<"offscreen" | "loading" | "ready" | "failed">("offscreen");
-  const watching = !paused && state !== "failed";
-  useEffect(() => {
-    if (!watching) {
-      setState((current) => (current === "failed" ? current : "offscreen"));
-      return;
-    }
+  const failed = state === "failed";
+  useLayoutEffect(() => {
+    if (failed) return;
+    const target = cover.current!;
     let timer: number | undefined;
+    let inView = false;
+    function update() {
+      window.clearTimeout(timer);
+      if (!inView || target.closest("[inert]")) covers.hide(setState);
+      else if (covers.has(setState)) covers.show(setState);
+      else timer = window.setTimeout(() => covers.show(setState), 100);
+    }
+    // Inactive panels may still intersect while sliding or hidden in place.
+    const panels = new MutationObserver(update);
     const observer = new IntersectionObserver((entries) => {
-      const visible = entries.at(-1)?.isIntersecting;
-      window.clearTimeout(timer);
-      timer = window.setTimeout(
-        () => {
-          setState((current) => {
-            if (current === "failed") return current;
-            if (!visible) return "offscreen";
-            return current === "offscreen" ? "loading" : current;
-          });
-        },
-        visible ? 100 : 350,
-      );
+      inView = !!entries.at(-1)?.isIntersecting;
+      panels.disconnect();
+      if (inView) {
+        for (let node = target.parentElement; node; node = node.parentElement) {
+          panels.observe(node, { attributeFilter: ["inert"] });
+        }
+      }
+      update();
     });
-    observer.observe(cover.current!);
+    observer.observe(target);
     return () => {
+      observer.takeRecords();
       observer.disconnect();
+      panels.disconnect();
       window.clearTimeout(timer);
+      covers.release(setState);
     };
-  }, [watching]);
+  }, [failed]);
   useEffect(() => {
-    if (!watching || state !== "loading") return;
-    const timeout = setTimeout(() => setState("failed"), 30_000);
+    if (state !== "loading") return;
+    const timeout = setTimeout(
+      () => setState((current) => (current === "loading" ? "failed" : current)),
+      30_000,
+    );
     return () => clearTimeout(timeout);
-  }, [state, watching]);
+  }, [state]);
   return (
     <div ref={cover} className="work-cover" data-state={state}>
-      {watching && state !== "offscreen" && (
+      {(state === "loading" || state === "ready") && (
         <iframe
           title={`${t("封面", "Cover")} ${title}`}
           src={src}
@@ -101,7 +112,8 @@ function WorkCover({ src, title, scripted, paused }: CoverProps) {
           referrerPolicy="no-referrer"
           allow="autoplay 'none'; microphone 'none'; camera 'none'; geolocation 'none'; clipboard-read 'none'; clipboard-write 'none'; fullscreen 'none'; encrypted-media 'none'; web-share 'none'"
           onLoad={({ currentTarget }) => {
-            setState(coverLoaded(currentTarget.contentDocument) ? "ready" : "failed");
+            const next = coverLoaded(currentTarget.contentDocument) ? "ready" : "failed";
+            setState((current) => (current === "loading" ? next : current));
           }}
         />
       )}
@@ -166,11 +178,10 @@ export function Work({ card }: { card: WorkCard }) {
     <section className="work-card" data-type={workType}>
       {hasCover && (
         <WorkCover
-          key={embed}
+          key={`${embed}:${workType}:${visibility}`}
           src={`${embed}&cover=1`}
           title={title}
           scripted={workType === "web" || workType === "board"}
-          paused={active !== null}
         />
       )}
       <button

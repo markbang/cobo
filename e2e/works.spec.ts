@@ -122,6 +122,7 @@ async function checkCover(container: Locator, id: string, locale: string) {
   await expect(counter.locator("html")).toHaveAttribute("lang", locale);
   await expect(counter.locator("output")).toHaveText("0");
   await expect(counter.locator("button")).toHaveText("+1");
+  await expect(container).toHaveCSS("pointer-events", "auto");
   const box = await cover.evaluate((el) => {
     const { x, y, width, height } = el.getBoundingClientRect();
     const hit = document.elementFromPoint(x + width / 2, y + height / 2);
@@ -150,6 +151,60 @@ async function checkCover(container: Locator, id: string, locale: string) {
     [...png],
   );
   expect(contrast).toBeGreaterThan(100);
+}
+
+const readyCover = '.work-cover[data-state="ready"] iframe';
+
+// A web cover requests its shell, content and redirected asset; previews also redirect to the canonical page.
+const webCoverRequests = 3;
+const webPreviewRequests = 4;
+
+function workLoads(page: Page) {
+  const { origin } = new URL(page.url());
+  const loads = { covers: 0, previews: 0 };
+  page.on("request", (request) => {
+    // The cross-origin asset itself has no cover flag; its content redirect does.
+    const url = new URL((request.redirectedFrom() ?? request).url());
+    if (url.origin !== origin || !/^\/(?:w|api\/works)\//.test(url.pathname)) return;
+    if (url.searchParams.get("cover") === "1") loads.covers++;
+    else loads.previews++;
+  });
+  return loads;
+}
+
+async function reloadWorks(page: Page, reload: () => Promise<void>) {
+  // Count from the new document, not the publishing page's in-flight cover.
+  const loads = page
+    .waitForEvent("framenavigated", (frame) => frame === page.mainFrame())
+    .then(() => workLoads(page));
+  await reload();
+  return loads;
+}
+
+async function pinCover(shell: Locator) {
+  await expect(shell).toHaveCSS("opacity", "1");
+  const original = await shell.evaluateHandle((node: HTMLIFrameElement) => ({
+    node,
+    host: node.parentElement,
+    frame: node.contentWindow,
+    doc: node.contentDocument,
+  }));
+  return async () => {
+    expect(
+      await original.evaluate(
+        ({ node, host, frame, doc }, selector) =>
+          node.isConnected &&
+          node.parentElement === host &&
+          node.matches(selector) &&
+          frame !== null &&
+          node.contentWindow === frame &&
+          doc !== null &&
+          node.contentDocument === doc,
+        readyCover,
+      ),
+      "the ready cover must retain its iframe, browsing context and document",
+    ).toBe(true);
+  };
 }
 
 async function play(shell: FrameLocator | Page, locale: string, keyboard = false) {
@@ -239,7 +294,7 @@ const history = {
   answer: Array.from({ length: 48 }, (_, i) => `${i + 1}. 读数 ${i}`).join("\n"),
 };
 agentTest(
-  "offscreen covers unload and empty content failures leave the full work usable",
+  "ready covers survive scrolling and empty content failures leave the full work usable",
   [{ task: job.task, work: { title: "互动计数器", subtitle: "从零开始" } }, history],
   async ({ page, workspace, send, settled, reload }) => {
     const { origin } = new URL(page.url());
@@ -254,33 +309,48 @@ agentTest(
       throw new Error("Expected a work card");
     const { workId } = part.spec.component;
     mountWork(await readFile(join(workspace, "published.html")));
-    await reload();
+    const loads = await reloadWorks(page, reload);
     const chat = page.locator(".messages .work-card");
     const cover = chat.locator(".work-cover");
+    const panel = page.getByRole("dialog", { name: "交付物" });
+    const hosts = [await pinCover(chat.locator(readyCover))];
+    expect(loads.covers).toBe(webCoverRequests);
+    async function retained() {
+      for (const check of hosts) await check();
+      expect(loads.covers).toBe(2 * webCoverRequests);
+    }
     for (const width of [1440, 390]) {
       await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
       await checkCover(chat, workId, "zh-CN");
       await surface(page, "zh-CN", false, `chat-${width}`);
       await page.getByRole("button", { name: "交付物", exact: true }).click();
-      const panel = page.getByRole("dialog", { name: "交付物" });
+      if (width === 1440) hosts.push(await pinCover(panel.locator(readyCover)));
       await checkCover(panel, workId, "zh-CN");
       await surface(page, "zh-CN", false, `deliverables-${width}`);
       await panel.getByRole("button", { name: "关闭", exact: true }).click();
       await expect(panel).not.toBeVisible();
+      await retained();
     }
     await page.setViewportSize({ width: 320, height: 680 });
     await checkCover(chat, workId, "zh-CN");
     await surface(page, "zh-CN", false);
+    await retained();
     await settled(await send(history.task));
     await expect(cover).not.toBeInViewport();
-    await expect(cover).toHaveAttribute("data-state", "offscreen");
-    await expect(cover.locator("iframe")).toHaveCount(0);
+    await page.getByRole("button", { name: "交付物", exact: true }).click();
+    await checkCover(panel, workId, "zh-CN");
+    await retained();
+    await panel.getByRole("button", { name: "关闭", exact: true }).click();
+    await expect(panel).not.toBeVisible();
+    await expect(cover).not.toBeInViewport();
+    await retained();
     await cover.scrollIntoViewIfNeeded();
     await checkCover(chat, workId, "zh-CN");
     await page.setViewportSize({ width: 840, height: 800 });
     await cover.scrollIntoViewIfNeeded();
     await checkCover(chat, workId, "zh-CN");
     await surface(page, "zh-CN", false);
+    await retained();
 
     const inner = `${origin}/api/works/${workId}/content?cover=1&lang=zh-CN`;
     for (const status of [401, 403, 404, 503]) {
@@ -311,6 +381,145 @@ agentTest(
     expect(unexpected).toEqual([]);
   },
 );
+
+test.describe("mobile cover residency", () => {
+  test.use({
+    viewport: { width: 390, height: 844 },
+    isMobile: true,
+    hasTouch: true,
+    baseURL: async ({ baseURL }, use) => {
+      const server = spawn("bun", ["packages/server/test/cover-fixture.ts"], {
+        stdio: ["ignore", "pipe", "inherit"],
+        env: { PATH: process.env.PATH, HOME: process.env.HOME },
+      });
+      try {
+        const [origin] = await once(createInterface({ input: server.stdout }), "line");
+        expect(origin).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+        expect(origin).not.toBe(baseURL);
+        await use(origin);
+      } finally {
+        server.kill();
+      }
+    },
+  });
+
+  async function publish(page: Page, count: number) {
+    await page.goto("/api/auth/login");
+    const loads = workLoads(page);
+    const chat = page.locator(".messages .work-cover");
+    await tab("交付物");
+    await tab("聊天");
+    for (let i = 0; i < count; i++) {
+      await page.getByRole("textbox", { name: "消息" }).fill(i % 2 ? "私密作品" : "作品");
+      await page.getByRole("button", { name: "发送", exact: true }).tap();
+      await expect(page.getByText("我把过桥时看到的风景写成了三行诗。")).toHaveCount(i + 1);
+      await expect(chat.nth(i)).toHaveAttribute("data-state", "ready");
+    }
+    const links = await page
+      .locator(".messages .work-card a")
+      .evaluateAll((nodes) => nodes.map((node) => node.getAttribute("href")));
+    expect(new Set(links).size).toBe(2);
+    async function tab(name: string) {
+      const target = page.locator(".dock:visible").getByRole("button", { name });
+      await target.tap();
+      await expect(target).toHaveAttribute("aria-current", "page");
+      const view = name === "聊天" ? page.getByRole("main") : page.getByRole("dialog", { name });
+      await expect(view).toBeInViewport({ ratio: 1 });
+    }
+    const deliveries = page.getByRole("dialog", { name: "交付物" }).locator(".work-cover");
+    return { chat, deliveries, loads, tab };
+  }
+
+  async function show(cover: Locator) {
+    await cover.evaluate((node) => node.scrollIntoView({ block: "center", behavior: "instant" }));
+    await expect(cover).toBeInViewport({ ratio: 1 });
+    await expect(cover).toHaveAttribute("data-state", "ready");
+    const shell = cover.locator("iframe");
+    await expect(shell.contentFrame().locator("article")).toContainText("一只白鹭站在桥下");
+    const box = (await cover.boundingBox())!;
+    expect(box.width / box.height).toBeCloseTo(16 / 10, 2);
+  }
+
+  test("both hosts keep their documents and load once across round trips and all five tabs", async ({
+    page,
+  }) => {
+    const { chat, deliveries, loads, tab } = await publish(page, 4);
+    const retained: Awaited<ReturnType<typeof pinCover>>[] = [];
+    async function traverse(covers: Locator, fromEnd: boolean) {
+      const order = fromEnd ? [3, 2, 1, 0] : [0, 1, 2, 3];
+      for (const i of order) {
+        const cover = covers.nth(i);
+        await show(cover);
+        retained.push(await pinCover(cover.locator("iframe")));
+      }
+      await expect(covers.nth(order[0])).not.toBeInViewport();
+      await show(covers.nth(order[0]));
+      await expect(covers.nth(order[3])).not.toBeInViewport();
+      await show(covers.nth(order[3]));
+      for (const check of retained) await check();
+    }
+    await traverse(chat, true);
+    expect(loads).toEqual({ covers: 4, previews: 0 });
+    await tab("动态");
+    const hidden = page.locator(".work-panel[inert] .work-cover");
+    await expect(hidden).toHaveCount(4);
+    await expect(hidden.locator("iframe")).toHaveCount(0);
+    // Redirect on first intersection in the browser, without racing a timer over Playwright.
+    const memory = page.locator(".dock").getByRole("button", { name: "记忆" });
+    await hidden.first().evaluate(
+      (cover, next) => {
+        const observer = new IntersectionObserver(([entry]) => {
+          if (!entry.isIntersecting || cover.closest("[inert]")) return;
+          observer.disconnect();
+          (next as HTMLButtonElement).click();
+        });
+        observer.observe(cover);
+      },
+      await memory.elementHandle(),
+    );
+    await page.locator(".dock").getByRole("button", { name: "交付物" }).tap();
+    await expect(memory).toHaveAttribute("aria-current", "page");
+    await expect(page.getByRole("dialog", { name: "记忆" })).toBeInViewport({ ratio: 1 });
+    await expect(hidden).toHaveCount(4);
+    await expect(hidden.locator("iframe")).toHaveCount(0);
+    expect(loads).toEqual({ covers: 4, previews: 0 });
+    await tab("交付物");
+    await traverse(deliveries, false);
+    expect(loads).toEqual({ covers: 8, previews: 0 });
+    await tab("盯办");
+    await tab("记忆");
+    await tab("聊天");
+    await show(chat.first());
+    await surface(page, "zh-CN", false, "retained-chat");
+    await tab("交付物");
+    await show(deliveries.last());
+    await surface(page, "zh-CN", false, "retained-deliverables");
+    for (const check of retained) await check();
+    expect(loads).toEqual({ covers: 8, previews: 0 });
+  });
+
+  test("sixteen visited hosts share a desk-wide budget of twelve cover frames", async ({
+    page,
+  }) => {
+    const { chat, deliveries, tab } = await publish(page, 8);
+    const frames = page.locator(".work-cover iframe");
+    expect(await frames.count()).toBe(8);
+    await tab("交付物");
+    await expect(deliveries).toHaveCount(8);
+    for (const cover of await deliveries.all()) {
+      await show(cover);
+      expect(await frames.count()).toBeLessThanOrEqual(12);
+    }
+    await expect(frames).toHaveCount(12);
+    const evicted = await chat.evaluateAll((covers) =>
+      covers.findIndex((cover) => !cover.querySelector("iframe")),
+    );
+    expect(evicted).toBeGreaterThanOrEqual(0);
+    await tab("聊天");
+    await show(chat.nth(evicted));
+    expect(await frames.count()).toBeLessThanOrEqual(12);
+  });
+});
 
 function scenario(mobile: boolean, locale: "zh-CN" | "en", dark: boolean) {
   const english = locale === "en";
@@ -388,8 +597,10 @@ function scenario(mobile: boolean, locale: "zh-CN" | "en", dark: boolean) {
         ).toEqual([`${origin}${durable}?view=wide#start`, origin + canonical]);
         const embed = `${durable}?embed=1&lang=${locale}`;
         const coverResponse = page.waitForResponse(origin + embed + "&cover=1");
-        await reload();
+        const loads = await reloadWorks(page, reload);
         await expect(chat).toHaveCount(1);
+        let retained = [await pinCover(chat.locator(readyCover))];
+        expect(loads.covers).toBe(webCoverRequests);
         await checkCover(chat, card.workId, locale);
         const response = await coverResponse;
         expect(response.status()).toBe(200);
@@ -408,9 +619,12 @@ function scenario(mobile: boolean, locale: "zh-CN" | "en", dark: boolean) {
         expect(fullLoads).toEqual([]);
         const draft = page.getByRole("main").getByRole("textbox");
         await draft.fill("next version");
-        const ready = page.locator('.work-cover[data-state="ready"] iframe');
-        async function preview(container: Locator, keyboard = false, instances = 1) {
-          await expect(ready).toHaveCount(instances);
+        const ready = page.locator(readyCover);
+        let previousHosts = 0;
+        async function preview(container: Locator, keyboard = false) {
+          await expect(ready).toHaveCount(retained.length);
+          const { covers, previews } = loads;
+          expect(covers).toBe((previousHosts + retained.length) * webCoverRequests);
           const button = container.getByRole("button", {
             name: english ? /^Preview work / : /^预览作品 /,
           });
@@ -434,7 +648,7 @@ function scenario(mobile: boolean, locale: "zh-CN" | "en", dark: boolean) {
             "fullscreen; clipboard-write; microphone; autoplay; encrypted-media; web-share",
           );
           await expect(frame).toHaveAttribute("title", card.title);
-          await expect(page.locator(".work-cover iframe")).toHaveCount(0);
+          for (const check of retained) await check();
           await expect(page.locator(".work-card dialog iframe")).toHaveCount(1);
           await play(frame.contentFrame(), locale);
           await expect(frame.contentFrame().locator("header")).toHaveCount(0);
@@ -456,8 +670,10 @@ function scenario(mobile: boolean, locale: "zh-CN" | "en", dark: boolean) {
           expect(heading.x + heading.width).toBeLessThanOrEqual(bounds.x);
           await close.click();
           await expect(drawer).toHaveCount(0);
-          await expect(ready).toHaveCount(instances);
+          await expect(ready).toHaveCount(retained.length);
           await expect(button).toBeFocused();
+          for (const check of retained) await check();
+          expect(loads).toEqual({ covers, previews: previews + webPreviewRequests });
         }
         await preview(chat);
         await preview(chat, true);
@@ -474,9 +690,12 @@ function scenario(mobile: boolean, locale: "zh-CN" | "en", dark: boolean) {
           const panel = page.getByRole("dialog", { name: /^(交付物|Deliverables)$/ });
           const item = panel.getByRole("article", { name: card.title, exact: true });
           await deliveries.click();
-          await preview(item, true, 2);
+          retained.push(await pinCover(item.locator(readyCover)));
+          await preview(item, true);
           await panel.getByRole("button", { name: /^(关闭|Close)$/ }).click();
           await expect(panel).not.toBeVisible();
+          for (const check of retained) await check();
+          expect(loads.covers).toBe(2 * webCoverRequests);
           if (mobile)
             await page.getByRole("button", { name: /^(切换成员|Switch teammate)/ }).click();
           await page
@@ -485,7 +704,10 @@ function scenario(mobile: boolean, locale: "zh-CN" | "en", dark: boolean) {
             .click();
           await deliveries.click();
           await expect(item).toHaveCount(0);
+          await expect(ready).toHaveCount(0);
+          previousHosts = retained.length;
           await panel.getByRole("radio", { name: /^(全部|All bots)$/ }).check();
+          retained = [await pinCover(item.locator(readyCover))];
           await expect(item).toContainText("CoS");
           const time = await page.evaluate(
             ({ stamp, locale }) =>

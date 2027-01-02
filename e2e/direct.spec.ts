@@ -53,11 +53,46 @@ test("chat-only workbench keeps teammates and decisions, without automation or f
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(nav.getByRole("button")).toHaveCount(2);
   await expect(nav.getByRole("button", { name: "Chat" })).toHaveAttribute("aria-current", "page");
+  const dock = page.locator(".dock");
+  const original = await dock.evaluateHandle((el) => el);
+  const bounds = await dock.boundingBox();
+  const widths: number[][] = [];
+  async function checkDock() {
+    await expect(dock).toHaveCount(1);
+    await expect(dock).toBeInViewport({ ratio: 1 });
+    await expect(dock.getByRole("button")).toHaveCount(2);
+    expect(await dock.evaluate((el, first) => el === first, original)).toBe(true);
+    expect(await dock.boundingBox()).toEqual(bounds);
+    widths.push(
+      await page
+        .locator("html, body, .desk, .dock")
+        .evaluateAll((nodes) => nodes.map((node) => node.scrollWidth - node.clientWidth)),
+    );
+  }
+  await checkDock();
   await nav.getByRole("button", { name: "Inbox" }).click();
   const inbox = page.getByRole("dialog", { name: "Inbox" });
   await expect(inbox.locator(".empty")).toHaveText("No updates yet");
-  await expect(inbox.getByRole("navigation").getByRole("button")).toHaveCount(2);
-  await inbox.getByRole("button", { name: "Chat" }).click();
+  await expect(inbox).toBeInViewport({ ratio: 1 });
+  await inbox.getByRole("button", { name: "Close" }).click({ trial: true });
+  await checkDock();
+  await expect(inbox.getByRole("navigation")).toHaveCount(0);
+  await expect(page.locator("dialog:modal")).toHaveCount(0);
+  await expect(dock.locator('[aria-current="page"]')).toHaveAccessibleName("Inbox");
+  await dock.getByRole("button", { name: "Chat" }).click();
+  await expect(inbox).toBeHidden();
+  await expect(dock.locator('[aria-current="page"]')).toHaveAccessibleName("Chat");
+  const message = page.getByRole("textbox", { name: "Message" });
+  await expect(page.getByRole("main")).toBeInViewport({ ratio: 1 });
+  await expect(message).toBeInViewport({ ratio: 1 });
+  await message.click({ trial: true });
+  expect(
+    await message.evaluate((el) =>
+      el.checkVisibility({ opacityProperty: true, visibilityProperty: true }),
+    ),
+  ).toBe(true);
+  await checkDock();
+  expect(widths, "horizontal overflow in Chat → Inbox → Chat").toEqual(Array(3).fill([0, 0, 0, 0]));
   const details = page.getByRole("button", { name: "Teammate details · PM" });
   await details.click();
   const panel = page.getByRole("dialog", { name: "Teammate details" });
