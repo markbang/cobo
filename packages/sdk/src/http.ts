@@ -1,4 +1,4 @@
-import { ApiError, WorkbenchSnapshot } from "@cobo/protocol";
+import { ApiError } from "@cobo/protocol";
 
 export type ErrorCode = ApiError["error"] | "network" | "invalid_response";
 
@@ -15,41 +15,66 @@ export class CoboError extends Error {
 export type Transport = (url: string, init: RequestInit) => Promise<Response>;
 export type RequestApi = (path: string, init: RequestInit) => Promise<Response>;
 
-export function createRequest(origin: string, send: Transport): RequestApi {
-  return async (path, init) => {
-    let response: Response;
+type Schema<T> = { safeParse(value: unknown): { success: true; data: T } | { success: false } };
+
+export function createRequest(origin: string, send: Transport, timeoutMs = 30_000) {
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647)
+    throw new RangeError("timeoutMs must be a positive 32-bit integer");
+
+  function request(path: string, init: RequestInit): Promise<Response>;
+  function request<T>(path: string, init: RequestInit, schema: Schema<T>): Promise<T>;
+  async function request<T>(path: string, init: RequestInit, schema?: Schema<T>) {
+    init.signal?.throwIfAborted();
+    const deadline = new AbortController();
+    const signal = init.signal ? AbortSignal.any([init.signal, deadline.signal]) : deadline.signal;
+    const cancelled = Promise.withResolvers<never>();
+    const abort = () => cancelled.reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    let status = 0;
+    const timer = setTimeout(() => {
+      deadline.abort(new CoboError(status === 401 ? "unauthorized" : "network", status));
+    }, timeoutMs);
+
+    async function receive() {
+      let response: Response;
+      try {
+        response = await send(`${origin}/api${path}`, {
+          ...init,
+          signal,
+          mode: "same-origin",
+          credentials: "same-origin",
+          redirect: "error",
+          cache: "no-store",
+        });
+      } catch {
+        signal.throwIfAborted();
+        throw new CoboError("network");
+      }
+      signal.throwIfAborted();
+      if (!response.ok) {
+        status = response.status;
+        const parsed = ApiError.safeParse(await response.json().catch(() => null));
+        const fallback = status === 401 ? "unauthorized" : "invalid_response";
+        throw new CoboError(parsed.success ? parsed.data.error : fallback, status);
+      }
+      if (!schema) return response;
+      const parsed = schema.safeParse(await response.json().catch(() => null));
+      if (!parsed.success) throw new CoboError("invalid_response", response.status);
+      return parsed.data;
+    }
+
     try {
-      response = await send(`${origin}/api${path}`, {
-        ...init,
-        mode: "same-origin",
-        credentials: "same-origin",
-        redirect: "error",
-        cache: "no-store",
-      });
-    } catch {
-      init.signal?.throwIfAborted();
-      throw new CoboError("network");
+      return await Promise.race([receive(), cancelled.promise]);
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", abort);
     }
-    if (!response.ok) {
-      const parsed = ApiError.safeParse(await response.json().catch(() => null));
-      const fallback = response.status === 401 ? "unauthorized" : "invalid_response";
-      throw new CoboError(parsed.success ? parsed.data.error : fallback, response.status);
-    }
-    return response;
-  };
+  }
+  return request;
 }
 
-export function validate<T>(
-  schema: { safeParse(value: unknown): { success: true; data: T } | { success: false } },
-  value: unknown,
-): T {
+export function validate<T>(schema: Schema<T>, value: unknown): T {
   const parsed = schema.safeParse(value);
   if (!parsed.success) throw new CoboError("invalid_request");
-  return parsed.data;
-}
-
-export async function snapshot(response: Response): Promise<WorkbenchSnapshot> {
-  const parsed = WorkbenchSnapshot.safeParse(await response.json().catch(() => null));
-  if (!parsed.success) throw new CoboError("invalid_response", response.status);
   return parsed.data;
 }

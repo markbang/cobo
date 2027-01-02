@@ -11,9 +11,9 @@ import {
   UpdateLoop,
   UpdatePreferences,
   WebhookConfig,
-  type WorkbenchSnapshot,
+  WorkbenchSnapshot,
 } from "@cobo/protocol";
-import { CoboError, createRequest, snapshot, type Transport, validate } from "./http";
+import { CoboError, createRequest, type Transport, validate } from "./http";
 import { watch } from "./watch";
 
 export { CoboError, type ErrorCode } from "./http";
@@ -24,11 +24,16 @@ export interface ClientOptions {
   origin?: string;
   fetch?: Transport;
   retryMs?: number;
+  timeoutMs?: number;
 }
 
 export function createCoboClient(options: ClientOptions = {}) {
   const origin = options.origin ? new URL(options.origin).origin : "";
-  const request = createRequest(origin, options.fetch ?? globalThis.fetch.bind(globalThis));
+  const request = createRequest(
+    origin,
+    options.fetch ?? globalThis.fetch.bind(globalThis),
+    options.timeoutMs,
+  );
   const id = (value: string) => validate(ProductId, value);
   const botPath = (slug: BotId) => `/bots/${validate(BotId, slug)}`;
   const memoryPath = (botId?: BotId) =>
@@ -45,8 +50,9 @@ export function createCoboClient(options: ClientOptions = {}) {
     allowAgentFor?: string,
     key?: WriteKey,
   ) =>
-    snapshot(
-      await request(path, {
+    request(
+      path,
+      {
         method,
         headers: {
           ...(body !== undefined && { "Content-Type": "application/json" }),
@@ -57,7 +63,8 @@ export function createCoboClient(options: ClientOptions = {}) {
           }),
         },
         ...(body !== undefined && { body: JSON.stringify(body) }),
-      }),
+      },
+      WorkbenchSnapshot,
     );
 
   return {
@@ -67,7 +74,7 @@ export function createCoboClient(options: ClientOptions = {}) {
       if (response.status !== 204) throw new CoboError("invalid_response", response.status);
     },
     async workbench(signal?: AbortSignal) {
-      return snapshot(await request("/workbench", { signal }));
+      return request("/workbench", { signal }, WorkbenchSnapshot);
     },
     watch(initial: WorkbenchSnapshot, signal: AbortSignal) {
       return watch(request, initial, signal, options.retryMs ?? 1000);
@@ -130,10 +137,7 @@ export function createCoboClient(options: ClientOptions = {}) {
       return mutate("POST", `/loops/${id(loopId)}/run`, undefined, allowAgentFor, key);
     },
     async webhookConfig(loopId: string): Promise<WebhookConfig> {
-      const response = await request(`/loops/${id(loopId)}/webhook`, { method: "POST" });
-      const parsed = WebhookConfig.safeParse(await response.json().catch(() => null));
-      if (!parsed.success) throw new CoboError("invalid_response", response.status);
-      return parsed.data;
+      return request(`/loops/${id(loopId)}/webhook`, { method: "POST" }, WebhookConfig);
     },
   };
 }
