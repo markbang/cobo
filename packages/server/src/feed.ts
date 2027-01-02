@@ -17,6 +17,7 @@ import {
   messages,
   notifications,
   workers,
+  writeReceipts,
   type CoboDatabase,
 } from "./db";
 import { readMessage } from "./db/message";
@@ -213,25 +214,35 @@ export class Feed {
       memory: this.memory,
       ...(this.memoryUnavailable.length && { memoryUnavailable: this.memoryUnavailable }),
       thread: db
-        .select()
+        .select({ message: messages, clientRequestId: writeReceipts.clientRequestId })
         .from(messages)
+        .leftJoin(
+          writeReceipts,
+          and(eq(writeReceipts.userId, messages.userId), eq(writeReceipts.messageId, messages.id)),
+        )
         .where(eq(messages.userId, userId))
-        .orderBy(messages.createdAt, sql`rowid`)
+        .orderBy(messages.createdAt, sql`messages.rowid`)
         .all()
-        .map(({ itemJson, workJson, id, botId, cohubTurnId, agentPromptHash }) => ({
-          ...readMessage({ itemJson, workJson, id, botId }),
-          id,
-          botId,
-          canRecheck:
-            this.integration === "agent" &&
-            cohubTurnId &&
-            itemJson.role === "assistant" &&
-            itemJson.status === "failed" &&
-            !itemJson.parts.length &&
-            (agentPromptHash === null || itemJson.canRecheck)
-              ? true
-              : undefined,
-        })),
+        .map(
+          ({
+            message: { itemJson, workJson, id, botId, cohubTurnId, agentPromptHash },
+            clientRequestId,
+          }) => ({
+            ...readMessage({ itemJson, workJson, id, botId }),
+            ...(itemJson.role === "user" && clientRequestId && { clientRequestId }),
+            id,
+            botId,
+            canRecheck:
+              this.integration === "agent" &&
+              cohubTurnId &&
+              itemJson.role === "assistant" &&
+              itemJson.status === "failed" &&
+              !itemJson.parts.length &&
+              (agentPromptHash === null || itemJson.canRecheck)
+                ? true
+                : undefined,
+          }),
+        ),
       decisions: db
         .select()
         .from(decisions)

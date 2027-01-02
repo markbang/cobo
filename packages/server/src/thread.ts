@@ -21,6 +21,7 @@ import { acceptedBootstrap, ownsMain } from "./epoch-store";
 import { fail } from "./errors";
 import type { Workspace } from "./service";
 import { agentTask, botPrompt, chatSystem, digest, forBot } from "./team";
+import type { Receipt } from "./write-receipts";
 
 type Card = Extract<MessagePart, { type: "interaction" }>;
 type Choice = Exclude<InteractionSpec["component"], { kind: "options" | "artifact" | "work" }>;
@@ -261,12 +262,13 @@ function select(ctx: Workspace, action: InteractionAction) {
   return text;
 }
 
-export function send(ctx: Workspace, input: string | InteractionAction) {
+export function send(ctx: Workspace, input: string | InteractionAction, receipt?: Receipt) {
   const simulate = ctx.offline && ctx.simulate;
   const delivery = ctx.db.transaction(() => {
     const text = typeof input === "string" ? input : select(ctx, input);
     if (!publicContent(text)) fail("invalid_request");
     const user = addMessage(ctx, "user", [{ type: "markdown", text }]);
+    receipt?.message(user.id);
     if (ctx.feed.integration === "agent") return { user, text };
     const reply = addMessage(ctx, "assistant", []);
     const task =

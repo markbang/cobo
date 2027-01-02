@@ -231,6 +231,22 @@ export const messages = sqliteTable(
   ],
 );
 
+export const writeReceipts = sqliteTable(
+  "write_receipts",
+  {
+    userId: userId(),
+    clientRequestId: text("client_request_id").notNull(),
+    fingerprint: text("fingerprint").notNull(),
+    pendingId: text("pending_id"),
+    messageId: text("message_id").references(() => messages.id, { onDelete: "set null" }),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.userId, t.clientRequestId] }),
+    uniqueIndex("write_receipts_message").on(t.messageId),
+  ],
+);
+
 type Brief = Extract<DecisionCard, { kind: "brief" }>;
 type Resolution =
   | { optionId: string }

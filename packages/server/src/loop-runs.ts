@@ -20,6 +20,7 @@ import {
 } from "./loops";
 import type { Workspace } from "./service";
 import { forBot } from "./team";
+import type { Receipt } from "./write-receipts";
 
 type Loop = typeof loops.$inferSelect;
 type Submission = "manual" | "change" | "webhook";
@@ -298,11 +299,16 @@ export async function runLoop(
   ctx: Workspace,
   id: string,
   clientMessageId: string = crypto.randomUUID(),
+  receipt?: Receipt,
 ) {
   const loop = findLoop(ctx, id);
   if (!loop.enabled) fail("conflict");
+  receipt?.reserve(clientMessageId);
   const { turnId, record } = await submit(ctx, loop, clientMessageId, "manual");
-  record();
+  ctx.db.transaction(() => {
+    record();
+    receipt?.complete();
+  });
   ctx.feed.publish();
   if (ctx.feed.integration === "agent") ctx.background(observe(ctx, loop.id, turnId));
   await finishOffline(ctx, turnId);
