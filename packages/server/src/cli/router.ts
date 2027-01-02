@@ -13,7 +13,7 @@ import { automationCommand, authorizeLoopTurn } from "./automation";
 import { collaborationCommand, workerOwner } from "./collaboration";
 import { searchCommand } from "./search";
 import type { CliCall } from "./types";
-import { workbenchCommand } from "./workbench";
+import { readBotEdit, workbenchCommand } from "./workbench";
 
 const commands = {
   say: workbenchCommand,
@@ -121,6 +121,7 @@ async function deliver(workspace: Workspace, call: CliCall) {
   // A successful wake consumes the worker's grant to report. Only its exact ACK can be replayed.
   const ctx =
     existing && action === "wake" && source === "turn" ? workspace : authorized(workspace, call);
+  if (existing && action === "bot-update") readBotEdit(ctx, payload);
   db.transaction(() => bindReceipt(ctx, "cli", identity, [action, payload]));
   if (existing?.key === pending) fail("conflict");
   if (existing) return receipt.parse(JSON.parse(existing.key.slice(prefix.length)));

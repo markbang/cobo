@@ -215,6 +215,20 @@ async function fixture(sourcePrompt?: string) {
   return { app, service, db, post, feed, wakeups, prompts, owner, files };
 }
 
+test("only the active Bot may change its preset through a CLI callback", async () => {
+  const { post, feed } = await fixture();
+  const patch = { avatar: "plum" };
+  const before = feed.snapshot().bots!;
+  const cross = { slug: "pm", patch };
+  expect((await post("bot-update", cross, crypto.randomUUID())).status).toBe(403);
+  expect(feed.snapshot().bots).toEqual(before);
+  const key = crypto.randomUUID();
+  const own = { slug: "cos", patch };
+  expect((await post("bot-update", own, key)).status).toBe(200);
+  expect((await post("bot-update", cross, key)).status).toBe(403);
+  expect(feed.snapshot().bots!.find(({ slug }) => slug === "cos")).toMatchObject(patch);
+});
+
 test("search authorization excludes hooks, memory passes and retired main turns, including retries", async () => {
   const { db, post, owner, service, files } = await fixture();
   for (const path of ["memory/cobo.json", "bots/cos/memory/cobo.json"])

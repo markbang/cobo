@@ -90,6 +90,12 @@ function source(ctx: Workspace, call: CliCall) {
   return result.data;
 }
 
+export function readBotEdit(ctx: Workspace, payload: CliCall["payload"]) {
+  const input = parse(editBot, payload);
+  if (input.patch.avatar !== undefined && input.slug !== ctx.botId) fail("forbidden");
+  return input;
+}
+
 function check(value: unknown) {
   if (typeof value === "string") {
     if (!publicContent(value)) fail("invalid_request");
@@ -204,7 +210,7 @@ export async function workbenchCommand(ctx: Workspace, call: CliCall): Promise<o
       return { botId: input.slug };
     }
     case "bot-update": {
-      const input = parse(editBot, payload);
+      const input = readBotEdit(ctx, payload);
       check(input);
       await updateBot(ctx, input.slug, input.patch);
       return { botId: input.slug };

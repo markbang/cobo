@@ -550,7 +550,7 @@ test("all controlled cards preserve fallback and turn binding; only decisions en
 });
 
 test("preferences, team profiles and folded notifications use the same state as the workbench", async () => {
-  const { ctx, run } = await fixture();
+  const { ctx, run, turn } = await fixture();
   const preferences = { locale: "en", theme: "dark", notifications: false };
   await run("preferences-set", preferences);
   expect(await run("preferences-get")).toEqual({ preferences });
@@ -573,7 +573,9 @@ test("preferences, team profiles and folded notifications use the same state as 
     role: ctx.mainSessionId,
     instructions: "Follow https://cohub.live/docs",
   };
-  await run("bot-update", { slug: bot.slug, patch });
+  await expect(run("bot-update", { slug: bot.slug, patch })).rejects.toThrow("forbidden");
+  expect(ctx.feed.snapshot().bots!.find(({ slug }) => slug === bot.slug)).toMatchObject(bot);
+  await turn("Update my profile", editor).run("bot-update", { slug: bot.slug, patch });
   const roster = await run("bot-list");
   expect(roster).toMatchObject({
     bots: expect.arrayContaining([expect.objectContaining({ ...bot, ...patch })]),
@@ -605,7 +607,7 @@ test("preferences, team profiles and folded notifications use the same state as 
 });
 
 test("specialist profiles require visible duties and boundaries after merging partial edits", async () => {
-  const { ctx, run } = await fixture();
+  const { ctx, run, turn } = await fixture();
   const bot = {
     slug: "researcher",
     name: "研究员",
@@ -630,8 +632,11 @@ test("specialist profiles require visible duties and boundaries after merging pa
     await expect(patch({ [field]: "\u200b" })).rejects.toThrow("invalid_request");
   }
   expect(saved()).toMatchObject({ ...bot, name: "用户研究员" });
+  const self = turn("Update my avatar", forBot(ctx, bot.slug));
   ctx.db.update(bots).set({ antiJobs: null }).where(owner).run();
-  await expect(patch({ avatar: "plum" })).rejects.toThrow("invalid_request");
+  await expect(
+    self.run("bot-update", { slug: bot.slug, patch: { avatar: "plum" } }),
+  ).rejects.toThrow("invalid_request");
   expect(saved()?.avatar).toBe(bot.avatar);
   await patch({ antiJobs: bot.antiJobs });
   const prompt = agentTask(forBot(ctx, bot.slug), "请介绍职责");
@@ -653,7 +658,10 @@ test("specialist profiles require visible duties and boundaries after merging pa
     outputDir: prompt.outputDir,
   });
   const pm = ctx.feed.snapshot().bots!.find(({ slug }) => slug === "pm")!;
-  await run("bot-update", { slug: "pm", patch: { avatar: "coral" } });
+  const edit = { slug: "pm", patch: { avatar: "coral" } };
+  await expect(run("bot-update", edit)).rejects.toThrow("forbidden");
+  expect(ctx.feed.snapshot().bots!.find(({ slug }) => slug === "pm")).toEqual(pm);
+  await turn("Update my avatar", forBot(ctx, "pm")).run("bot-update", edit);
   expect(ctx.feed.snapshot().bots!.find(({ slug }) => slug === "pm")).toEqual({
     ...pm,
     avatar: "coral",
