@@ -32,6 +32,9 @@
     background: var(--soft);
     border-radius: 50%;
   }
+  .mast > .cobo-mark {
+    background: radial-gradient(closest-side, var(--paper) 45%, transparent);
+  }
   .identity {
     max-inline-size: 100%;
   }
@@ -241,6 +244,10 @@ dialog.team-menu {
   }
   .mast > .cobo-mark {
     display: none;
+  }
+  .mast :is(.identity, .tools) {
+    background: color-mix(in oklab, var(--paper) 90%, transparent);
+    border-radius: 22px;
   }
   .rail-head {
     display: flex;
