@@ -265,9 +265,9 @@ nav button {
   max-inline-size: 100%;
 }
 .banner span {
-  max-block-size: 2lh;
-  overflow-y: auto;
-  text-align: start;
+  white-space: nowrap;
+  overflow: clip;
+  text-overflow: ellipsis;
 }
 
 .entrance {

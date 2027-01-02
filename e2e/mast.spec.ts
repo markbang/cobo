@@ -218,18 +218,15 @@ agentTest(
     await page.setViewportSize({ width: 320, height: 320 });
     await settled(await send(task));
     const banner = page.locator(".banner button");
+    await expect(banner).toHaveText(`CoS · ${noticeTitle}`);
     await expect(banner).toHaveAccessibleName(`CoS · ${noticeTitle}`);
-    expect(
-      await banner
-        .locator("span")
-        .evaluate(
-          (node) =>
-            node.scrollWidth === node.clientWidth && node.scrollHeight === node.clientHeight,
-        ),
-    ).toBe(true);
+    await expect(banner.locator("span")).toHaveCSS("text-overflow", "ellipsis");
+    expect(await banner.evaluate((node) => node.scrollWidth === node.clientWidth)).toBe(true);
+    await checkWidth(page);
     const mast = page.locator(".mast");
     await page.locator(".history .scroll").evaluate((node) => node.scrollTo(0, 0));
-    const notice = (await banner.boundingBox())!;
+    const notice = (await page.locator(".banner").boundingBox())!;
+    expect(notice.height).toBe(44);
     expect(notice.y).toBeGreaterThanOrEqual((await mast.boundingBox())!.height);
     expect((await page.locator(".messages time").first().boundingBox())!.y).toBeGreaterThan(
       notice.y + notice.height,
