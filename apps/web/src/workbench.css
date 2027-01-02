@@ -444,6 +444,7 @@ nav button {
 }
 .user [role="alert"] {
   margin-block-start: 6px;
+  justify-content: flex-end;
   text-align: end;
   text-wrap: balance;
 }
