@@ -8,7 +8,7 @@ import type {
 } from "@cobo/protocol";
 import { CoboError, createCoboClient, type WriteKey } from "@cobo/sdk";
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { newer, translator, type Locale } from "./model";
+import { translator, type Locale } from "./model";
 import { optimistic, unauthorized, ViewerWrites, type Changes } from "./state-writes";
 import { teamMembers } from "./team-model";
 
@@ -150,14 +150,12 @@ export function useConnection() {
         if (active.current?.viewerId !== initial.viewer.id) {
           active.current?.close();
           setChanges(new Map());
-          active.current = new ViewerWrites(initial.viewer.id, setChanges);
+          active.current = new ViewerWrites(initial, setChanges);
         }
-        setConfirmed((current) =>
-          current?.viewer.id === initial.viewer.id ? newer(current, initial) : initial,
-        );
+        setConfirmed(active.current.accept(initial));
         for await (const next of api.watch(initial, signal)) {
           if (signal.aborted || !active.current) return;
-          setConfirmed((current) => newer(current, next));
+          setConfirmed(active.current.accept(next));
         }
       } catch (error) {
         if (signal.aborted) return;
@@ -190,7 +188,7 @@ export function useConnection() {
       if (!owner || owner !== active.current || owner.viewerId !== viewerId) throw new Cancelled();
       if (!next) signOut();
       else if (next.viewer.id !== viewerId) throw new CoboError("invalid_response");
-      else setConfirmed((current) => newer(current, next));
+      else setConfirmed(owner.accept(next));
     } catch (error) {
       if (owner === active.current && owner?.viewerId === viewerId && unauthorized(error))
         signOut();
