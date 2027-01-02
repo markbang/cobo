@@ -7,11 +7,12 @@ const portrait = (page: Page) => page.locator(".mast h1 button");
 const capture = (page: Page, name: string) =>
   page.screenshot({ path: test.info().outputPath(`${name}.png`) });
 
-async function record(page: Page, action: () => Promise<void>) {
+async function record<T>(page: Page, action: () => Promise<T>) {
   const watch = await portrait(page).evaluateHandle(watchPortrait);
   let metrics;
+  let result;
   try {
-    await action();
+    result = await action();
   } finally {
     metrics = await watch.evaluate((stop) => stop());
     await writeFile(test.info().outputPath("avatar-frames.json"), JSON.stringify(metrics));
@@ -20,7 +21,7 @@ async function record(page: Page, action: () => Promise<void>) {
   expect(metrics.cls).toBe(0);
   expect(metrics.errors).toEqual([]);
   expect(metrics.frames.length).toBeGreaterThan(0);
-  return metrics.frames;
+  return { frames: metrics.frames, result };
 }
 
 portraitTest(
@@ -29,7 +30,7 @@ portraitTest(
     const mast = portrait(page);
     await shown(mast, ids.idle);
     expect(new Set(requests.map(({ id }) => id))).toEqual(new Set([ids.still, ids.idle]));
-    const frames = await record(page, async () => {
+    const { frames } = await record(page, async () => {
       for (const [slot, duration, previous] of [
         ["thinking", 1200, ids.idle],
         ["working", 8300, ids.thinking],
@@ -94,9 +95,11 @@ portraitTest(
       timestamps.push(metadata.timestamp! * 1000);
       void cdp.send("Page.screencastFrameAck", { sessionId });
     });
-    await record(page, async () => {
+    const {
+      result: { times, seeks },
+    } = await record(page, async () => {
       await cdp.send("Page.startScreencast", { format: "png", everyNthFrame: 1 });
-      const { times, seeks } = await video.evaluate((el: HTMLVideoElement) => {
+      const observations = await video.evaluate((el: HTMLVideoElement) => {
         const seeks: { time: number; ready: number; media: number; seeking: boolean }[] = [];
         function seek() {
           seeks.push({
@@ -121,43 +124,44 @@ portraitTest(
         });
       });
       await cdp.send("Page.stopScreencast");
-      const { png, pixels } = await page.evaluate(
-        async ({ images, x, y }) => {
-          const canvas = document.createElement("canvas");
-          canvas.width = 400;
-          canvas.height = Math.ceil(images.length / 10) * 40;
-          const context = canvas.getContext("2d", { willReadFrequently: true })!;
-          const pixels = [];
-          for (const [i, image] of images.entries()) {
-            const bytes = Uint8Array.from(atob(image), (char) => char.charCodeAt(0));
-            const bitmap = await createImageBitmap(new Blob([bytes]));
-            const left = (i % 10) * 40;
-            const top = Math.floor(i / 10) * 40;
-            context.drawImage(bitmap, x, y, 40, 40, left, top, 40, 40);
-            bitmap.close();
-            pixels.push([...context.getImageData(left + 20, top + 20, 1, 1).data]);
-          }
-          return { png: canvas.toDataURL().split(",")[1], pixels };
-        },
-        { images, x, y },
-      );
-      await writeFile(test.info().outputPath("loop.png"), Buffer.from(png, "base64"));
-      await writeFile(
-        test.info().outputPath("loop.json"),
-        JSON.stringify({ times, seeks, pixels, timestamps }),
-      );
-      expect(pixels.length).toBeGreaterThan(12);
-      const measured = seeks.filter(
-        ({ seeking, time }) =>
-          seeking &&
-          timestamps.some((stamp) => stamp <= time && stamp > time - 100) &&
-          timestamps.some((stamp) => stamp >= time && stamp < time + 100),
-      );
-      expect(measured.length).toBeGreaterThanOrEqual(2);
-      expect(
-        pixels.every(([r, g, b, a]) => r > 90 && r < 170 && g > 205 && b > 165 && a === 255),
-      ).toBe(true);
+      return observations;
     });
+    const { png, pixels } = await page.evaluate(
+      async ({ images, x, y }) => {
+        const canvas = document.createElement("canvas");
+        canvas.width = 400;
+        canvas.height = Math.ceil(images.length / 10) * 40;
+        const context = canvas.getContext("2d", { willReadFrequently: true })!;
+        const pixels = [];
+        for (const [i, image] of images.entries()) {
+          const bytes = Uint8Array.from(atob(image), (char) => char.charCodeAt(0));
+          const bitmap = await createImageBitmap(new Blob([bytes]));
+          const left = (i % 10) * 40;
+          const top = Math.floor(i / 10) * 40;
+          context.drawImage(bitmap, x, y, 40, 40, left, top, 40, 40);
+          bitmap.close();
+          pixels.push([...context.getImageData(left + 20, top + 20, 1, 1).data]);
+        }
+        return { png: canvas.toDataURL().split(",")[1], pixels };
+      },
+      { images, x, y },
+    );
+    await writeFile(test.info().outputPath("loop.png"), Buffer.from(png, "base64"));
+    await writeFile(
+      test.info().outputPath("loop.json"),
+      JSON.stringify({ times, seeks, pixels, timestamps }),
+    );
+    expect(pixels.length).toBeGreaterThan(12);
+    const measured = seeks.filter(
+      ({ seeking, time }) =>
+        seeking &&
+        timestamps.some((stamp) => stamp <= time && stamp > time - 100) &&
+        timestamps.some((stamp) => stamp >= time && stamp < time + 100),
+    );
+    expect(measured.length).toBeGreaterThanOrEqual(2);
+    expect(
+      pixels.every(([r, g, b, a]) => r > 90 && r < 170 && g > 205 && b > 165 && a === 255),
+    ).toBe(true);
   },
 );
 
@@ -168,7 +172,7 @@ portraitTest(
     const status = page.locator(".mast [role=status]");
     await shown(mast, ids.idle);
     let warm = 0;
-    const all = await record(page, async () => {
+    const { frames: all } = await record(page, async () => {
       push("thinking");
       await shown(mast, ids.thinking);
       const release = hold(ids.working);
@@ -257,7 +261,7 @@ portraitTest(
 for (const recovery of ["re-entry", "online"])
   portraitTest(
     `interrupted GIF and video fall back to still and recover on ${recovery}`,
-    async ({ page, ids, push, requests, cdp, hold }) => {
+    async ({ page, ids, push, requests, failures, cdp, hold }) => {
       const mast = portrait(page);
       await shown(mast, ids.idle);
       await record(page, async () => {
@@ -280,7 +284,13 @@ for (const recovery of ["re-entry", "online"])
           await failed;
           await shown(mast, ids.still);
           await capture(page, `failed-${slot}`);
+          const attempts = () => requests.filter(({ id }) => id === ids[slot]).length;
+          const failedAttempts = () => failures.filter(({ id }) => id === ids[slot]).length;
+          await expect.poll(() => attempts() - failedAttempts()).toBe(0);
+          const failedCount = failedAttempts();
+          expect(failedCount).toBeGreaterThan(0);
           await page.unroute(url);
+          const restored = page.waitForResponse(url);
           if (recovery === "re-entry") {
             push("done");
             await shown(mast, ids.idle);
@@ -294,10 +304,13 @@ for (const recovery of ["re-entry", "online"])
             await page.waitForFunction(() => navigator.onLine);
             await stream;
           }
+          const success = await restored;
+          expect(success.status()).toBe(slot === "thinking" ? 200 : 206);
+          expect(await success.finished()).toBeNull();
           const media = await shown(mast, ids[slot]);
           if (slot === "working") await expectPlaying(media);
-          expect(requests.filter(({ id }) => id === ids[slot])).toHaveLength(2);
           await capture(page, `recovered-${slot}`);
+          expect(attempts() - failedCount).toBe(1);
         }
       });
     },

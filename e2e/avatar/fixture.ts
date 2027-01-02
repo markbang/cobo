@@ -43,7 +43,8 @@ async function fixture(driver: Page, snapshot: WorkbenchSnapshot) {
 
   // Keep the browser on one origin. Forward native Range requests and split real responses,
   // which route.fulfill cannot do. Only the timing and the snapshot stream are scripted.
-  const holds = new Map<string, Promise<"send" | "interrupt">>();
+  const holds = new Map<string, PromiseWithResolvers<"send" | "interrupt">>();
+  const proxyErrors: Error[] = [];
   let stream: ServerResponse;
   const server = createServer((req, res) => {
     const path = req.url!;
@@ -57,16 +58,37 @@ async function fixture(driver: Page, snapshot: WorkbenchSnapshot) {
       return;
     }
     const headers = req.headers.range ? { range: req.headers.range } : {};
-    get(origin + path, { headers }, async (upstream) => {
+    const held = holds.get(path);
+    let cancelled = false;
+    function fail(error: NodeJS.ErrnoException) {
+      if (cancelled && (error.code === "ECONNRESET" || error.code === "ERR_STREAM_PREMATURE_CLOSE"))
+        return;
+      proxyErrors.push(error);
+      res.destroy();
+    }
+    res.on("error", fail);
+    const request = get(origin + path, { headers }, (upstream) => {
       res.writeHead(upstream.statusCode!, upstream.headers);
-      const held = holds.get(path);
-      if (!held) return upstream.pipe(res);
-      const bytes = await buffer(upstream);
-      const split = req.headers.range ? 1024 : 32;
-      res.write(bytes.subarray(0, split));
-      if ((await held) === "interrupt") res.destroy();
-      else if (!res.destroyed) res.end(bytes.subarray(split));
-    }).on("error", () => res.destroy());
+      if (!held) return upstream.on("error", fail).pipe(res);
+      void buffer(upstream)
+        .then(async (bytes) => {
+          if (res.destroyed) return;
+          const split = req.headers.range ? 1024 : 32;
+          res.write(bytes.subarray(0, split));
+          if ((await held.promise) === "interrupt") res.destroy();
+          else if (!res.destroyed) res.end(bytes.subarray(split));
+        })
+        .catch(fail);
+    }).on("error", fail);
+    res.once("close", () => {
+      if (res.writableFinished) return;
+      cancelled = true;
+      request.destroy();
+      if (held && holds.get(path) === held) {
+        holds.delete(path);
+        held.resolve("interrupt");
+      }
+    });
   });
   const page = await driver.context().newPage();
   const cdp = await page.context().newCDPSession(page);
@@ -74,6 +96,12 @@ async function fixture(driver: Page, snapshot: WorkbenchSnapshot) {
   await page.route("**/api/avatars/*", (route) => route.continue());
   await page.addInitScript(watchPlayback);
   const requests: { id: string; type: string; range?: string }[] = [];
+  const failures: { id: string; error: string }[] = [];
+  page.on("requestfailed", (request) => {
+    const path = new URL(request.url()).pathname;
+    if (path.startsWith("/api/avatars/"))
+      failures.push({ id: path.split("/").at(-1)!, error: request.failure()!.errorText });
+  });
   page.on("request", (request) => {
     const url = new URL(request.url());
     if (url.pathname.startsWith("/api/avatars/"))
@@ -88,6 +116,7 @@ async function fixture(driver: Page, snapshot: WorkbenchSnapshot) {
     cdp,
     ids,
     requests,
+    failures,
     bot,
     change,
     preferences: snapshot.viewer.preferences,
@@ -105,21 +134,28 @@ async function fixture(driver: Page, snapshot: WorkbenchSnapshot) {
     hold(id: string) {
       const gate = Promise.withResolvers<"send" | "interrupt">();
       const key = `/api/avatars/${id}`;
-      holds.set(key, gate.promise);
+      if (holds.has(key)) throw new Error(`Already holding ${key}`);
+      holds.set(key, gate);
       return (outcome: "send" | "interrupt" = "send") => {
-        holds.delete(key);
+        if (holds.get(key) === gate) holds.delete(key);
         gate.resolve(outcome);
       };
     },
     async close() {
+      for (const held of holds.values()) held.resolve("interrupt");
+      holds.clear();
       try {
-        await writeFile(test.info().outputPath("requests.json"), JSON.stringify({ ids, requests }));
+        await writeFile(
+          test.info().outputPath("requests.json"),
+          JSON.stringify({ ids, requests, failures }),
+        );
         expect(await page.pageErrors()).toEqual([]);
       } finally {
-        server.close();
+        const closed = new Promise<void>((resolve) => server.close(() => resolve()));
         server.closeAllConnections();
-        await page.close();
+        await Promise.all([closed, page.close()]);
       }
+      if (proxyErrors.length) throw new AggregateError(proxyErrors, "Avatar proxy failed");
     },
   };
 }
