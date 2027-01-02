@@ -208,8 +208,13 @@ for (const create of [true, false]) {
     page,
   }) => {
     const path = create ? "/api/loops" : `/api/loops/${await seedLoop(page)}/run`;
-    // Hold SSE too: the first successful write must be invisible until the browser retries.
-    const events = await hold(page, "/api/events", () => page.goto("/"));
+    // Keep a persistent matcher: expiring the last one-shot route resumes in-flight requests.
+    const release = Promise.withResolvers<void>();
+    await page.route("/api/events", async (route) => {
+      await release.promise;
+      await route.continue();
+    });
+    const [events] = await Promise.all([page.waitForRequest("/api/events"), page.goto("/")]);
     await button(page, "盯办").click();
     const loop = page.getByRole("article", { name: title });
     const form = page.getByRole("form", { name: "新建盯办" });
@@ -230,7 +235,10 @@ for (const create of [true, false]) {
     const accepted: WorkbenchSnapshot = await response.json();
     await first.abort();
     await expect(scope.getByRole("alert")).toBeVisible();
-    if (create) await expect(input).toHaveValue(title);
+    if (create) {
+      await expect(input).toHaveValue(title);
+      await expect(loop).toHaveCount(0);
+    } else await expect(loop.getByRole("status")).toHaveText("尚未触发");
     await widths(page);
     const [retry] = await Promise.all([page.waitForResponse(path), submit.click()]);
     expect(retry.ok()).toBe(true);
@@ -251,6 +259,10 @@ for (const create of [true, false]) {
     ]);
     await expect(loop.getByRole("status")).toContainText(create ? "尚未触发" : "已完成");
     await expect(page.getByRole("dialog").getByRole("alert")).toHaveCount(0);
-    await events.continue();
+    expect(events.existingResponse()).toBeNull();
+    release.resolve();
+    const stream = await events.response();
+    expect(stream?.status()).toBe(200);
+    expect(stream?.headers()["content-type"]).toContain("text/event-stream");
   });
 }
