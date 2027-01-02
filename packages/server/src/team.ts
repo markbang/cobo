@@ -197,7 +197,7 @@ function renderRole(current: string, data: string) {
   return render(before, data) + after;
 }
 
-export async function syncRole(ctx: Workspace): Promise<void> {
+export async function syncRole(ctx: Workspace) {
   const { feed, db, userId, space, botId } = ctx;
   if (feed.integration !== "agent" || feed.userId !== userId || feed.db !== db) fail("forbidden");
   if (forBot(ctx, botId).mainSessionId !== ctx.mainSessionId) fail("forbidden");
@@ -206,9 +206,11 @@ export async function syncRole(ctx: Workspace): Promise<void> {
   versions.set(space, cache);
   cache.set(slug, null);
   const path = `bots/${slug}/ROLE.md`;
-  const result = await updateSpaceText(space.files, path, (current) =>
-    renderRole(current?.content ?? "", data),
-  );
+  let reads = 0;
+  const result = await updateSpaceText(space.files, path, (current) => {
+    reads++;
+    return renderRole(current?.content ?? "", data);
+  });
   if (result.status === "conflict") fail("conflict");
   if (
     !result.value ||
@@ -216,6 +218,7 @@ export async function syncRole(ctx: Workspace): Promise<void> {
   )
     fail("unavailable");
   cache.set(slug, digest(result.value));
+  return { repaired: reads > 1 || result.status === "written" };
 }
 
 // Cache only verified content, never a workspace handle or a caller's credentials.

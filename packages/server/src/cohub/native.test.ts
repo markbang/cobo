@@ -338,6 +338,16 @@ test("only exact session GET 404 with a still-owned workspace proves absence", a
   }
 });
 
+test("a denied mount read cannot authorize rotation during message preflight", async () => {
+  const { state, space, commands } = await fixture();
+  const prepare = () => space.prepareAgent!(sessionId, "mod", false, true);
+  state.errors.set(readSession, [missing(), missing()]);
+  state.errors.set("GET /api/spaces/mine/mods", [rejected(403)]);
+  await expect(prepare()).rejects.toMatchObject({ status: 403 });
+  await expect(prepare()).rejects.toMatchObject({ reason: "missing", retrySafe: true });
+  expect(commands).toBeEmpty();
+});
+
 test.each([readSession, listTurns, sendPrompt])(
   "only session-specific hard rejection before acceptance can trigger rotation: %s",
   async (request) => {

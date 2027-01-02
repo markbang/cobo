@@ -85,6 +85,40 @@ async function fixture() {
   return { app, ctx, db, space, created, post, auth };
 }
 
+test.each(["saved", "retried", "dropped"])(
+  "role repair (%s) cannot publish a speculative memory snapshot",
+  async (result) => {
+    const { ctx, space } = await fixture();
+    const path = "memory/cobo.json";
+    const before = (await space.files.read(path))!;
+    const write = space.files.write.bind(space.files);
+    const update = (text: string) =>
+      write({
+        path,
+        content: JSON.stringify({
+          ...JSON.parse(before.content),
+          entries: [{ id: "shared", text, updatedAt: 1 }],
+        }),
+        encoding: "utf-8",
+      });
+    await update("Before repair");
+    spyOn(space.files, "write").mockImplementation(async (input) => {
+      expect(input.path).toBe("bots/cos/ROLE.md");
+      if (result === "dropped") return;
+      await write(input);
+      await update("After repair");
+      if (result === "retried") throw new HttpError("Version conflict", 409, null);
+    });
+    if (result === "dropped") {
+      await expect(prepareMain(ctx, true)).rejects.toThrow("unavailable");
+      expect(ctx.feed.memoryEntries).toBeEmpty();
+    } else {
+      await prepareMain(ctx, true);
+      expect(ctx.feed.memoryEntries).toMatchObject([{ text: "After repair" }]);
+    }
+  },
+);
+
 test("reset requires the same signed-in owner, explicit agent consent and an empty object", async () => {
   const { created, post, auth } = await fixture();
   const denied: Record<string, string>[] = [
