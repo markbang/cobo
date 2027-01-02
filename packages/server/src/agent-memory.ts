@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { BotId, type MemoryEntry } from "@cobo/protocol";
+import { HttpError } from "@neta-art/cohub";
 import { and, desc, eq } from "drizzle-orm";
 import {
   changeMemory,
@@ -9,6 +10,7 @@ import {
   type MemoryOp,
   type MemoryState,
 } from "../../cobo-cli/platform-mod/tools/memory-state";
+import type { SpaceText } from "./cohub";
 import { assistants, bots } from "./db";
 import { fail, parse } from "./errors";
 import type { Feed } from "./feed";
@@ -75,9 +77,12 @@ function visible(state: MemoryState, scope: Scope) {
   }));
 }
 
-type VerifyRole = (ctx: Workspace) => Promise<{ repaired: boolean }>;
+type Preflight = {
+  paths: string[];
+  verify: (files: ReadonlyMap<string, SpaceText | null>) => Promise<{ repaired: boolean }>;
+};
 
-async function load(ctx: Workspace, initialize: boolean, verifyRole?: VerifyRole): Promise<void> {
+async function load(ctx: Workspace, initialize: boolean, preflight?: Preflight): Promise<void> {
   const ids = scopes(ctx);
   const entries: MemoryEntry[] = [];
   const tombstones = new Map<Scope, string[]>();
@@ -87,10 +92,14 @@ async function load(ctx: Workspace, initialize: boolean, verifyRole?: VerifyRole
     tombstones.set(scope, state.forgotten);
     return visible(state, scope);
   }
-  for (let i = 0; i < ids.length; i += 4) {
-    // Start in the same SDK batch, inside the memory queue. Don't publish on a role failure.
-    const [role, ...groups] = await Promise.allSettled([
-      i === 0 ? verifyRole?.(ctx) : undefined,
+  const paths = preflight?.paths ?? [];
+  const checked = new Map<string, SpaceText | null>();
+  for (let i = 0; i < Math.max(ids.length, paths.length); i += 4) {
+    ctx.signal.throwIfAborted();
+    const reads = await Promise.allSettled([
+      ...paths.slice(i, i + 4).map(async (path) => {
+        checked.set(path, await ctx.space.files.read(path));
+      }),
       ...ids.slice(i, i + 4).map(async (scope) => {
         const path = pathFor(scope);
         const { files } = ctx.space;
@@ -107,15 +116,23 @@ async function load(ctx: Workspace, initialize: boolean, verifyRole?: VerifyRole
         const file = await files.read(path);
         return project(file?.content ?? null, scope);
       }),
-    ] as const);
-    if (role.status === "rejected") throw role.reason;
-    for (const group of groups) {
-      if (group.status === "rejected") throw group.reason;
-      entries.push(...group.value);
+    ]);
+    for (const read of reads) {
+      if (
+        read.status === "rejected" &&
+        read.reason instanceof HttpError &&
+        read.reason.status === 403
+      )
+        throw read.reason;
     }
-    // A repair or MVCC retry may have raced an external memory edit.
-    if (role.value?.repaired) return load(ctx, false);
+    for (const read of reads) {
+      if (read.status === "rejected") throw read.reason;
+      if (read.value) entries.push(...read.value);
+    }
   }
+  // Drain all reads before repairs. A repair can race an external memory edit.
+  ctx.signal.throwIfAborted();
+  if (preflight && (await preflight.verify(checked)).repaired) return load(ctx, false);
   forgotten.set(ctx.feed, tombstones);
   ctx.feed.setMemory(
     entries,
@@ -141,8 +158,8 @@ export function initializeAgentMemory(ctx: Workspace): Promise<void> {
   return ordered(ctx.feed, () => load(ctx, true));
 }
 
-export function refreshAgentMemory(ctx: Workspace, verifyRole?: VerifyRole): Promise<void> {
-  return ordered(ctx.feed, () => load(ctx, false, verifyRole));
+export function refreshAgentMemory(ctx: Workspace, preflight?: Preflight): Promise<void> {
+  return ordered(ctx.feed, () => load(ctx, false, preflight));
 }
 
 export function changeAgentMemory(
