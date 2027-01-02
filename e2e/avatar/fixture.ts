@@ -62,10 +62,11 @@ async function fixture(driver: Page, snapshot: WorkbenchSnapshot) {
       const held = holds.get(path);
       if (!held) return upstream.pipe(res);
       const bytes = await buffer(upstream);
-      res.write(bytes.subarray(0, 32));
+      const split = req.headers.range ? 1024 : 32;
+      res.write(bytes.subarray(0, split));
       if ((await held) === "interrupt") res.destroy();
-      else res.end(bytes.subarray(32));
-    });
+      else if (!res.destroyed) res.end(bytes.subarray(split));
+    }).on("error", () => res.destroy());
   });
   const page = await driver.context().newPage();
   const cdp = await page.context().newCDPSession(page);
