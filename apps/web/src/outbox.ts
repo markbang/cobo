@@ -6,6 +6,7 @@ const lifetime = 15 * 60_000;
 const record = SendMessage.required().extend({ clientRequestId: ProductId, createdAt: Cursor });
 export type Outgoing = ReturnType<typeof record.parse> & {
   failure?: "uncertain" | "rejected";
+  accepted?: boolean;
   before?: string;
 };
 type Store = Pick<Storage, "getItem" | "setItem" | "removeItem">;
@@ -51,19 +52,23 @@ function restore(storage: () => Store, key: string, snapshot: WorkbenchSnapshot)
   }
 }
 
+function pending(item: Outgoing) {
+  return !item.accepted && item.failure !== "rejected";
+}
+
 export function unconfirmed(snapshot: WorkbenchSnapshot, items: Outgoing[]) {
   if (!items.length) return items;
   const receipts = new Set<string>();
   for (const item of snapshot.thread) {
     if (item.role === "user" && item.clientRequestId) receipts.add(item.clientRequestId);
   }
-  // Keep a rejected bubble in place as later submissions become server rows.
+  // Keep local bubbles in place as later submissions become server rows.
   const next = new Map<string, string>();
   const remaining: Outgoing[] = [];
   for (let index = items.length - 1; index >= 0; index--) {
     const item = items[index];
     if (receipts.has(item.clientRequestId)) next.set(item.botId, item.clientRequestId);
-    else if (!item.before && item.failure === "rejected" && next.has(item.botId)) {
+    else if (!item.before && !pending(item) && next.has(item.botId)) {
       remaining.push({ ...item, before: next.get(item.botId) });
     } else remaining.push(item);
   }
@@ -97,8 +102,8 @@ export class Outbox {
   private save(items: Outgoing[]) {
     this.items = items;
     const now = Date.now();
-    const pending = items
-      .filter((entry) => entry.failure !== "rejected" && fresh(entry.createdAt, now))
+    const records = items
+      .filter((entry) => pending(entry) && fresh(entry.createdAt, now))
       .map(({ clientRequestId, botId, text, createdAt }) => ({
         clientRequestId,
         botId,
@@ -106,7 +111,7 @@ export class Outbox {
         createdAt,
       }));
     try {
-      if (pending.length) this.storage().setItem(this.key, JSON.stringify(pending));
+      if (records.length) this.storage().setItem(this.key, JSON.stringify(records));
       else this.storage().removeItem(this.key);
     } catch {
       // Storage is optional; a full or disabled store must not lose the in-memory queue.
@@ -146,7 +151,7 @@ export class Outbox {
     const allowed = !snapshot.agent || !remaining.length || approved();
     const now = Date.now();
     const queue = remaining.map((item): Outgoing => {
-      if (item.failure || this.sending.has(item)) return item;
+      if (item.accepted || item.failure || this.sending.has(item)) return item;
       if (allowed && fresh(item.createdAt, now) && team.some((bot) => bot.slug === item.botId))
         return item;
       dirty = true;
@@ -157,7 +162,7 @@ export class Outbox {
       for (const bot of team) {
         if (!snapshot.agent && (bot.status === "thinking" || bot.status === "working")) continue;
         // A lost response is not a rejection. Only a receipt or original-key retry can release this lane.
-        const head = queue.find((item) => item.botId === bot.slug && item.failure !== "rejected");
+        const head = queue.find((item) => item.botId === bot.slug && pending(item));
         if (head && !head.failure && !this.sending.has(head)) void this.deliver(connection, head);
       }
     }
@@ -176,20 +181,42 @@ export class Outbox {
         connection.snapshot.agent ? viewerId : undefined,
         { viewerId, clientRequestId },
       );
-      await connection.apply(request);
-      const ack = await request;
-      if (ack.viewer.id !== viewerId || unconfirmed(ack, [item]).length)
-        throw new CoboError("invalid_response");
-      // Retire on the committed snapshot, not between apply() and React rendering it.
+      await connection.apply(
+        request.then((ack) => {
+          const receipt = ack.thread.find(
+            (row) => row.role === "user" && row.clientRequestId === clientRequestId,
+          );
+          if (
+            ack.viewer.id !== viewerId ||
+            !receipt ||
+            (receipt.botId ?? "cos") !== botId ||
+            receipt.parts.length !== 1 ||
+            receipt.parts[0].type !== "markdown" ||
+            receipt.parts[0].text !== text
+          )
+            throw new CoboError("invalid_response");
+          return ack;
+        }),
+      );
+      if (!this.changed || !this.items.includes(item)) return;
+      // An HTTP receipt releases the lane even if a newer cursor wins. Keep the bubble until rendered.
+      this.save(
+        this.items.map((current) => (current === item ? { ...item, accepted: true } : current)),
+      );
     } catch (error) {
       if (!this.changed || !this.items.includes(item)) return;
-      this.sending.delete(item);
       if (error instanceof CoboError && (error.status === 401 || error.code === "unauthorized")) {
-        this.save(this.items.map((current) => ({ ...current, failure: "rejected" })));
+        this.save(
+          this.items.map((current) =>
+            pending(current) ? { ...current, failure: "rejected" } : current,
+          ),
+        );
         return;
       }
       const failure = rejected(error) ? "rejected" : "uncertain";
       this.save(this.items.map((current) => (current === item ? { ...item, failure } : current)));
+    } finally {
+      this.sending.delete(item);
     }
   }
 }
