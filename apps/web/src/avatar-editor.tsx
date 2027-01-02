@@ -144,6 +144,7 @@ export function AvatarEditor({ profile }: { profile: BotProfile }) {
                 >
                   {selected ? (
                     <MemberAvatar
+                      preview
                       bot={{
                         ...profile,
                         status: slot === "still" || slot === "idle" ? "done" : slot,

@@ -1,4 +1,5 @@
 const stallLimit = 60_000;
+export const avatarMotion = globalThis.matchMedia?.("(prefers-reduced-motion: no-preference)");
 
 export function watchMedia(
   node: HTMLImageElement | HTMLVideoElement,
@@ -80,26 +81,43 @@ function play(video: HTMLVideoElement, fail: () => void) {
   };
 }
 
-// The mast precedes the welcome portrait. Other visible copies keep their first frame.
-const candidates = new Map<HTMLVideoElement, () => void>();
+const candidates = new Map<HTMLVideoElement, { preview: boolean; fail: () => void }>();
 let owner: { video: HTMLVideoElement; stop: () => void } | undefined;
+let pending = false;
 
 function elect() {
+  pending = false;
+  if (avatarMotion && (!avatarMotion.matches || document.hidden)) return;
   let first: HTMLVideoElement | undefined;
-  for (const video of candidates.keys()) {
+  for (const [video, { preview }] of candidates) {
+    if (preview) {
+      first = video;
+      break;
+    }
     if (!first || first.compareDocumentPosition(video) & video.DOCUMENT_POSITION_PRECEDING)
       first = video;
   }
   if (owner?.video === first) return;
   owner?.stop();
-  owner = first ? { video: first, stop: play(first, candidates.get(first)!) } : undefined;
+  owner = first ? { video: first, stop: play(first, candidates.get(first)!.fail) } : undefined;
 }
 
-export function claimPlayback(video: HTMLVideoElement, fail: () => void) {
-  candidates.set(video, fail);
-  elect();
+// Stop synchronously, but wait for all removals in this commit before handing off.
+function scheduleElection() {
+  if (pending) return;
+  pending = true;
+  queueMicrotask(elect);
+}
+
+export function claimPlayback(video: HTMLVideoElement, fail: () => void, preview = false) {
+  candidates.set(video, { preview, fail });
+  scheduleElection();
   return () => {
     candidates.delete(video);
-    elect();
+    if (owner?.video === video) {
+      owner.stop();
+      owner = undefined;
+      scheduleElection();
+    }
   };
 }
