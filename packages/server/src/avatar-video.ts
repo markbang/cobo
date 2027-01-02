@@ -46,17 +46,17 @@ function checkWebm(bytes: Buffer) {
     if (!unknown && offset + size > bytes.length) fail("invalid_request");
     return { id, size: unknown ? null : size };
   }
+  const ebmlId = 0x1a45dfa3;
+  const segmentId = 0x18538067;
   const header = element();
-  if (header.id !== 0x1a45dfa3 || !header.size) fail("invalid_request");
+  if (header.id !== ebmlId || !header.size) fail("invalid_request");
   offset += header.size;
   const segment = element();
-  if (
-    segment.id !== 0x18538067 ||
-    (segment.size !== null && offset + segment.size !== bytes.length)
-  )
+  if (segment.id !== segmentId || (segment.size !== null && offset + segment.size !== bytes.length))
     fail("invalid_request");
   while (offset < bytes.length) {
     const { id, size } = element();
+    if (id === ebmlId || id === segmentId) fail("invalid_request");
     if (size === null && id !== 0x1f43b675) fail("invalid_request");
     offset += size ?? 0;
   }
@@ -71,8 +71,7 @@ export async function checkVideo(mime: "video/mp4" | "video/webm", bytes: Buffer
   const video = tracks[0];
   if (tracks.length !== 1 || !video.isVideoTrack()) fail("invalid_request");
   const codec = await video.getCodec();
-  if (!codec || !(mp4 ? ["avc", "hevc", "vp9", "av1"] : ["vp8", "vp9", "av1"]).includes(codec))
-    fail("invalid_request");
+  if (mp4 ? codec !== "avc" : codec !== "vp8" && codec !== "vp9") fail("invalid_request");
   const dimensions = [
     await video.getCodedWidth(),
     await video.getCodedHeight(),
@@ -83,8 +82,19 @@ export async function checkVideo(mime: "video/mp4" | "video/webm", bytes: Buffer
   const duration = await input.getDurationFromMetadata();
   if (duration !== null && !(duration >= 0 && duration <= 10)) fail("invalid_request");
   const config = await video.getDecoderConfig();
-  if (!config || ((codec === "avc" || codec === "hevc") && !config.description?.byteLength))
-    fail("invalid_request");
+  if (!config) fail("invalid_request");
+  if (codec === "avc") {
+    // Baseline, Main or High; the first SPS must agree with the avcC profile.
+    const avcc = config.description;
+    if (
+      !(avcc instanceof Uint8Array) ||
+      ![66, 77, 100].includes(avcc[1]) ||
+      (avcc[5] & 31) === 0 ||
+      (avcc[8] & 31) !== 7 ||
+      avcc[9] !== avcc[1]
+    )
+      fail("invalid_request");
+  }
 
   let frames = 0;
   let total = 0;
@@ -104,14 +114,12 @@ export async function checkVideo(mime: "video/mp4" | "video/webm", bytes: Buffer
     const type = await video.determinePacketType(packet);
     if (!type || (frames === 1 && (type !== "key" || packet.type !== "key")))
       fail("invalid_request");
+    if (codec === "vp9" && (packet.data[0] & 0x30) !== 0) fail("invalid_request");
     if (type === "key" && (codec === "vp8" || codec === "vp9")) {
       const data = Buffer.from(packet.data.buffer, packet.data.byteOffset, packet.byteLength);
       if (data.length < 10) fail("invalid_request");
       if (codec === "vp8" && data.readUIntBE(3, 3) !== 0x9d012a) fail("invalid_request");
-      if (codec === "vp9") {
-        const shift = (data[0] & 0x30) === 0x30 ? 7 : 8;
-        if (((data.readUInt32BE(1) >>> shift) & 0xffffff) !== 0x498342) fail("invalid_request");
-      }
+      if (codec === "vp9" && data.readUIntBE(1, 3) !== 0x498342) fail("invalid_request");
     }
   }
   if (!(end > 0)) fail("invalid_request");

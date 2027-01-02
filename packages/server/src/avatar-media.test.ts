@@ -19,6 +19,9 @@ const motion = {
   "loop.webm": "video/webm",
   "vp8.webm": "video/webm",
   "boundary.mp4": "video/mp4",
+  "baseline.mp4": "video/mp4",
+  "main.mp4": "video/mp4",
+  "poster.apng": "image/apng",
 } as const;
 
 function fixture(name: string) {
@@ -40,16 +43,19 @@ for (const [name, type] of Object.entries({ ...stills, ...motion })) {
     await reject(type, bytes.subarray(0, 12));
     await reject(type, bytes.subarray(0, -1));
     for (const other of AvatarMime.options) {
-      if (other === type || (name === "loop.apng" && other === "image/png")) continue;
+      if (other === type || (type === "image/apng" && other === "image/png")) continue;
       await reject(other, bytes);
     }
   });
 }
 
 test("APNG with a .png MIME is canonicalized and never treated as a still", async () => {
-  const bytes = fixture("loop.apng");
-  expect(await validateAvatar("thinking", "image/png", bytes)).toBe("image/apng");
-  await reject("image/png", bytes, "still");
+  for (const name of ["loop.apng", "poster.apng"]) {
+    const bytes = fixture(name);
+    expect(bytes.indexOf("IDAT") < bytes.indexOf("fcTL")).toBe(name === "poster.apng");
+    expect(await validateAvatar("thinking", "image/png", bytes)).toBe("image/apng");
+    await reject("image/png", bytes, "still");
+  }
 });
 
 test("rejects empty, generic, active or disguised content", async () => {
@@ -125,6 +131,25 @@ for (const format of ["mp4", "webm"]) {
     await reject(`video/${format}`, fixture(`long.${format}`));
   });
 }
+
+test("rejects HEVC, 10-bit and 4:4:4 outside the portable avatar subset", async () => {
+  for (const name of ["hevc.mp4", "avc10.mp4", "avc444.mp4"])
+    await reject("video/mp4", fixture(name));
+  for (const name of ["vp9-10.webm", "vp9-444.webm"]) await reject("video/webm", fixture(name));
+  const mismatched = fixture("avc444.mp4");
+  mismatched[mismatched.indexOf("avcC") + 5] = 100;
+  await reject("video/mp4", mismatched);
+});
+
+test("an unknown-size WebM segment must not hide a second EBML header or segment", async () => {
+  const open = fixture("vp8.webm");
+  const audio = fixture("audio.webm");
+  const split = audio.indexOf(Buffer.from("18538067", "hex"));
+  expect(split).toBeGreaterThan(0);
+  for (const extra of [audio.subarray(0, split), audio.subarray(split), audio]) {
+    await reject("video/webm", Buffer.concat([open, extra]));
+  }
+});
 
 test("checks WebM packet timestamps independently of advertised duration", async () => {
   const webm = fixture("long.webm");
