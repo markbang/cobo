@@ -1,4 +1,5 @@
-import { BotAvatar, Button, CoboMark, Drawer } from "@cobo/ui";
+import type { BotProfile } from "@cobo/protocol";
+import { Button, CoboMark, Drawer } from "@cobo/ui";
 import {
   BookOpen,
   Menu,
@@ -10,10 +11,12 @@ import {
   SlidersHorizontal,
 } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { AvatarEditor } from "./avatar-editor";
 import { BotEditor } from "./bot-editor";
 import { useCobo } from "./connection";
 import { editorOwner } from "./editor-sessions";
 import { ResetContext } from "./feed";
+import { MemberAvatar } from "./member-avatar";
 import { Notes } from "./memory";
 import { statusLabel, type Member } from "./team-model";
 import "./team.css";
@@ -56,7 +59,7 @@ function Roster({ open, close }: { open: (panel: Panel) => void; close: () => vo
             }}
           >
             <span className="portrait" data-state={bot.status}>
-              <BotAvatar preset={bot.avatar} size={32} />
+              <MemberAvatar bot={bot} size={32} />
             </span>
             <span className="member-label">
               <strong>{bot.name}</strong>
@@ -155,7 +158,7 @@ function Rail({ children }: { children: ReactNode }) {
   );
 }
 
-function Details({ bot, edit }: { bot: Member; edit?: () => void }) {
+function Details({ bot, profile, edit }: { bot: Member; profile?: BotProfile; edit: () => void }) {
   const { snapshot, locale, agentAllowed, t, botId } = useCobo();
   const name = useId();
   const [context, setContext] = useState(false);
@@ -166,8 +169,8 @@ function Details({ bot, edit }: { bot: Member; edit?: () => void }) {
     <>
       <div className="member-summary">
         <div className="member-photo">
-          <BotAvatar preset={bot.avatar} size={84} />
-          {edit && (
+          <MemberAvatar bot={bot} size={84} />
+          {profile && (
             <button type="button" aria-label={editLabel} title={editLabel} onClick={edit}>
               <Pencil size={16} />
             </button>
@@ -179,6 +182,7 @@ function Details({ bot, edit }: { bot: Member; edit?: () => void }) {
           <span title={bot.role}>{bot.role}</span>
         </div>
       </div>
+      {profile && <AvatarEditor profile={profile} />}
       {!snapshot!.chatOnly && (
         <>
           {canReset && (
@@ -263,7 +267,7 @@ export function Team({ bot, children }: { bot: Member; children: ReactNode }) {
                 title={bot.name}
                 onClick={() => setPanel("details")}
               >
-                <BotAvatar preset={bot.avatar} size={40} />
+                <MemberAvatar bot={bot} size={40} />
                 <bdi>{bot.name}</bdi>
               </button>
             </h1>
@@ -304,7 +308,7 @@ export function Team({ bot, children }: { bot: Member; children: ReactNode }) {
           </>
         )}
         {panel === "details" && (
-          <Details key={bot.slug} bot={bot} edit={profile ? () => setPanel("edit") : undefined} />
+          <Details key={bot.slug} bot={bot} profile={profile} edit={() => setPanel("edit")} />
         )}
         {(panel === "create" || (panel === "edit" && profile)) && (
           <BotEditor

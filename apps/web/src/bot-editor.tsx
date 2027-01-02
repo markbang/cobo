@@ -2,8 +2,10 @@ import { BotAvatarPreset, CreateBot, type BotProfile } from "@cobo/protocol";
 import { CoboError } from "@cobo/sdk";
 import { BotAvatar, Button } from "@cobo/ui";
 import { useId, useLayoutEffect, useRef, useState } from "react";
+import { AvatarEditor } from "./avatar-editor";
 import { actionError, useCobo, useWriteKey } from "./connection";
 import { createEditors } from "./editor-sessions";
+import { MemberAvatar } from "./member-avatar";
 import { profileChanges } from "./team-model";
 import "./bot-editor.css";
 
@@ -71,7 +73,7 @@ export function BotEditor({ profile, close }: { profile?: BotProfile; close: () 
   const fieldError = conflict ? { field: "slug", message: taken } : invalid;
   useLayoutEffect(() => {
     if (invalid || conflict)
-      form.current?.querySelector<HTMLElement>("[aria-invalid=true]")?.focus();
+      form.current?.querySelector<HTMLElement>(".profile-field [aria-invalid=true]")?.focus();
   }, [invalid, conflict]);
   const wasBusy = useRef(false);
   useLayoutEffect(() => {
@@ -134,7 +136,7 @@ export function BotEditor({ profile, close }: { profile?: BotProfile; close: () 
       }}
     >
       <fieldset disabled={busy} aria-busy={busy}>
-        <legend>{t("头像", "Avatar")}</legend>
+        <legend>{profile ? t("内置头像", "Preset avatar") : t("头像", "Avatar")}</legend>
         <div className="portraits">
           {BotAvatarPreset.options.map((preset) => (
             <label key={preset} title={presets[preset]}>
@@ -151,6 +153,7 @@ export function BotEditor({ profile, close }: { profile?: BotProfile; close: () 
           ))}
         </div>
       </fieldset>
+      {profile && <AvatarEditor profile={profile} />}
       {fields.map((field) => {
         const slug = field === "slug";
         const identifier = `${id}-${field}`;
@@ -202,7 +205,11 @@ export function BotEditor({ profile, close }: { profile?: BotProfile; close: () 
         {error && <p role="alert">{error}</p>}
         {busy ? (
           <div className="profile-preview" role="status">
-            <BotAvatar preset={values.avatar} size={36} />
+            {profile ? (
+              <MemberAvatar bot={{ ...profile, avatar: values.avatar }} size={36} />
+            ) : (
+              <BotAvatar preset={values.avatar} size={36} />
+            )}
             <div>
               <strong>
                 <bdi>{values.name}</bdi>
