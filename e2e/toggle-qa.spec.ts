@@ -123,25 +123,32 @@ for (const [key, first, last] of [
       await widths(page);
     }
     const queued = await intercept(page, path);
-    await change(last);
-    await visible(last);
     const target =
       key === "theme"
         ? page.locator('meta[name="color-scheme"]')
         : key === "locale"
           ? page.locator("html")
           : toggle;
-    const flashes = await target.evaluateHandle(
+    const transitions = await target.evaluateHandle(
       (el, attribute) => {
-        const seen: (string | null)[] = [];
-        const observer = new MutationObserver((records) => {
-          for (const entry of records) seen.push(entry.oldValue);
-        });
+        const seen = [el.getAttribute(attribute)];
+        function sample(value: string | null) {
+          if (seen.at(-1) !== value) seen.push(value);
+        }
+        function capture(records: MutationRecord[]) {
+          for (const entry of records) sample(entry.oldValue);
+          sample(el.getAttribute(attribute));
+        }
+        const observer = new MutationObserver(capture);
         observer.observe(el, { attributeFilter: [attribute], attributeOldValue: true });
-        return { observer, seen };
+        return { el, observer, capture, seen };
       },
       key === "theme" ? "content" : key === "locale" ? "lang" : "aria-checked",
     );
+    await change(last);
+    await visible(last);
+    const expected = [String(first), String(last)];
+    expect(await transitions.evaluate(({ seen }) => seen)).toEqual(expected);
     await pending.continue();
     expect((await pending.request().response())?.ok()).toBe(true);
     const next = await queued.promise;
@@ -154,11 +161,12 @@ for (const [key, first, last] of [
     await widths(page);
     await visible(last);
     expect(
-      await flashes.evaluate(({ observer, seen }) => {
+      await transitions.evaluate(({ el, observer, capture, seen }) => {
+        capture(observer.takeRecords());
         observer.disconnect();
-        return seen;
+        return { connected: el.isConnected, seen };
       }),
-    ).not.toContain(String(first));
+    ).toEqual({ connected: true, seen: expected });
 
     const failed = await hold(page, path, () => change(first));
     await visible(first);
