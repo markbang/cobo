@@ -1,14 +1,16 @@
 import { AVATAR_MAX_BYTES, AvatarMime, AvatarSlot, type BotProfile } from "@cobo/protocol";
 import { CoboError } from "@cobo/sdk";
 import { Eye, RotateCcw, Upload, X } from "lucide-react";
-import { useId, useState } from "react";
+import { useId, useLayoutEffect, useRef, useState, type MouseEvent } from "react";
 import { actionError, useCobo, useWriteKey } from "./connection";
 import { createEditors } from "./editor-sessions";
 import { MemberAvatar } from "./member-avatar";
 import "./avatar-editor.css";
 
 const useAvatars = createEditors<{ slot?: AvatarSlot; size?: number }>();
-const images = AvatarMime.options.filter((mime) => mime.startsWith("image/")).join(",");
+const images = AvatarMime.options
+  .filter((mime) => mime.startsWith("image/") && mime !== "image/apng")
+  .join(",");
 const media = AvatarMime.options.join(",");
 
 export function AvatarEditor({ profile }: { profile: BotProfile }) {
@@ -20,6 +22,23 @@ export function AvatarEditor({ profile }: { profile: BotProfile }) {
   const { drafts, sessions } = useAvatars("avatars");
   const draft = drafts.get(slug);
   const [preview, setPreview] = useState<AvatarSlot>();
+  const focusAfterReset = useRef<AvatarSlot | null>(null);
+  const failed = draft && !draft.busy;
+  const revision =
+    failed &&
+    (draft.value.slot
+      ? appearance?.[draft.value.slot]?.id
+      : AvatarSlot.options.map((slot) => appearance?.[slot]?.id).join());
+  useLayoutEffect(() => {
+    if (!failed) return;
+    return () => sessions.cancel(slug);
+  }, [failed, revision, sessions, slug]);
+  useLayoutEffect(() => {
+    if (draft?.busy || !focusAfterReset.current) return;
+    if (document.activeElement === document.body)
+      document.getElementById(`${id}-${focusAfterReset.current}`)?.focus();
+    focusAfterReset.current = null;
+  }, [draft, id]);
   const labels = {
     still: t("静态", "Still"),
     idle: t("空闲", "Idle"),
@@ -38,6 +57,12 @@ export function AvatarEditor({ profile }: { profile: BotProfile }) {
           : api.resetAvatar(slug, viewer, slot),
       ),
     );
+  }
+
+  function reset(event: MouseEvent<HTMLButtonElement>, slot?: AvatarSlot) {
+    if (event.detail === 0 && document.activeElement === event.currentTarget)
+      focusAfterReset.current = slot ?? "still";
+    update(slot);
   }
 
   function feedback(slot?: AvatarSlot) {
@@ -68,7 +93,12 @@ export function AvatarEditor({ profile }: { profile: BotProfile }) {
         </span>
       ) : (
         appearance && (
-          <button type="button" onClick={() => update()} aria-label={restore} title={restore}>
+          <button
+            type="button"
+            onClick={(event) => reset(event)}
+            aria-label={restore}
+            title={restore}
+          >
             <RotateCcw size={15} />
             {t("恢复内置头像", "Restore preset")}
           </button>
@@ -131,7 +161,7 @@ export function AvatarEditor({ profile }: { profile: BotProfile }) {
                   type="button"
                   aria-label={remove}
                   title={remove}
-                  onClick={() => update(slot)}
+                  onClick={(event) => reset(event, slot)}
                 >
                   <X size={17} />
                 </button>
