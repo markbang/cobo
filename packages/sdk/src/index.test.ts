@@ -445,6 +445,50 @@ test("a stalled transport is aborted without retrying writes, even if it ignores
     expect(() => createCoboClient({ timeoutMs })).toThrow(RangeError);
 });
 
+test("TCP close after headers differs from complete malformed JSON and preserves 401", async () => {
+  for (const [status, truncated, expected] of [
+    [200, true, { code: "network", status: 0 }],
+    [503, true, { code: "network", status: 503 }],
+    [401, true, { code: "unauthorized", status: 401 }],
+    [200, false, { code: "invalid_response", status: 200 }],
+    [503, false, { code: "invalid_response", status: 503 }],
+  ] as const) {
+    const body = '{"private":';
+    const length = truncated ? body.length + 10 : body.length;
+    let close: () => void;
+    const server = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: {
+        data(socket) {
+          close = () => socket.end();
+          socket.write(
+            `HTTP/1.1 ${status} Test\r\nContent-Length: ${length}\r\nConnection: close\r\n\r\n${body}`,
+          );
+        },
+      },
+    });
+    try {
+      const received: number[] = [];
+      const client = createCoboClient({
+        origin: `http://127.0.0.1:${server.port}`,
+        async fetch(url, request) {
+          const response = await fetch(url, request);
+          received.push(response.status);
+          close();
+          return response;
+        },
+      });
+      const error = await client.workbench().catch((reason: unknown) => reason);
+      expect(received).toEqual([status]);
+      expect(error).toBeInstanceOf(CoboError);
+      expect(error).toMatchObject(expected);
+    } finally {
+      server.stop(true);
+    }
+  }
+});
+
 test("deadlines cover partial JSON bodies over HTTP, including errors and webhook config", async () => {
   const received: number[] = [];
   const server = Bun.serve({

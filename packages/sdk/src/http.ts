@@ -17,6 +17,16 @@ export type RequestApi = (path: string, init: RequestInit) => Promise<Response>;
 
 type Schema<T> = { safeParse(value: unknown): { success: true; data: T } | { success: false } };
 
+async function readJson(response: Response, signal: AbortSignal) {
+  try {
+    return await response.json();
+  } catch (error) {
+    signal.throwIfAborted();
+    if (response.status === 401 || error instanceof SyntaxError) return null;
+    throw new CoboError("network", response.ok ? 0 : response.status);
+  }
+}
+
 export function createRequest(origin: string, send: Transport, timeoutMs = 30_000) {
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647)
     throw new RangeError("timeoutMs must be a positive 32-bit integer");
@@ -53,12 +63,12 @@ export function createRequest(origin: string, send: Transport, timeoutMs = 30_00
       signal.throwIfAborted();
       if (!response.ok) {
         status = response.status;
-        const parsed = ApiError.safeParse(await response.json().catch(() => null));
+        const parsed = ApiError.safeParse(await readJson(response, signal));
         const fallback = status === 401 ? "unauthorized" : "invalid_response";
         throw new CoboError(parsed.success ? parsed.data.error : fallback, status);
       }
       if (!schema) return response;
-      const parsed = schema.safeParse(await response.json().catch(() => null));
+      const parsed = schema.safeParse(await readJson(response, signal));
       if (!parsed.success) throw new CoboError("invalid_response", response.status);
       return parsed.data;
     }
