@@ -1,12 +1,13 @@
 import type { WorkbenchSnapshot } from "@cobo/protocol";
+import { createCoboClient } from "@cobo/sdk";
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { Connection, useConnection, useWriteKey } from "./connection";
-import { createEditors } from "./editor-sessions";
+import { createEditors, editorOwner } from "./editor-sessions";
 
 const useNotes = createEditors<string>();
 
-function openEditors() {
+function openEditors(api = createCoboClient()) {
   const snapshot: WorkbenchSnapshot = {
     cursor: 1,
     viewer: {
@@ -36,12 +37,12 @@ function openEditors() {
     const other = { ...snapshot, viewer: { ...snapshot.viewer, id: "bob" } };
     return (
       <>
-        <Connection value={{ ...connection, snapshot }}>
+        <Connection value={{ ...connection, api, snapshot }}>
           <Editor scope="cos" />
           <Editor scope="cos" />
           <Editor scope="shared" />
         </Connection>
-        <Connection value={{ ...connection, snapshot: other }}>
+        <Connection value={{ ...connection, api, snapshot: other }}>
           <Editor scope="cos" />
         </Connection>
       </>
@@ -71,6 +72,30 @@ test("two memory panels share one pending submission, never another scope's draf
   await first;
   expect(drawer.sessions.read().get("another")?.value).toBe("independent");
   expect(details.sessions.read().get("")).toMatchObject({ value: text, busy: false, failure });
+});
+
+test("a returning viewer cannot inherit an old desk's late failure or retry key", async () => {
+  const api = createCoboClient();
+  const [old] = openEditors(api);
+  const leave = editorOwner(api, "alice").attach();
+  const gate = Promise.withResolvers<void>();
+  const text = "original draft";
+  const first = old.keys.keyFor(text);
+  const pending = old.sessions.submit("", text, old.keys, () => gate.promise);
+  leave();
+  const [current] = openEditors(api);
+  expect(current.sessions.read().size).toBe(0);
+  current.sessions.edit("", "new draft");
+  gate.reject(new Error("late failure"));
+  await pending;
+  const [reopened] = openEditors(api);
+  expect(reopened.sessions.read().get("")?.value).toBe("new draft");
+  let next = "";
+  await reopened.sessions.submit("", text, reopened.keys, async ({ keyFor }) => {
+    next = keyFor(text).clientRequestId;
+  });
+  expect(next).toBeTruthy();
+  expect(next).not.toBe(first.clientRequestId);
 });
 
 test("retrying the original create from another panel reuses its key until success or cancel", async () => {

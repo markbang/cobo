@@ -51,15 +51,36 @@ class EditorSessions<T> {
   }
 }
 
+type Owner = { attach: () => () => void };
+const owners = new WeakMap<CoboClient, Map<string, Owner>>();
+
+// Team stays mounted for the whole desk, even when every editor is closed.
+export function editorOwner(api: CoboClient, viewer: string): Owner {
+  let viewers = owners.get(api);
+  if (!viewers) owners.set(api, (viewers = new Map()));
+  const current = viewers.get(viewer);
+  if (current) return current;
+  const owner: Owner = {
+    attach() {
+      viewers.set(viewer, owner);
+      return () => {
+        viewers.delete(viewer);
+      };
+    },
+  };
+  viewers.set(viewer, owner);
+  return owner;
+}
+
 export function createEditors<T>() {
-  const clients = new WeakMap<CoboClient, Map<string, EditorSessions<T>>>();
+  const desks = new WeakMap<Owner, Map<string, EditorSessions<T>>>();
   return function useEditors(scope: string) {
     const { api, snapshot } = useCobo();
-    const key = `${snapshot!.viewer.id}:${scope}`;
-    let groups = clients.get(api);
-    if (!groups) clients.set(api, (groups = new Map()));
-    let sessions = groups.get(key);
-    if (!sessions) groups.set(key, (sessions = new EditorSessions<T>()));
+    const owner = editorOwner(api, snapshot!.viewer.id);
+    let groups = desks.get(owner);
+    if (!groups) desks.set(owner, (groups = new Map()));
+    let sessions = groups.get(scope);
+    if (!sessions) groups.set(scope, (sessions = new EditorSessions<T>()));
     const drafts = useSyncExternalStore(sessions.subscribe, sessions.read, sessions.read);
     return { sessions, drafts };
   };

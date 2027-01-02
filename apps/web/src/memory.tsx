@@ -32,7 +32,8 @@ function Note({
   const note = useId();
   const opener = useEditorTrigger(!!state);
   const cancel = () => sessions.cancel(id);
-  const error = state && "failure" in state && <p role="alert">{actionError(state.failure, t)}</p>;
+  const message = state && "failure" in state && actionError(state.failure, t);
+  const error = message && <p role="alert">{message}</p>;
   if (state?.busy) {
     if (draft === null)
       return (
@@ -76,7 +77,7 @@ function Note({
           );
         }}
       >
-        {error && entry && <p className="note">{entry.text}</p>}
+        {error && entry && entry.text !== draft && <p className="note">{entry.text}</p>}
         <label htmlFor={note}>{label}</label>
         {snapshot!.agent && (
           <span id={`${note}-warning`} className="muted">
