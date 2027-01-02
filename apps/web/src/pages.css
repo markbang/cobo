@@ -35,7 +35,8 @@
   }
   .desk > :is(.chat-page, .work-panel)[inert] {
     visibility: hidden;
-    transform: translateX(calc(100% + 1px));
+    content-visibility: hidden;
+    transform: scale(0);
     pointer-events: none;
   }
   .desk > :is(.chat-page, .work-panel):not([inert]) {

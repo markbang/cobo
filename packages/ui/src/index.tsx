@@ -71,14 +71,19 @@ export function Drawer({
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const heading = useId();
+  const wasOpen = useRef(false);
   useLayoutEffect(() => {
     const dialog = ref.current!;
+    const opening = open && !wasOpen.current;
+    wasOpen.current = open;
     if (!open) {
       dialog.close();
       return;
     }
     if (modal === dialog.matches(":modal") && dialog.open) return;
     function show() {
+      // A native dismissal removes `open` before the queued close event reaches React.
+      if (!opening && !dialog.open) return;
       const focused = document.activeElement;
       dialog.close();
       if (modal) dialog.showModal();
