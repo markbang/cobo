@@ -9,6 +9,7 @@ import { fail } from "./errors";
 import { rememberHandoffs } from "./handoffs";
 import { expireLoopRuns } from "./loop-runs";
 import { stopFailedSchedules } from "./loops";
+import { generateHooks, installAgentHooks, type HookTrigger } from "./provision/hooks";
 import type { Workspace } from "./service";
 import { forBot, syncRole } from "./team";
 
@@ -57,11 +58,27 @@ function busy(ctx: Workspace, allowFollowup: boolean) {
 }
 
 async function prepareWorkspace(ctx: Workspace, active: boolean) {
+  const refresh = (triggers?: HookTrigger[]) => {
+    const hooks = triggers ? generateHooks(ctx.origin, triggers, true) : new Map<string, string>();
+    const role = `bots/${ctx.botId}/ROLE.md`;
+    return refreshAgentMemory(ctx, {
+      paths: [role, ...hooks.keys()],
+      async verify(files) {
+        const changed = hooks
+          .entries()
+          .some(([path, content]) => files.get(path)?.content !== content);
+        if (!changed || !triggers) return syncRole(ctx, files.get(role));
+        await installAgentHooks(ctx.space, ctx.origin, triggers, ctx.signal);
+        await syncRole(ctx);
+        return { repaired: true };
+      },
+    });
+  };
   if (active) {
     expireLoopRuns(ctx);
     await stopFailedSchedules(ctx);
-  } else await setupAutomation(ctx);
-  await refreshAgentMemory(ctx, syncRole);
+    await refresh();
+  } else await setupAutomation(ctx, refresh);
 }
 
 export async function prepareMain(ctx: Workspace, allowFollowup: boolean): Promise<Workspace> {

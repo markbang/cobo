@@ -11,7 +11,7 @@ import { agentContext, encodeContext, type ThinEnvelope } from "./agent-context"
 import { initializeAgentMemory } from "./agent-memory";
 import type { Auth } from "./auth";
 import { readViewer } from "./auth/users";
-import type { AssistantSpace } from "./cohub";
+import type { AssistantSpace, SpaceText } from "./cohub";
 import { assistants, bots, type CoboDatabase } from "./db";
 import { fail, parse, unwrap } from "./errors";
 import { defaultPersona } from "./personas";
@@ -197,7 +197,7 @@ function renderRole(current: string, data: string) {
   return render(before, data) + after;
 }
 
-export async function syncRole(ctx: Workspace) {
+export async function syncRole(ctx: Workspace, checked?: SpaceText | null) {
   const { feed, db, userId, space, botId } = ctx;
   if (feed.integration !== "agent" || feed.userId !== userId || feed.db !== db) fail("forbidden");
   if (forBot(ctx, botId).mainSessionId !== ctx.mainSessionId) fail("forbidden");
@@ -205,6 +205,10 @@ export async function syncRole(ctx: Workspace) {
   const cache = versions.get(space) ?? new Map<string, string | null>();
   versions.set(space, cache);
   cache.set(slug, null);
+  if (checked && renderRole(checked.content, data) === checked.content) {
+    cache.set(slug, digest(checked.content));
+    return { repaired: false };
+  }
   const path = `bots/${slug}/ROLE.md`;
   let reads = 0;
   const result = await updateSpaceText(space.files, path, (current) => {
@@ -218,7 +222,7 @@ export async function syncRole(ctx: Workspace) {
   )
     fail("unavailable");
   cache.set(slug, digest(result.value));
-  return { repaired: reads > 1 || result.status === "written" };
+  return { repaired: checked !== undefined || reads > 1 || result.status === "written" };
 }
 
 // Cache only verified content, never a workspace handle or a caller's credentials.

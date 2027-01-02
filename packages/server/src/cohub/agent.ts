@@ -181,6 +181,31 @@ const successfulCommand = z.looseObject({
   termination: z.looseObject({ reason: z.literal("exited"), exitCode: z.literal(0) }).nullish(),
 });
 
+async function waitForProbe(client: CohubClient, spaceId: string, id: string) {
+  const controller = new AbortController();
+  const { signal } = controller;
+  const timeoutMs = 60_000;
+  const deadline = performance.now() + timeoutMs;
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    // SDK wait polls every two seconds without a realtime event. Only burst on warm starts.
+    for (let interval = 100; ; interval = Math.min(2_000, interval * 2)) {
+      const { run } = await client.tasks.get(id, { signal });
+      signal.throwIfAborted();
+      const remaining = deadline - performance.now();
+      if (remaining <= 0 || run.id !== id || run.spaceId !== spaceId || run.errorMessage)
+        fail("unavailable");
+      if (run.status === "completed") return run;
+      if (run.status !== "pending" && run.status !== "running") fail("unavailable");
+      await new Promise((resolve) => setTimeout(resolve, Math.min(interval, Math.ceil(remaining))));
+      if (remaining <= interval) fail("unavailable");
+      signal.throwIfAborted();
+    }
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 async function probe(client: CohubClient, space: Space) {
   const { taskRunId } = await space.runCommand({
     // Cohub merges stdout and stderr. Only the capability check may emit output.
@@ -211,14 +236,7 @@ async function probe(client: CohubClient, space: Space) {
       `if test ! -L /mods/cobo/AGENTS.md && command -p grep -Fq ${deltaMarker} /mods/cobo/AGENTS.md; then echo ${deltaMarker}; else test "$?" -eq 1; fi 2>/dev/null`,
     ].join(" && "),
   });
-  const run = await client.tasks.wait(taskRunId, { timeoutMs: 60_000 });
-  if (
-    run.id !== taskRunId ||
-    run.spaceId !== space.id ||
-    run.status !== "completed" ||
-    run.errorMessage
-  )
-    fail("unavailable");
+  const run = await waitForProbe(client, space.id, taskRunId);
   // Legacy completed tasks may omit the result entirely, never proving delta support.
   if (run.result === undefined) return false;
   const command = successfulCommand.safeParse(run.result).data;
