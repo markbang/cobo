@@ -1,10 +1,11 @@
 {
   "name": "cobo",
   "private": true,
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
   "type": "module",
-  "packageManager": "bun@1.5.0",
-  "engines": { "bun": ">=1.5.0" },
-  "workspaces": ["apps/*", "packages/*"],
   "scripts": {
     "dev": "bun run --parallel dev:api dev:web",
     "dev:api": "NODE_ENV=development bun --watch packages/server/src/server.ts",
@@ -26,5 +27,9 @@
     "oxfmt": "0.85.0",
     "oxlint": "1.100.0",
     "typescript": "7.1.2"
-  }
+  },
+  "engines": {
+    "bun": ">=1.5.0"
+  },
+  "packageManager": "bun@1.5.0"
 }
