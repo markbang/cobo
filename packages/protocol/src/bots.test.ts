@@ -142,7 +142,7 @@ test("handoffs carry bounded public summaries and distinct product references on
 });
 
 test("only user thread items may carry a request receipt, never the submitted body", () => {
-  const item = { id: "m", createdAt: 1, role: "user", status: "complete", parts: [] };
+  const item: ThreadItem = { id: "m", createdAt: 1, role: "user", status: "complete", parts: [] };
   const receipt = { ...item, clientRequestId: "abc_1-2" };
   expect(ThreadItem.parse(item)).toEqual(item);
   expect(ThreadItem.parse(receipt)).toEqual(receipt);
