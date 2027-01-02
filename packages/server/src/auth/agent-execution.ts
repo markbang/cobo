@@ -74,7 +74,7 @@ function candidate(token: string) {
   }
 }
 
-async function verifiedPrompt(client: CohubClient, grant: ExecutionGrant) {
+async function verifiedPrompt(client: CohubClient, grant: ExecutionGrant, action?: string) {
   const { actorUserId, spaceId, sessionId, turnId, source } = grant;
   const space = client.space(spaceId);
   if (!sessionId || !turnId) {
@@ -103,7 +103,9 @@ async function verifiedPrompt(client: CohubClient, grant: ExecutionGrant) {
     (turn.meta?.mode != null && turn.meta.mode !== "agent") ||
     ((source === "public_api" || turn.meta?.accessMode != null) &&
       turn.meta?.accessMode !== "full_access") ||
-    (source === "public_api" && turn.meta?.harness != null && turn.meta.harness !== "cohub") ||
+    ((source === "public_api" || action === "avatar-set" || action === "avatar-reset") &&
+      turn.meta?.harness != null &&
+      turn.meta.harness !== "cohub") ||
     !Array.isArray(turn.userContent)
   )
     return null;
@@ -215,7 +217,7 @@ export async function readAgentExecution(
       grant.source = "hook";
       prompt = "";
     } else {
-      prompt = await verifiedPrompt(client, grant);
+      prompt = await verifiedPrompt(client, grant, call?.action);
     }
     if (prompt === null || grant.exp <= Math.floor(Date.now() / 1000)) return null;
     accepted = true;
