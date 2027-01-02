@@ -7,12 +7,13 @@ import {
   UpdateBot,
   UpdatePreferences,
 } from "@cobo/protocol";
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import { deltaEnvelope, thinEnvelope } from "../agent-context";
 import { registerAgentArtifact, registeredArtifactId } from "../artifacts";
 import { readViewer, updatePreferences } from "../auth/users";
 import { deliveryMime } from "../cohub/delivery";
+import { steeringTask } from "../cohub/native";
 import { artifacts, messages, notifications } from "../db";
 import { deliveryId } from "../delivery";
 import { fail, parse } from "../errors";
@@ -48,7 +49,7 @@ const legacyEnvelope = z.strictObject({
 });
 const envelope = z.union([thinEnvelope, legacyEnvelope, deltaEnvelope]);
 
-function boundDelta(ctx: Workspace, { prompt, turnId }: CliCall) {
+function boundPrompt(ctx: Workspace, { prompt, turnId }: CliCall, fullTask?: string) {
   const { db, feed, userId, botId, mainSessionId } = ctx;
   if (feed.db !== db || feed.userId !== userId) return false;
   const owner = botForSession(ctx, mainSessionId);
@@ -63,11 +64,23 @@ function boundDelta(ctx: Workspace, { prompt, turnId }: CliCall) {
         eq(messages.botId, botId),
         eq(messages.cohubSessionId, mainSessionId),
         eq(messages.cohubTurnId, turnId),
-        eq(messages.agentPromptHash, digest(prompt)),
+        fullTask === undefined
+          ? eq(messages.agentPromptHash, digest(prompt))
+          : and(
+              isNull(messages.agentPromptHash),
+              sql`json_extract(${messages.itemJson}, '$.role') = 'user'`,
+            ),
       ),
     )
     .get();
-  return row?.item.role === "user" && row.item.status !== "failed";
+  if (row?.item.role !== "user" || row.item.status === "failed") return false;
+  if (fullTask === undefined) return true;
+  const [part] = row.item.parts;
+  return (
+    row.item.parts.length === 1 &&
+    part.type === "markdown" &&
+    (fullTask === part.text || fullTask === steeringTask(part.text))
+  );
 }
 
 function source(ctx: Workspace, call: CliCall) {
@@ -84,10 +97,29 @@ function source(ctx: Workspace, call: CliCall) {
   if (
     outputDir !== `bots/${ctx.botId}/deliverables/${nonce}` ||
     !z.uuidv4().safeParse(nonce).success ||
-    ("bot" in result.data ? result.data.bot.slug !== ctx.botId : !boundDelta(ctx, call))
+    ("bot" in result.data ? result.data.bot.slug !== ctx.botId : !boundPrompt(ctx, call))
   )
     fail("forbidden");
   return result.data;
+}
+
+export function avatarSource(ctx: Workspace, call: CliCall) {
+  if (
+    ctx.feed.integration !== "agent" ||
+    call.source !== "turn" ||
+    !call.turnId ||
+    call.sessionId !== ctx.mainSessionId
+  )
+    fail("forbidden");
+  const prompt = source(ctx, call);
+  if (!prompt || ("bot" in prompt && !boundPrompt(ctx, call, prompt.task))) fail("forbidden");
+  return prompt.outputDir;
+}
+
+export function readBotEdit(ctx: Workspace, payload: CliCall["payload"]) {
+  const input = parse(editBot, payload);
+  if (input.patch.avatar !== undefined && input.slug !== ctx.botId) fail("forbidden");
+  return input;
 }
 
 function check(value: unknown) {
@@ -204,7 +236,7 @@ export async function workbenchCommand(ctx: Workspace, call: CliCall): Promise<o
       return { botId: input.slug };
     }
     case "bot-update": {
-      const input = parse(editBot, payload);
+      const input = readBotEdit(ctx, payload);
       check(input);
       await updateBot(ctx, input.slug, input.patch);
       return { botId: input.slug };
