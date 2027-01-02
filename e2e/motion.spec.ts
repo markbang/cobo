@@ -214,36 +214,104 @@ for (const width of [320, 390]) {
 }
 
 test.describe("accessible navigation", () => {
-  test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, reducedMotion: "reduce" });
-  agentTest(
-    "reduced motion goes directly to the destination; forced colors mark selection",
-    [brief],
-    async ({ page, send, settled }) => {
-      await settled(await send(brief.task));
-      const dock = page.locator(".dock");
-      const watch = await page.evaluateHandle(watchDock);
-      for (const forcedColors of ["none", "active"] as const) {
-        await page.emulateMedia({ forcedColors, reducedMotion: "reduce" });
+  test.use({ viewport: { width: 390, height: 844 }, hasTouch: true });
+  for (const [forcedColors, reducedMotion] of [
+    ["none", "reduce"],
+    ["active", "reduce"],
+    ["active", "no-preference"],
+  ] as const) {
+    agentTest(
+      `immediate selection with forced colors: ${forcedColors}, reduced motion: ${reducedMotion}`,
+      [brief],
+      async ({ page, send, settled }) => {
+        await page.emulateMedia({ forcedColors, reducedMotion });
+        await settled(await send(brief.task));
+        const buttons = page.locator(".dock").getByRole("button");
+        const watch = await page.evaluateHandle(watchDock);
+        if (forcedColors === "active")
+          await page.screenshot({ path: test.info().outputPath("forced-colors.png") });
         for (const index of [4, 1, 0]) {
-          const button = dock.getByRole("button").nth(index);
-          await button.tap();
+          await buttons.nth(index).tap();
           expect(await watch.evaluate((w) => w.next())).toBe(index);
           await expect(panel(page, index)).toBeInViewport({ ratio: 1 });
           if (forcedColors === "active") {
-            await expect(button).toHaveCSS("outline-style", "solid");
-            await expect(button).not.toHaveCSS("outline-width", "0px");
+            const outlines = await buttons.evaluateAll((nodes) =>
+              nodes.map((el) => {
+                const style = getComputedStyle(el);
+                return {
+                  width: parseFloat(style.outlineWidth),
+                  style: style.outlineStyle,
+                  visible:
+                    el.checkVisibility({ opacityProperty: true, visibilityProperty: true }) &&
+                    style.outlineColor !== "rgba(0, 0, 0, 0)",
+                };
+              }),
+            );
+            expect(outlines).toHaveLength(5);
+            const selected = outlines[index];
+            expect(selected).toMatchObject({ style: "solid", visible: true });
+            expect(selected.width).toBeGreaterThanOrEqual(2);
+            for (const [i, other] of outlines.entries())
+              if (i !== index) expect(selected.width).toBeGreaterThan(other.width);
           }
         }
-      }
-      const { frames, errors } = await watch.evaluate((w) => w.stop());
-      expect(errors).toEqual([]);
-      for (const frame of frames)
-        expect(
-          frame.active === 0 ? frame.chat : frame.active === 1 ? frame.inbox : frame.memory,
-        ).toBe(0);
-    },
-  );
+        const { frames, errors } = await watch.evaluate((w) => w.stop());
+        expect(errors).toEqual([]);
+        for (const frame of frames)
+          expect(
+            frame.active === 0 ? frame.chat : frame.active === 1 ? frame.inbox : frame.memory,
+          ).toBe(0);
+      },
+    );
+  }
 });
+
+const delivery = { task: "发我送印清单。", file: checklist.file };
+agentTest(
+  "an open file stays on top across rotation and restores both focus targets",
+  [delivery],
+  async ({ page, send, settled }) => {
+    await settled(await send(delivery.task));
+    const portrait = { width: 390, height: 844 };
+    const landscape = { width: 844, height: 390 };
+    const trigger = page
+      .getByRole("navigation", { name: "工作台" })
+      .getByRole("button", { name: "交付物" });
+    const library = panel(page, 2);
+    const open = library.getByRole("button", { name: "打开 清单.md" });
+    const preview = page.getByRole("dialog", { name: "清单.md" });
+    const close = preview.getByRole("button", { name: "关闭" });
+    for (const [from, to] of [
+      [portrait, landscape],
+      [landscape, portrait],
+    ]) {
+      await page.setViewportSize(from);
+      await trigger.click();
+      await expect(library).toBeInViewport({ ratio: 1 });
+      await expect(page.locator("dialog:modal")).toHaveCount(from.width >= 840 ? 1 : 0);
+      await open.click();
+      await expect(close).toBeFocused();
+      await expect(preview.getByRole("heading", { name: "送印清单" })).toBeVisible();
+      await page.setViewportSize(to);
+      await expect(preview).toBeInViewport({ ratio: 1 });
+      await expect(close).toBeFocused();
+      await expect(page.locator("dialog:modal").and(preview)).toHaveCount(1);
+      await close.click({ trial: true });
+      await page.screenshot({ path: test.info().outputPath(`preview-${to.width}.png`) });
+      if (to.width >= 840) await close.click();
+      else await page.keyboard.press("Escape");
+      await expect(preview).toBeHidden();
+      await expect(page.locator("dialog:modal")).toHaveCount(to.width >= 840 ? 1 : 0);
+      await expect(library).toBeInViewport({ ratio: 1 });
+      await expect(open).toBeFocused();
+      if (to.width >= 840) await page.keyboard.press("Escape");
+      else await library.getByRole("button", { name: "关闭" }).click();
+      await expect(library).toBeHidden();
+      await expect(page.locator("dialog:modal")).toHaveCount(0);
+      await expect(trigger).toBeFocused();
+    }
+  },
+);
 
 agentTest(
   "desktop tools still open modal side panels across the 840px breakpoint",
