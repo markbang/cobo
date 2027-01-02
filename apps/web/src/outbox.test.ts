@@ -2,6 +2,7 @@ import type { BotProfile, WorkbenchSnapshot } from "@cobo/protocol";
 import { createCoboClient } from "@cobo/sdk";
 import { expect, test } from "bun:test";
 import { conversationRows } from "./conversation-model";
+import { newer } from "./model";
 import { Outbox, type Outgoing } from "./outbox";
 import { teamMembers } from "./team-model";
 
@@ -91,6 +92,7 @@ function open(store = storage(), state = initial, granted = true) {
       return promise;
     },
   });
+  const applied: WorkbenchSnapshot[] = [];
   let pending = outbox.items;
   let detach: (() => void) | undefined;
   function render(snapshot = state) {
@@ -104,7 +106,8 @@ function open(store = storage(), state = initial, granted = true) {
         sendMessage: api.sendMessage,
         async apply(request) {
           const next = await request;
-          if (next.viewer.id === state.viewer.id && next.cursor > state.cursor) state = next;
+          applied.push(next);
+          state = newer(state, next);
         },
       },
       (items) => {
@@ -116,6 +119,7 @@ function open(store = storage(), state = initial, granted = true) {
   return {
     outbox,
     requests,
+    applied,
     render,
     rows: (botId = "cos", snapshot = state) => conversationRows(snapshot, botId, pending),
     revoke() {
@@ -165,6 +169,55 @@ test("persist first, then serialize identical submissions per teammate until SSE
   expect(outbox.items).toEqual([]);
   expect(store.values.size).toBe(0);
   requests[1].respond(sse);
+  await commit();
+  expect(outbox.items).toEqual([]);
+});
+
+test("a valid HTTP receipt releases the lane even if a newer cursor wins before render", async () => {
+  const store = storage();
+  const { outbox, render, requests, rows, commit } = open(store);
+  const first = outbox.enqueue("cos", snippet);
+  const second = outbox.enqueue("cos", "next");
+  const [a, b] = outbox.items;
+  render();
+  const ahead = { ...initial, cursor: 10 };
+  render(ahead);
+  requests[0].respond(accepted(initial, a));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  expect(rows().map(({ item }) => item.id)).toEqual([first, second]);
+  render();
+  expect(requests.map(({ id }) => id)).toEqual([first, second]);
+  expect(JSON.parse(requests[1].disk[0])).toEqual([b]);
+  requests[1].respond(accepted(ahead, b));
+  await commit();
+  expect(rows().map(({ item }) => "role" in item && item.clientRequestId)).toEqual([first, second]);
+  expect(store.values.size).toBe(0);
+  render(accepted({ ...ahead, cursor: 11 }, a, b));
+  expect(rows()).toHaveLength(2);
+  expect(outbox.items).toEqual([]);
+  expect(requests).toHaveLength(2);
+});
+
+test("unrelated or missing receipts never reach snapshot state and leave a keyed retry", async () => {
+  const { outbox, render, requests, applied, commit } = open();
+  const key = outbox.enqueue("cos", snippet);
+  const [a] = outbox.items;
+  render();
+  for (const response of [
+    accepted(other, a),
+    { ...initial, cursor: 50 },
+    accepted(initial, { ...a, botId: "pm" }),
+    accepted(initial, { ...a, text: "unrelated" }),
+  ]) {
+    requests.at(-1)!.respond(response);
+    await commit();
+    expect(applied).toEqual([]);
+    expect(outbox.items[0].failure).toBe("uncertain");
+    outbox.retry(outbox.items[0]);
+    render();
+    expect(requests.at(-1)!.id).toBe(key);
+  }
+  requests.at(-1)!.respond(accepted(initial, a));
   await commit();
   expect(outbox.items).toEqual([]);
 });
