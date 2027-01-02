@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { CliError, command, help } from "./commands.ts";
+import { avatarBotId, CliError, command, help } from "./commands.ts";
 import { origin } from "./origin.ts";
 
 async function run(args: string[]) {
@@ -35,6 +35,20 @@ async function run(args: string[]) {
     (action === "history-search" && !("matches" in reply && Array.isArray(reply.matches)))
   )
     throw new CliError("invalid_callback_response");
+  if (action === "avatar-set" || action === "avatar-reset") {
+    const { ok, botId } = reply as Record<string, unknown>;
+    if (
+      ok !== true ||
+      !avatarBotId(botId) ||
+      Object.keys(reply).length !== 2 ||
+      (action === "avatar-set" &&
+        (!("path" in payload) ||
+          typeof payload.path !== "string" ||
+          !payload.path.startsWith(`bots/${botId}/`)))
+    )
+      throw new CliError("invalid_avatar_receipt");
+    return JSON.stringify({ ok, botId });
+  }
   if (action === "work") {
     const { messageId, blockId, workId } = reply as Record<string, unknown>;
     if (

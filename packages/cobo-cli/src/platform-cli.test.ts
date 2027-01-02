@@ -126,6 +126,8 @@ test("read-only Mod installs an executable on PATH, survives repeat setup and su
     "work <slug>",
     "wake",
     "preferences set",
+    "avatar set <slot> <path>",
+    "avatar reset [slot]",
     "memory search <query> [--scope personal|shared|all] [--limit <1..50>]",
     "history search <query> [--bot <slug>|all] [--limit <1..20>] [--context <0..3>]",
     "loop create",
@@ -338,6 +340,144 @@ test("artifact help describes private delivery and package registration sends on
     expect(help.out).toContain(suffix);
   const path = "bots/pm/deliverables/ed27decf-47fa-40f1-bc68-500777777777/试用包 1.2.3.APK";
   await submit(["artifact", path], "artifact", { path });
+});
+
+const avatarDir = `bots/pm/deliverables/${crypto.randomUUID()}`;
+const avatarReceipt = { ok: true, botId: "pm" };
+const avatarSuccess = { code: 0, out: `${JSON.stringify(avatarReceipt)}\n`, err: "" };
+
+test("installed avatar commands send just the slot and private file bytes or reset scope", async () => {
+  const help = await cli(["avatar", "--help"], "", { COHUB_EXECUTION_TOKEN: "" });
+  expect(help.out).toContain("still|idle|thinking|working|waiting|error");
+  expect(help.out).toContain("outputDir");
+  expect(help.out).toContain("5 MiB");
+  mkdirSync(join(home, avatarDir), { recursive: true });
+  const bytes = Buffer.from([0xff, 0, 0xfe, 0x7f]);
+  for (const [slot, suffix, mime] of [
+    ["still", "png", "image/png"],
+    ["idle", "apng", "image/apng"],
+    ["working", "JPG", "image/jpeg"],
+    ["waiting", "jpeg", "image/jpeg"],
+    ["error", "webp", "image/webp"],
+    ["thinking", "gif", "image/gif"],
+    ["working", "webm", "video/webm"],
+    ["idle", "mp4", "video/mp4"],
+  ]) {
+    const path = `${avatarDir}/头像 1.${suffix}`;
+    writeFileSync(join(home, path), bytes);
+    const count = calls.length;
+    responses.push(Response.json(avatarReceipt));
+    const input = slot === "still" ? `/workspace/${path}` : path;
+    expect(await cli(["avatar", "set", slot, input])).toEqual(avatarSuccess);
+    expect(calls.slice(count)).toEqual([
+      {
+        action: "avatar-set",
+        payload: { slot, path, mime, data: bytes.toString("base64") },
+        deliveryKey: expect.stringMatching(/^[a-f0-9-]{36}$/),
+      },
+    ]);
+  }
+  for (const args of [["thinking"], []]) {
+    const count = calls.length;
+    responses.push(Response.json(avatarReceipt));
+    expect(await cli(["avatar", "reset", ...args])).toEqual(avatarSuccess);
+    expect(calls.slice(count)).toEqual([
+      {
+        action: "avatar-reset",
+        payload: args.length ? { slot: args[0] } : {},
+        deliveryKey: expect.any(String),
+      },
+    ]);
+  }
+});
+
+test("avatar upload is bounded at 5 MiB and retries the same captured bytes and delivery key", async () => {
+  mkdirSync(join(home, avatarDir), { recursive: true });
+  const path = `${avatarDir}/large.png`;
+  const bytes = Buffer.alloc(5 * 1024 * 1024, 0xff);
+  writeFileSync(join(home, path), bytes);
+  const count = calls.length;
+  responses.push(new Response(null, { status: 503 }), Response.json(avatarReceipt));
+  expect(await cli(["avatar", "set", "still", path])).toEqual(avatarSuccess);
+  expect(calls).toHaveLength(count + 2);
+  expect(calls[count]).toEqual(calls[count + 1]);
+  expect((calls[count].payload as { data: string }).data === bytes.toString("base64")).toBeTrue();
+  calls.splice(count);
+});
+
+test("avatar rejects unsafe paths, links, special files, size violations and bot overrides before callback", async () => {
+  const dir = join(home, avatarDir);
+  mkdirSync(dir, { recursive: true });
+  const path = `${avatarDir}/valid.png`;
+  writeFileSync(join(home, path), "private");
+  writeFileSync(join(dir, "empty.png"), "");
+  writeFileSync(join(dir, "huge.png"), Buffer.alloc(5 * 1024 * 1024 + 1));
+  writeFileSync(join(dir, "other.svg"), "private");
+  writeFileSync(join(dir, ".hidden.png"), "private");
+  writeFileSync(join(dir, "outside.png"), "private");
+  linkSync(join(dir, "outside.png"), join(dir, "hard.png"));
+  symlinkSync(join(home, path), join(dir, "link.png"));
+  symlinkSync(join(home, "bots/pm"), join(home, "bots/other"));
+  mkdirSync(join(dir, "folder.png"));
+  writeFileSync(join(dir, "folder.png/nested.png"), "private");
+  expect(Bun.spawnSync(["mkfifo", join(dir, "pipe.png")]).exitCode).toBe(0);
+  const count = calls.length;
+  for (const args of [
+    ["reset", "pm"],
+    ["reset", "still", "pm"],
+    ["reset", "--bot", "pm"],
+    ["set", "done", path],
+    ["set", "idle", path, "pm"],
+    ["set", "idle", path, "--bot", "pm"],
+    ...[
+      join(home, path),
+      `./${path}`,
+      path.replace("/pm/", "/other/"),
+      path.replace("/pm/", "/pm/../pm/"),
+      path.replace("/pm/", "/pm//"),
+      ...[
+        "empty",
+        "huge",
+        "hard",
+        "link",
+        "folder",
+        "pipe",
+        ".hidden",
+        "folder.png/nested",
+        "folder.png/../valid",
+      ].map((base) => `${avatarDir}/${base}.png`),
+      `${avatarDir}/other.svg`,
+    ].map((file) => ["set", "idle", file]),
+  ]) {
+    const { code, out, err } = await cli(["avatar", ...args]);
+    expect(code).toBe(1);
+    expect(out).toBe("");
+    expect(JSON.parse(err).error).toBeTruthy();
+    expect(err).not.toContain(avatarDir);
+  }
+  expect(calls).toHaveLength(count);
+});
+
+test("avatar rejects incomplete, mismatched or overbroad receipts without echoing the response", async () => {
+  mkdirSync(join(home, avatarDir), { recursive: true });
+  const path = `${avatarDir}/receipt.png`;
+  writeFileSync(join(home, path), "private");
+  for (const response of [
+    Response.json({ detail: "private" }, { status: 403 }),
+    Response.json({ ok: true }),
+    Response.json({ botId: "pm" }),
+    Response.json({ ok: true, botId: "cos" }),
+    Response.json({ ...avatarReceipt, data: "private" }),
+  ]) {
+    responses.push(response);
+    const { code, out, err } = await cli(["avatar", "set", "still", path]);
+    expect(code).toBe(1);
+    expect(out).toBe("");
+    expect(JSON.parse(err)).toEqual({
+      error: response.ok ? "invalid_avatar_receipt" : "callback_http_403",
+      help: "cobo --help",
+    });
+  }
 });
 
 const workReceipt = {
