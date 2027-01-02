@@ -2,7 +2,7 @@ import type { HookTriggerSpec, LoopSpec } from "@cobo/protocol";
 import { Button, Toggle } from "@cobo/ui";
 import { CalendarClock, FolderSync, Play, Plus, Webhook } from "lucide-react";
 import { useId, useState } from "react";
-import { useAction, useCobo } from "./connection";
+import { useAction, useCobo, useWriteKey } from "./connection";
 import { Owner, PanelScope, useEditorTrigger, type Scope } from "./feed";
 import { LatestRun } from "./loop-run";
 import { WebhookSetup } from "./loop-webhook";
@@ -10,8 +10,10 @@ import { schedule, scheduleLabel, schedules } from "./model";
 import "./loops.css";
 
 function Loop({ loop, team }: { loop: LoopSpec; team: boolean }) {
-  const { t, locale, updateLoop, runLoop } = useCobo();
+  const { t, locale, changes, setLoopEnabled, runLoop } = useCobo();
   const { busy, run, error } = useAction();
+  const { keyFor, clearKey } = useWriteKey();
+  const change = changes.get(`loop:${loop.id}`);
   const heading = useId();
   const { trigger } = loop;
   const Icon = { schedule: CalendarClock, change: FolderSync, webhook: Webhook }[trigger.kind];
@@ -37,22 +39,25 @@ function Loop({ loop, team }: { loop: LoopSpec; team: boolean }) {
       <Toggle
         label={`${loop.enabled ? t("暂停", "Pause") : t("启用", "Resume")} ${loop.title}`}
         checked={loop.enabled}
-        disabled={busy}
-        onCheckedChange={(enabled) => run(() => updateLoop(loop.id, { enabled }))}
+        onCheckedChange={(enabled) => setLoopEnabled(loop.id, enabled)}
       />
       <div className="actions loop-actions">
         <LatestRun loop={loop} locale={locale} />
         <Button
           tone="choice"
-          disabled={!loop.enabled || busy}
+          disabled={!loop.enabled || busy || (change !== undefined && change !== "failed")}
+          aria-busy={busy}
           aria-label={`${t("立即试跑", "Run now")} ${loop.title}`}
-          onClick={() => run(() => runLoop(loop.id))}
+          onClick={async () => {
+            if (await run(() => runLoop(loop.id, keyFor(loop.id)))) clearKey();
+          }}
         >
           <Play size={15} aria-hidden="true" />
-          {t("立即试跑", "Run now")}
+          {busy ? t("试跑中…", "Starting…") : t("立即试跑", "Run now")}
         </Button>
         {trigger.kind === "webhook" && <WebhookSetup loop={loop} />}
       </div>
+      {change === "failed" && <p role="alert">{t("未能更新盯办。", "Couldn’t update loop.")}</p>}
       {error}
     </article>
   );
@@ -61,6 +66,7 @@ function Loop({ loop, team }: { loop: LoopSpec; team: boolean }) {
 function NewLoop({ close }: { close: () => void }) {
   const { t, botId, locale, createLoop } = useCobo();
   const { busy, run, error } = useAction();
+  const { keyFor, clearKey } = useWriteKey();
   const [kind, setKind] = useState<HookTriggerSpec["kind"]>("schedule");
   const [title, setTitle] = useState("");
   const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -82,7 +88,11 @@ function NewLoop({ close }: { close: () => void }) {
         } else if (kind === "change") {
           trigger = { kind, source: data.get("source") === "memory" ? "memory" : "deliverables" };
         } else trigger = { kind };
-        if (await run(() => createLoop({ title, trigger, botId }))) close();
+        const input = { title: title.trim(), trigger, botId };
+        if (await run(() => createLoop(input, keyFor(input)))) {
+          clearKey();
+          close();
+        }
       }}
     >
       <label>
@@ -142,8 +152,8 @@ function NewLoop({ close }: { close: () => void }) {
       )}
       {error}
       <div className="actions">
-        <Button tone="primary" type="submit" disabled={!title.trim() || busy}>
-          {t("创建", "Create")}
+        <Button tone="primary" type="submit" disabled={!title.trim() || busy} aria-busy={busy}>
+          {busy ? t("创建中…", "Creating…") : t("创建", "Create")}
         </Button>
         <Button type="button" disabled={busy} onClick={close}>
           {t("取消", "Cancel")}
