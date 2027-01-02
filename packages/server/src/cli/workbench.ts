@@ -103,7 +103,7 @@ function source(ctx: Workspace, call: CliCall) {
   return result.data;
 }
 
-export function avatarSource(ctx: Workspace, call: CliCall) {
+function requireMainTurn(ctx: Workspace, call: CliCall) {
   if (
     ctx.feed.integration !== "agent" ||
     call.source !== "turn" ||
@@ -111,6 +111,10 @@ export function avatarSource(ctx: Workspace, call: CliCall) {
     call.sessionId !== ctx.mainSessionId
   )
     fail("forbidden");
+}
+
+export function avatarSource(ctx: Workspace, call: CliCall) {
+  requireMainTurn(ctx, call);
   const prompt = source(ctx, call);
   if (!prompt || ("bot" in prompt && !boundPrompt(ctx, call, prompt.task))) fail("forbidden");
   return prompt.outputDir;
@@ -168,13 +172,7 @@ async function deliver(ctx: Workspace, call: CliCall, outputDir: string) {
 export async function workbenchCommand(ctx: Workspace, call: CliCall): Promise<object> {
   const { db, userId, botId, feed } = ctx;
   const { payload, turnId } = call;
-  if (
-    feed.integration !== "agent" ||
-    call.source !== "turn" ||
-    call.sessionId !== ctx.mainSessionId ||
-    !turnId
-  )
-    fail("forbidden");
+  requireMainTurn(ctx, call);
   switch (call.action) {
     case "say": {
       const { text } = parse(say, payload);

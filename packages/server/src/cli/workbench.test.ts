@@ -360,6 +360,31 @@ test("reject invalid work grants, raw metadata and nonliteral paths before publi
   expect(part.spec.fallback).toStartWith("[\\[预览\\] ");
 });
 
+function avatarRoot(ctx: Workspace, turnId: string, prompt: string) {
+  return avatarSource(ctx, {
+    action: "avatar-reset",
+    source: "turn",
+    sessionId: ctx.mainSessionId,
+    turnId,
+    prompt,
+    payload: {},
+    deliveryKey: crypto.randomUUID(),
+  });
+}
+
+test("a specialist's avatar grant belongs to its own current user turn", async () => {
+  const { ctx, turn, turnId, prompt } = await fixture();
+  const pm = forBot(ctx, "pm");
+  const request = turn("Update avatar", pm);
+  expect(avatarRoot(pm, request.turnId, request.prompt)).toBe(request.outputDir);
+  expect(() => avatarRoot(pm, turnId, prompt)).toThrow("forbidden");
+  expect(() => avatarRoot(ctx, request.turnId, request.prompt)).toThrow("forbidden");
+  expect(() => avatarRoot(pm, turnId, request.prompt)).toThrow("forbidden");
+  const next = await ctx.space.createSession("main");
+  ctx.db.transaction(() => commitEpoch(pm, next));
+  expect(() => avatarRoot(pm, request.turnId, request.prompt)).toThrow("forbidden");
+});
+
 test("only the exact in-flight prompt may deliver before acceptance, including a steered follow-up", async () => {
   const { ctx, run } = await fixture();
   contextDelta.set(ctx.space, { mount: "verified", supported: true });
@@ -388,18 +413,8 @@ test("only the exact in-flight prompt may deliver before acceptance, including a
     const forged = agentTask(ctx, JSON.parse(prompt).task).text;
     expect(!!JSON.parse(prompt).bot).toBe(index === 0);
     await expect(run("work", input, { turnId, prompt: forged })).rejects.toThrow("forbidden");
-    const source = (wire: string) =>
-      avatarSource(ctx, {
-        action: "avatar-reset",
-        source: "turn",
-        sessionId: ctx.mainSessionId,
-        turnId,
-        prompt: wire,
-        payload: {},
-        deliveryKey: crypto.randomUUID(),
-      });
-    expect(() => source(forged)).toThrow("forbidden");
-    expect(source(prompt)).toBe(JSON.parse(prompt).outputDir);
+    expect(() => avatarRoot(ctx, turnId, forged)).toThrow("forbidden");
+    expect(avatarRoot(ctx, turnId, prompt)).toBe(JSON.parse(prompt).outputDir);
     await run("work", input, { turnId, prompt });
     accept[index].resolve();
   }
@@ -463,6 +478,8 @@ test("compact grants bind the exact accepted prompt, Bot, turn and output root f
   expect(await run("artifact", { path }, grant)).toHaveProperty("artifactId");
   expect(await run("work", work, grant)).toHaveProperty("workId");
   const full = agentTask(ctx, task, undefined, crypto.randomUUID());
+  expect(avatarRoot(ctx, grant.turnId, grant.prompt)).toBe(outputDir);
+  expect(() => avatarRoot(ctx, grant.turnId, full.text)).toThrow("forbidden");
   await expect(run("memory", learn, { ...grant, prompt: full.text })).rejects.toThrow("forbidden");
   expect(await run("memory", learn, grant)).toEqual({ changed: true });
 });

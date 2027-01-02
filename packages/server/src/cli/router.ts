@@ -25,8 +25,8 @@ const commands = {
   "bot-list": workbenchCommand,
   "bot-create": workbenchCommand,
   "bot-update": workbenchCommand,
-  "avatar-set": avatarCommand,
-  "avatar-reset": avatarCommand,
+  "avatar-set": "avatar",
+  "avatar-reset": "avatar",
   artifact: workbenchCommand,
   work: workbenchCommand,
   "artifact-list": workbenchCommand,
@@ -52,7 +52,7 @@ const commands = {
   "hook-fs": automationCommand,
   "hook-webhook": automationCommand,
   "hook-settled": automationCommand,
-};
+} as const;
 
 const envelope = z.strictObject({
   deliveryKey: z.string().max(256).regex(/^\S+$/),
@@ -128,15 +128,15 @@ async function deliver(workspace: Workspace, call: CliCall) {
   const ctx =
     existing && action === "wake" && source === "turn" ? workspace : authorized(workspace, call);
   if (action === "bot-update") readBotEdit(ctx, payload);
-  const root = command === avatarCommand ? avatarSource(ctx, call) : undefined;
+  const root = command === "avatar" ? avatarSource(ctx, call) : undefined;
   const claim = root ? [action, payload, call.prompt] : [action, payload];
   db.transaction(() => bindReceipt(ctx, "cli", identity, claim));
   if (existing?.key === pending) fail("conflict");
   if (existing) return receipt.parse(JSON.parse(existing.key.slice(prefix.length)));
   const save = (key: string) =>
     db.insert(hookDeliveries).values({ userId, cohubSpaceId: space.id, deliveryKey: key }).run();
-  if (command === avatarCommand) {
-    const apply = await command(ctx, call, root!);
+  if (command === "avatar") {
+    const apply = await avatarCommand(ctx, call, root!);
     const result = { ok: true, botId: ctx.botId };
     db.transaction(() => {
       avatarSource(ctx, call);
